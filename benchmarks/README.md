@@ -48,8 +48,27 @@ python3 benchmarks/evaluation/evaluate.py run --bin build/benchmarks/random_modi
 python3 benchmarks/evaluation/evaluate.py plot --out results
 ```
 
-`--data` takes any file (webster from the Silesia corpus, enwik9); only its first 32 MiB are
-used as the payload. Run on a real disk, not tmpfs.
+`--data` takes any file (webster from the Silesia corpus, enwik9); the sweeps built on
+`random_modification` use its first 32 MiB as the payload. Run on a real disk, not tmpfs.
+`random_modification` also reports the share of metadata in the container after the initial
+fill (container size minus the bytes the compressor produced).
+
+### Comparison with other libraries (`compare_libs`)
+Builds a container with one library from the first `--file-mb` MiB of `--data`, then measures
+sequential read, random 4 KiB read and, for the libraries that can modify data in place,
+random overwrites and the read speeds after them. Every read is checked against the payload.
+Libraries: `stdio`, `compio`, `zstd-seekable` (Seekable Zstd, read only) and `zran` (gzip with
+an access-point index, read only; the index size is counted into the container).
+
+```bash
+benchmarks/evaluation/fetch_baselines.sh      # sources of Seekable Zstd and zran, then re-run cmake
+./build/benchmarks/compare_libs --header
+./build/benchmarks/compare_libs --lib=compio --compressor=zstd --data=enwik9 --file-mb=1024 --dir=/path/on/disk
+```
+
+Seekable Zstd needs the xxhash development package. Pass `--compare-bin` to `evaluate.py run`
+to include this comparison in the sweeps. The files stay in the page cache, so read speeds
+compare the libraries' own overhead, not the disk.
 
 ### 2. **Fragmentation Benchmark** (`fragmentation_benchmark`)
 Advanced parametric grid testing for memory fragmentation under realistic workloads.

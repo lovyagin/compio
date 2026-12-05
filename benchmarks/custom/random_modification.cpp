@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -137,6 +138,35 @@ bool select_compressor(const std::string &name, compio_compressor *out) {
     return true;
 }
 
+// The compressor in use, wrapped to count its output. After the initial fill nothing has been
+// freed, so container size minus compressed bytes is what the container spends on metadata
+// (headers, index nodes, files table, allocator state, block headers and checksums).
+compio_compressor g_inner;
+std::atomic<uint64_t> g_compressed_bytes{0};
+
+int counting_compress(const compio_compressor *, void *dst, uint64_t *dst_size, const void *src,
+                      uint64_t src_size) {
+    const int rc = g_inner.compress(&g_inner, dst, dst_size, src, src_size);
+    if (rc == 0) g_compressed_bytes += *dst_size;
+    return rc;
+}
+
+int counting_decompress(const compio_compressor *, void *dst, uint64_t *dst_size, const void *src,
+                        uint64_t src_size) {
+    return g_inner.decompress(&g_inner, dst, dst_size, src, src_size);
+}
+
+uint64_t counting_bufsize(const compio_compressor *, uint64_t src_size) {
+    return g_inner.get_bufsize(&g_inner, src_size);
+}
+
+void wrap_compressor(compio_compressor *comp) {
+    g_inner = *comp;
+    comp->compress = counting_compress;
+    comp->decompress = counting_decompress;
+    comp->get_bufsize = counting_bufsize;
+}
+
 bool select_strategy(const std::string &name, compio_allocation_strategy *out) {
     if (name == "first") *out = COMPIO_ALLOC_FIRST_FIT;
     else if (name == "best") *out = COMPIO_ALLOC_BEST_FIT;
@@ -215,6 +245,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "unknown compressor\n");
         return 2;
     }
+    wrap_compressor(&cfg.compressor);
     if (opt.has("strategy") && !select_strategy(opt.text("strategy", ""), &cfg.allocation_strategy)) {
         fprintf(stderr, "unknown strategy\n");
         return 2;
@@ -288,6 +319,10 @@ int main(int argc, char **argv) {
            static_cast<unsigned long long>(seed));
     printf("# fill: %.1f MiB/s, container %llu bytes, ratio %.4f\n", fill_speed,
            static_cast<unsigned long long>(after_fill.size), static_cast<double>(after_fill.size) / file_size);
+    const uint64_t payload = g_compressed_bytes.load();
+    const uint64_t metadata = after_fill.size > payload ? after_fill.size - payload : 0;
+    printf("# metadata after fill: %llu bytes, %.3f%% of the container\n",
+           static_cast<unsigned long long>(metadata), 100.0 * metadata / after_fill.size);
     report_read_speed("before", archive, path, cfg, seed + 2);
 
     printf("ops,ops_per_s,mib_per_s,logical_bytes,container_bytes,disk_bytes,free_bytes,free_regions,"

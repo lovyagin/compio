@@ -1,0 +1,443 @@
+// Random access over compressed data: compio against stdio, Seekable Zstd and zran.
+//
+// Builds a container from the first --file-mb MiB of --data with one library, then measures
+// sequential read speed, random read speed and, where the library can modify data in place,
+// random overwrites and the same read speeds after them. Every read is verified against the
+// payload. Output is one CSV row; --header prints the header first.
+//
+// Libraries (see benchmarks/evaluation/fetch_baselines.sh for the two that are not part of
+// this repository; they are built in only when their sources have been fetched):
+//   stdio          plain file, no compression, modifies in place
+//   compio         this library, modifies in place; --compressor=lz4|zstd|zlib|none
+//   zstd-seekable  Zstandard seekable format, read only; one frame per --block bytes
+//   zran           gzip with an access-point index (zlib's zran.c), read only; --span bytes
+//
+// Usage: compare_libs --lib=NAME --data=PATH [--file-mb=256] [--dir=PATH] [--block=16384]
+//                     [--reads=20000] [--read-size=4096] [--writes=5000] [--write-size=4096]
+//                     [--compressor=zstd] [--level=N] [--span=1048576] [--wal=1] [--seed=1]
+//                     [--header]
+
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <zlib.h>
+
+#include "compio.h"
+
+#ifdef HAVE_ZSTD_SEEKABLE
+#include "zstd_seekable.h"
+#endif
+#ifdef HAVE_ZRAN
+extern "C" {
+#include "zran.h"
+}
+#endif
+
+namespace {
+
+using clock_type = std::chrono::steady_clock;
+
+double seconds_since(clock_type::time_point start) {
+    return std::chrono::duration<double>(clock_type::now() - start).count();
+}
+
+std::map<std::string, std::string> g_opts;
+
+std::string text(const std::string &key, const std::string &fallback) {
+    const auto it = g_opts.find(key);
+    return it == g_opts.end() ? fallback : it->second;
+}
+
+int64_t number(const std::string &key, int64_t fallback) {
+    const auto it = g_opts.find(key);
+    return it == g_opts.end() ? fallback : strtoll(it->second.c_str(), nullptr, 10);
+}
+
+uint64_t file_size_of(const std::string &path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 ? static_cast<uint64_t>(st.st_size) : 0;
+}
+
+// One backend: how to build the container and how to read or modify it.
+struct backend {
+    virtual ~backend() = default;
+    virtual bool build(const std::vector<uint8_t> &payload) = 0;
+    virtual bool open_for_read() = 0;
+    virtual void close_read() = 0;
+    virtual uint64_t read_at(uint64_t offset, uint8_t *buffer, uint64_t size) = 0;
+    virtual uint64_t sequential_read(uint8_t *buffer, uint64_t size, uint64_t offset) {
+        return read_at(offset, buffer, size);
+    }
+    virtual bool can_modify() const { return false; }
+    virtual bool open_for_write() { return false; }
+    virtual void write_at(uint64_t, const uint8_t *, uint64_t) {}
+    virtual void close_write() {}
+    virtual uint64_t container_bytes() = 0;
+    virtual uint64_t index_bytes() { return 0; }
+};
+
+struct stdio_backend : backend {
+    std::string path;
+    FILE *file = nullptr;
+    explicit stdio_backend(const std::string &p) : path(p) {}
+    bool build(const std::vector<uint8_t> &payload) override {
+        FILE *out = fopen(path.c_str(), "wb");
+        if (!out) return false;
+        fwrite(payload.data(), 1, payload.size(), out);
+        fclose(out);
+        return true;
+    }
+    bool open_for_read() override { return (file = fopen(path.c_str(), "rb")) != nullptr; }
+    void close_read() override { if (file) fclose(file); file = nullptr; }
+    uint64_t read_at(uint64_t offset, uint8_t *buffer, uint64_t size) override {
+        fseeko(file, static_cast<off_t>(offset), SEEK_SET);
+        return fread(buffer, 1, size, file);
+    }
+    bool can_modify() const override { return true; }
+    bool open_for_write() override { return (file = fopen(path.c_str(), "r+b")) != nullptr; }
+    void write_at(uint64_t offset, const uint8_t *buffer, uint64_t size) override {
+        fseeko(file, static_cast<off_t>(offset), SEEK_SET);
+        fwrite(buffer, 1, size, file);
+    }
+    void close_write() override { if (file) fclose(file); file = nullptr; }
+    uint64_t container_bytes() override { return file_size_of(path); }
+};
+
+struct compio_backend : backend {
+    std::string path;
+    compio_config cfg;
+    compio_archive *archive = nullptr;
+    compio_file *file = nullptr;
+
+    compio_backend(const std::string &p, const std::string &compressor, int block, bool wal) : path(p) {
+        compio_build_default_config(&cfg);
+        cfg.max_files = 4;
+        cfg.block_size = block;
+        cfg.enable_wal = wal;
+        if (compressor == "lz4") compio_build_lz4_compressor(&cfg.compressor);
+        else if (compressor == "zlib") compio_build_zlib_compressor(&cfg.compressor);
+        else if (compressor == "none") compio_build_dummy_compressor(&cfg.compressor);
+        else compio_build_zstd_compressor(&cfg.compressor);
+    }
+    bool open_as(const char *mode) {
+        archive = compio_open_archive(path.c_str(), mode, &cfg);
+        file = archive ? compio_open_file("data", archive) : nullptr;
+        return file != nullptr;
+    }
+    void close_all() {
+        if (file) compio_close_file(file);
+        if (archive) compio_close_archive(archive);
+        file = nullptr;
+        archive = nullptr;
+    }
+    bool build(const std::vector<uint8_t> &payload) override {
+        remove(path.c_str());
+        remove((path + ".wal").c_str());
+        if (!open_as("w")) return false;
+        uint64_t done = 0;
+        while (done < payload.size()) {
+            const uint64_t n = std::min<uint64_t>(1 << 20, payload.size() - done);
+            if (compio_write(payload.data() + done, n, file) != n) return false;
+            done += n;
+        }
+        compio_flush(archive);
+        close_all();
+        return true;
+    }
+    bool open_for_read() override { return open_as("r"); }
+    void close_read() override { close_all(); }
+    uint64_t read_at(uint64_t offset, uint8_t *buffer, uint64_t size) override {
+        compio_seek(file, static_cast<int64_t>(offset), COMPIO_SEEK_SET);
+        return compio_read(buffer, size, file);
+    }
+    bool can_modify() const override { return true; }
+    bool open_for_write() override { return open_as("r+"); }
+    void write_at(uint64_t offset, const uint8_t *buffer, uint64_t size) override {
+        compio_seek(file, static_cast<int64_t>(offset), COMPIO_SEEK_SET);
+        compio_write(buffer, size, file);
+    }
+    void close_write() override { close_all(); }
+    uint64_t container_bytes() override { return file_size_of(path); }
+};
+
+#ifdef HAVE_ZSTD_SEEKABLE
+struct zstd_seekable_backend : backend {
+    std::string path;
+    int level;
+    unsigned frame;
+    FILE *file = nullptr;
+    ZSTD_seekable *seekable = nullptr;
+    zstd_seekable_backend(const std::string &p, int l, unsigned f) : path(p), level(l), frame(f) {}
+    bool build(const std::vector<uint8_t> &payload) override {
+        FILE *out = fopen(path.c_str(), "wb");
+        if (!out) return false;
+        ZSTD_seekable_CStream *cs = ZSTD_seekable_createCStream();
+        ZSTD_seekable_initCStream(cs, level, 1, frame);
+        std::vector<uint8_t> buffer(1 << 20);
+        uint64_t done = 0;
+        while (done < payload.size()) {
+            ZSTD_inBuffer in = {payload.data() + done, std::min<size_t>(1 << 20, payload.size() - done), 0};
+            while (in.pos < in.size) {
+                ZSTD_outBuffer o = {buffer.data(), buffer.size(), 0};
+                if (ZSTD_isError(ZSTD_seekable_compressStream(cs, &o, &in))) return false;
+                fwrite(buffer.data(), 1, o.pos, out);
+            }
+            done += in.size;
+        }
+        size_t left;
+        do {
+            ZSTD_outBuffer o = {buffer.data(), buffer.size(), 0};
+            left = ZSTD_seekable_endStream(cs, &o);
+            fwrite(buffer.data(), 1, o.pos, out);
+        } while (left > 0 && !ZSTD_isError(left));
+        ZSTD_seekable_freeCStream(cs);
+        fclose(out);
+        return true;
+    }
+    bool open_for_read() override {
+        file = fopen(path.c_str(), "rb");
+        seekable = ZSTD_seekable_create();
+        return file && !ZSTD_isError(ZSTD_seekable_initFile(seekable, file));
+    }
+    void close_read() override {
+        if (seekable) ZSTD_seekable_free(seekable);
+        if (file) fclose(file);
+        seekable = nullptr;
+        file = nullptr;
+    }
+    uint64_t read_at(uint64_t offset, uint8_t *buffer, uint64_t size) override {
+        const size_t n = ZSTD_seekable_decompress(seekable, buffer, size, offset);
+        return ZSTD_isError(n) ? 0 : n;
+    }
+    uint64_t container_bytes() override { return file_size_of(path); }
+};
+#endif
+
+#ifdef HAVE_ZRAN
+struct zran_backend : backend {
+    std::string path;
+    int level;
+    off_t span;
+    FILE *file = nullptr;
+    gzFile gz = nullptr;
+    deflate_index *index = nullptr;
+    uint64_t index_size = 0;
+    zran_backend(const std::string &p, int l, off_t s) : path(p), level(l), span(s) {}
+    bool build(const std::vector<uint8_t> &payload) override {
+        const std::string mode = "wb" + std::to_string(level);
+        gzFile out = gzopen(path.c_str(), mode.c_str());
+        if (!out) return false;
+        uint64_t done = 0;
+        while (done < payload.size()) {
+            const unsigned n = static_cast<unsigned>(std::min<uint64_t>(1 << 20, payload.size() - done));
+            if (gzwrite(out, payload.data() + done, n) != static_cast<int>(n)) return false;
+            done += n;
+        }
+        gzclose(out);
+        // The index is part of the cost of random access: build it now and count its size.
+        FILE *in = fopen(path.c_str(), "rb");
+        if (!in) return false;
+        deflate_index *built = nullptr;
+        const int points = deflate_index_build(in, span, &built);
+        fclose(in);
+        if (points < 1) return false;
+        index_size = static_cast<uint64_t>(points) * (32768 + sizeof(void *) * 3);
+        deflate_index_free(built);
+        return true;
+    }
+    bool open_for_read() override {
+        file = fopen(path.c_str(), "rb");
+        return file && deflate_index_build(file, span, &index) >= 1;
+    }
+    void close_read() override {
+        if (index) deflate_index_free(index);
+        if (file) fclose(file);
+        index = nullptr;
+        file = nullptr;
+    }
+    uint64_t read_at(uint64_t offset, uint8_t *buffer, uint64_t size) override {
+        const ptrdiff_t n = deflate_index_extract(file, index, static_cast<off_t>(offset), buffer, size);
+        return n < 0 ? 0 : static_cast<uint64_t>(n);
+    }
+    // Reading the whole file front to back needs no index: plain gzip streaming.
+    uint64_t sequential_read(uint8_t *buffer, uint64_t size, uint64_t offset) override {
+        if (offset == 0) {
+            if (gz) gzclose(gz);
+            gz = gzopen(path.c_str(), "rb");
+        }
+        const int n = gzread(gz, buffer, static_cast<unsigned>(size));
+        return n < 0 ? 0 : static_cast<uint64_t>(n);
+    }
+    uint64_t container_bytes() override { return file_size_of(path); }
+    uint64_t index_bytes() override { return index_size; }
+};
+#endif
+
+bool verify(const std::vector<uint8_t> &payload, uint64_t offset, const uint8_t *got, uint64_t size) {
+    return memcmp(payload.data() + offset, got, size) == 0;
+}
+
+struct read_speeds {
+    double sequential_mib_s;
+    double random_ops_s;
+};
+
+bool measure_reads(backend &b, const std::vector<uint8_t> &payload, int reads, uint64_t read_size,
+                   uint64_t seed, read_speeds *out) {
+    if (!b.open_for_read()) return false;
+    std::vector<uint8_t> buffer(1 << 20);
+
+    auto start = clock_type::now();
+    uint64_t done = 0;
+    while (done < payload.size()) {
+        const uint64_t want = std::min<uint64_t>(buffer.size(), payload.size() - done);
+        const uint64_t n = b.sequential_read(buffer.data(), want, done);
+        if (n == 0 || !verify(payload, done, buffer.data(), n)) {
+            fprintf(stderr, "sequential read mismatch at %llu\n", static_cast<unsigned long long>(done));
+            b.close_read();
+            return false;
+        }
+        done += n;
+    }
+    out->sequential_mib_s = static_cast<double>(done) / (1 << 20) / seconds_since(start);
+
+    std::mt19937_64 rng(seed);
+    start = clock_type::now();
+    for (int i = 0; i < reads; i++) {
+        const uint64_t offset = rng() % (payload.size() - read_size);
+        const uint64_t n = b.read_at(offset, buffer.data(), read_size);
+        if (n != read_size || !verify(payload, offset, buffer.data(), n)) {
+            fprintf(stderr, "random read mismatch at %llu\n", static_cast<unsigned long long>(offset));
+            b.close_read();
+            return false;
+        }
+    }
+    out->random_ops_s = reads / seconds_since(start);
+    b.close_read();
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    bool header = false;
+    for (int i = 1; i < argc; i++) {
+        const std::string arg = argv[i];
+        const size_t eq = arg.find('=');
+        if (arg == "--header") {
+            header = true;
+        } else if (arg.rfind("--", 0) == 0 && eq != std::string::npos) {
+            g_opts[arg.substr(2, eq - 2)] = arg.substr(eq + 1);
+        } else {
+            fprintf(stderr, "unrecognised argument: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (header) {
+        printf("lib,compressor,file_mb,block,container_bytes,index_bytes,ratio,build_mib_s,seq_read_mib_s,"
+               "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s\n");
+        if (g_opts.empty()) return 0;
+    }
+
+    const std::string lib = text("lib", "");
+    const std::string dir = text("dir", "/var/tmp");
+    const std::string compressor = text("compressor", "zstd");
+    const int block = static_cast<int>(number("block", 16384));
+    const uint64_t file_size = static_cast<uint64_t>(number("file-mb", 256)) << 20;
+    const int reads = static_cast<int>(number("reads", 20000));
+    const uint64_t read_size = static_cast<uint64_t>(number("read-size", 4096));
+    const int writes = static_cast<int>(number("writes", 5000));
+    const uint64_t write_size = static_cast<uint64_t>(number("write-size", 4096));
+    const uint64_t seed = static_cast<uint64_t>(number("seed", 1));
+    const std::string path = dir + "/compare_libs." + lib;
+
+    std::vector<uint8_t> payload;
+    {
+        FILE *in = fopen(text("data", "").c_str(), "rb");
+        if (!in) {
+            fprintf(stderr, "cannot open --data\n");
+            return 2;
+        }
+        payload.resize(file_size);
+        payload.resize(fread(payload.data(), 1, file_size, in));
+        fclose(in);
+    }
+    if (payload.size() < (1u << 20)) {
+        fprintf(stderr, "payload is shorter than 1 MiB\n");
+        return 2;
+    }
+
+    std::unique_ptr<backend> b;
+    if (lib == "stdio") {
+        b = std::make_unique<stdio_backend>(path);
+    } else if (lib == "compio") {
+        b = std::make_unique<compio_backend>(path, compressor, block, number("wal", 1) != 0);
+#ifdef HAVE_ZSTD_SEEKABLE
+    } else if (lib == "zstd-seekable") {
+        b = std::make_unique<zstd_seekable_backend>(path, static_cast<int>(number("level", 5)),
+                                                    static_cast<unsigned>(block));
+#endif
+#ifdef HAVE_ZRAN
+    } else if (lib == "zran") {
+        b = std::make_unique<zran_backend>(path, static_cast<int>(number("level", 6)),
+                                           static_cast<off_t>(number("span", 1 << 20)));
+#endif
+    } else {
+        fprintf(stderr, "unknown or not built in library: %s\n", lib.c_str());
+        return 2;
+    }
+
+    const auto build_start = clock_type::now();
+    if (!b->build(payload)) {
+        fprintf(stderr, "build failed\n");
+        return 1;
+    }
+    const double build_speed = static_cast<double>(payload.size()) / (1 << 20) / seconds_since(build_start);
+    const uint64_t container = b->container_bytes();
+
+    read_speeds before{};
+    if (!measure_reads(*b, payload, reads, read_size, seed, &before)) return 1;
+
+    double overwrite_ops = -1, seq_after = -1, rand_after = -1;
+    if (b->can_modify()) {
+        std::vector<uint8_t> modified = payload;
+        std::mt19937_64 rng(seed + 1);
+        std::vector<uint8_t> noise(write_size);
+        if (!b->open_for_write()) return 1;
+        const auto start = clock_type::now();
+        for (int i = 0; i < writes; i++) {
+            const uint64_t offset = rng() % (payload.size() - write_size);
+            for (auto &byte : noise) byte = static_cast<uint8_t>(rng());
+            memcpy(modified.data() + offset, noise.data(), write_size);
+            b->write_at(offset, noise.data(), write_size);
+        }
+        b->close_write();
+        overwrite_ops = writes / seconds_since(start);
+        read_speeds after{};
+        if (!measure_reads(*b, modified, reads, read_size, seed, &after)) return 1;
+        seq_after = after.sequential_mib_s;
+        rand_after = after.random_ops_s;
+    }
+
+    printf("%s,%s,%llu,%d,%llu,%llu,%.4f,%.1f,%.1f,%.0f,%.0f,%.1f,%.0f\n", lib.c_str(),
+           lib == "compio" ? compressor.c_str() : (lib == "stdio" ? "none" : (lib == "zran" ? "zlib" : "zstd")),
+           static_cast<unsigned long long>(payload.size() >> 20), block,
+           static_cast<unsigned long long>(container), static_cast<unsigned long long>(b->index_bytes()),
+           static_cast<double>(container + b->index_bytes()) / payload.size(), build_speed,
+           before.sequential_mib_s, before.random_ops_s, overwrite_ops, seq_after, rand_after);
+
+    remove(path.c_str());
+    remove((path + ".wal").c_str());
+    return 0;
+}

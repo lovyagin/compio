@@ -21,7 +21,7 @@ Experiments:
   strategy    every allocation strategy, cache on, no defragmentation
   defrag      fragmentation threshold (defragmentation policy), one strategy
   blocksize   block size against file size, with modifications of matching size
-  compare     the optimal compio scenario (the same run the other libraries get)
+  compare     compio against stdio, Seekable Zstd and zran (needs --compare-bin)
 """
 
 import argparse
@@ -60,10 +60,15 @@ def experiments(file_mb, ops):
              **{"file-mb": size, "size-mean": b // 2, "size-sigma": max(1, b // 8)})
         for (b, _), size in itertools.product(blocks, sorted({max(16, file_mb // 4), file_mb}))
     ]
-    exps["compare"] = [
-        dict(base, compressor=c, strategy="best", threshold=30) for c in ("lz4", "zstd")
-    ]
     return exps
+
+
+def compare_runs(file_mb):
+    """Runs of compare_libs: compio against stdio, Seekable Zstd and zran, same payload."""
+    runs = [{"lib": "stdio"}]
+    runs += [{"lib": "compio", "compressor": c} for c in ("lz4", "zstd", "zlib")]
+    runs += [{"lib": "zstd-seekable"}, {"lib": "zran"}]
+    return [dict(r, **{"file-mb": file_mb}) for r in runs]
 
 
 def run_once(binary, params, disk_dir, data):
@@ -82,6 +87,9 @@ def parse(text):
         if line.startswith("# fill:"):
             m = re.search(r"fill: ([\d.]+) MiB/s, container (\d+) bytes, ratio ([\d.]+)", line)
             result["fill_mib_s"], result["fill_container"], result["fill_ratio"] = m.groups()
+        elif line.startswith("# metadata after fill:"):
+            m = re.search(r"fill: (\d+) bytes, ([\d.]+)%", line)
+            result["metadata_fill_bytes"], result["metadata_fill_percent"] = m.groups()
         elif line.startswith("# before:") or line.startswith("# after:"):
             tag = line[2:line.index(":")]
             m = re.search(r"sequential read ([\d.]+) MiB/s, random 4 KiB read (\d+) ops/s", line)
@@ -102,6 +110,25 @@ def parse(text):
     return result
 
 
+def run_compare(args):
+    if not (args.compare_bin and args.data):
+        print("[compare] skipped: needs --compare-bin and --data", file=sys.stderr)
+        return
+    rows = []
+    for idx, params in enumerate(compare_runs(args.file_mb)):
+        print(f"[compare] {idx + 1} {params}", file=sys.stderr, flush=True)
+        cmd = [args.compare_bin, f"--data={args.data}", f"--dir={args.dir}"]
+        cmd += [f"--{k}={v}" for k, v in params.items()]
+        out = subprocess.run(cmd, capture_output=True, text=True)
+        if out.returncode != 0:
+            print(f"  failed: {out.stderr.strip()}", file=sys.stderr)
+            continue
+        header = ("lib,compressor,file_mb,block,container_bytes,index_bytes,ratio,build_mib_s,seq_read_mib_s,"
+                  "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s").split(",")
+        rows.append(dict(zip(header, out.stdout.strip().split(","))))
+    write_csv(os.path.join(args.out, "compare.csv"), rows)
+
+
 def cmd_run(args):
     os.makedirs(args.out, exist_ok=True)
     exps = experiments(args.file_mb, args.ops)
@@ -118,6 +145,8 @@ def cmd_run(args):
                 series_rows.append({"run": idx, **{k: params.get(k, "") for k in params}, **s})
         write_csv(os.path.join(args.out, f"{name}.csv"), rows)
         write_csv(os.path.join(args.out, f"{name}_series.csv"), series_rows)
+    if not args.only or "compare" in args.only:
+        run_compare(args)
 
 
 def write_csv(path, rows):
@@ -192,6 +221,27 @@ def cmd_plot(args):
         fig.savefig(os.path.join(args.out, "sequential.pdf"))
         plt.close(fig)
 
+    summary = os.path.join(args.out, "compare.csv")
+    if os.path.exists(summary):
+        rows = read_csv(summary)
+        names = [r["lib"] if r["lib"] != "compio" else f"compio-{r['compressor']}" for r in rows]
+        fig, axes = plt.subplots(1, 4, figsize=(16.8, 3.4))
+        for ax, (col, label, log) in zip(axes, [("ratio", "container (+ index) / logical size", False),
+                                                ("seq_read_mib_s", "sequential read, MiB/s", False),
+                                                ("rand_read_ops_s", "random 4 KiB read, ops/s", True),
+                                                ("overwrite_ops_s", "random 4 KiB overwrite, ops/s", True)]):
+            values = [float(r[col]) for r in rows]
+            ax.bar(range(len(rows)), [max(v, 0) for v in values])
+            ax.set_xticks(range(len(rows)))
+            ax.set_xticklabels(names, rotation=45, ha="right", fontsize=7)
+            ax.set_ylabel(label)
+            if log:
+                ax.set_yscale("log")
+            ax.grid(alpha=0.3, axis="y")
+        fig.tight_layout()
+        fig.savefig(os.path.join(args.out, "compare.pdf"))
+        plt.close(fig)
+
     summary = os.path.join(args.out, "blocksize.csv")
     if os.path.exists(summary):
         rows = read_csv(summary)
@@ -223,6 +273,7 @@ def main():
     run.add_argument("--data", help="payload file, e.g. webster or enwik9")
     run.add_argument("--file-mb", type=int, default=256)
     run.add_argument("--ops", type=int, default=100000)
+    run.add_argument("--compare-bin", help="path to compare_libs; enables the compare experiment")
     run.add_argument("--only", nargs="*")
     run.set_defaults(func=cmd_run)
     plot = sub.add_parser("plot")
