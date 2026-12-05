@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH= cd -- "$HERE/../.." && pwd)
+VCPKG_ROOT=${VCPKG_ROOT:-"$ROOT/vcpkg"}
+VCPKG_TRIPLET=${VCPKG_TRIPLET:-x64-linux}
+JOBS=${JOBS:-2}
+
+cd "$HERE"
+
+BUILD_DIR="$HERE/build-debug"
+if [ -f "$BUILD_DIR/CMakeCache.txt" ]; then
+    cached_home=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)
+    if [ -n "$cached_home" ] && [ "$cached_home" != "$HERE" ]; then
+        rm -rf "$BUILD_DIR"
+    fi
+fi
+
+./fetch_deps.sh
+
+if [ ! -x "$VCPKG_ROOT/vcpkg" ]; then
+    "$VCPKG_ROOT/bootstrap-vcpkg.sh"
+fi
+
+"$VCPKG_ROOT/vcpkg" install --classic \
+    "lz4:$VCPKG_TRIPLET" \
+    "brotli:$VCPKG_TRIPLET" \
+    --x-install-root="$HERE/.deps/vcpkg_installed"
+
+cmake -S "$HERE" -B "$HERE/build-debug" \
+    -DCMAKE_BUILD_TYPE=Debug \
+    -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+    -DVCPKG_INSTALLED_DIR="$HERE/.deps/vcpkg_installed" \
+    -DVCPKG_MANIFEST_MODE=OFF \
+    -DVCPKG_TARGET_TRIPLET="$VCPKG_TRIPLET"
+
+cmake --build "$HERE/build-debug" -j "$JOBS"

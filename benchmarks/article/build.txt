@@ -1,0 +1,145 @@
+Article benchmark build and test authoring
+
+Standalone build
+----------------
+Run from benchmarks/article:
+
+  ./build.sh
+
+The script downloads the current zstd and zlib/zran sources into .deps/, installs
+lz4 and brotli into .deps/vcpkg_installed, configures an isolated CMake project
+and writes statically linked test binaries to ./bin. It never uses the root
+CMakeLists.txt or writes binaries outside benchmarks/article.
+
+Set JOBS to change the build parallelism:
+
+  JOBS=4 ./build.sh
+
+Debug build
+-----------
+Run from benchmarks/article:
+
+  ./build_debug.sh
+
+It uses a separate build-debug directory, compiles with -O0 -g and writes
+./bin/test_<name>_debug. Release binaries are not overwritten.
+
+Valgrind
+--------
+Run debug binaries under valgrind from benchmarks/article/bin:
+
+  valgrind --suppressions=../valgrind.supp ./test_alloc_compare_debug
+
+The suppression file covers only the known zlib deflate/slide_hash report. It
+does not suppress compio, article bench or test-code findings.
+
+Data
+----
+The benchmark reads files from data/ relative to benchmarks/article/bin.
+Download the Silesia corpus and enwik9 and generate the incompressible source
+with:
+
+  ./fetch_data.sh
+
+The random file is deterministic AES-CTR output. Set SEED to change the sequence
+and RANDOM_BYTES to generate a smaller file for a smoke run:
+
+  SEED=42 RANDOM_BYTES=1048576 ./fetch_data.sh
+
+Run
+---
+From benchmarks/article/bin:
+
+  ./test_example
+
+Release binaries are named after their source file: src/test_example.c becomes
+bin/test_example. Debug binaries add the _debug suffix. CMake also registers one
+CTest entry per test source.
+
+Capture and plots
+-----------------
+`bin/run_test.sh` has `SAVE_TO_FILE`; when set, `run` saves stdout to
+`../results/<test>.csv` and stderr to `../results/<test>.err`.
+
+Copy results to the rendering host and build a PDF per test:
+
+  python3 report/plot_block_performance.py results/test_block_performance.csv
+
+Each `report/plot_<test>.py` writes EPS+PNG 600 DPI, `.tex` tables and
+`<test>.pdf` to `results/report/<test>` by default; `--out` and `--no-pdf` are
+available. The plotting host needs Python 3 with numpy/matplotlib and pdflatex
+or latexmk with epstopdf.
+
+Environment
+-----------
+All tests read these variables in main() through helpers in src/common_config.h:
+
+  COMPIO_BENCH_SEED=<uint64>          default 1, minimum 1
+  COMPIO_BENCH_SIZE=<bytes>           default depends on the test
+                                      (compare 4194304, performance/stability
+                                      134217728, block/threads and block-bounds
+                                      performance 268435456)
+  COMPIO_BENCH_MEASUREMENTS=<uint64>  default 1 for compare, 5 for
+                                      performance and stability
+
+Compare tests and test_stdio_performance also read:
+
+  COMPIO_BENCH_INS_DEL_PERCENT=<0..100>  default 10, insert/delete volume as a
+                                         percentage of the suite byte limit; 0
+                                         stops after the first operation;
+                                         performance-only tests use 100%
+
+Invalid values or values outside the allowed range abort with a diagnostic.
+
+Add another test
+----------------
+1. Copy src/test_example.c to src/test_<name>.c.
+2. Keep its own main(). CMake globs src/test*.c and builds one executable per
+   file; no changes to CMakeLists.txt or the build scripts are needed.
+3. Call configure_test(size) in main() and set measurements. The suite name,
+   seed, stop mode and limit, data mix and output mode come from
+   src/common_config.c; env overrides are described above.
+4. Choose BENCH_STOP_BYTES with target_bytes or BENCH_STOP_OPERATIONS with
+   operations. Random sizes and the final operation make the reached volume and
+   operation count approximate. Add engine and operation configs by copying the
+   examples in the test file. Operation config stop_mode keeps DEFAULT to inherit
+   the test choice. Its operations and target_bytes use 0 for the matching global
+   limit, -50 for 50%, -200 for 200%, and a positive value for an exact limit.
+   Set override_probabilities to true to replace the global data mix with the
+   operation's probabilities. BENCH_OP_RANDOM_AT picks one *_at operation per
+   iteration using operation_weights: values are relative, 0 disables an
+   operation, and at least one weight must be positive. Locality for *_AT
+   positions means that archive_position.local_probability > 0 keeps that share
+   of draws near the previous position; the rest use the global distribution.
+   local_kind selects the implemented local step: UNIFORM is +/- local_span,
+   GAUSSIAN uses local_span as stddev. With archive_position.percent=true
+   local_span is a percent of the logical archive size, otherwise bytes. 0
+   keeps independent global draws. Write-side choices need a data source; zran
+   and seekable-zstd do not support modification operations.
+5. Re-run ./build.sh or ./build_debug.sh; both build all discovered tests.
+
+Compare tests mirror their performance counterparts: operation configs and
+call sequences are written per test, not exposed through the API. The only
+intentional differences are smaller default size/measurements, stdio baselines
+(except test_stdio_performance, which is explicitly a performance test) and
+bench_test_compare_raw(). Read-only engines use one write/read/fixed-read-at
+sequence in both compare and performance. test_cache_compare includes the
+cache-off/local case; some seeds expose a raw difference there, documented in
+compio_bug_hunt.md.
+Keep one engine as the unchanged baseline when adding a new engine
+configuration.
+
+Cleanup
+-------
+From benchmarks/article:
+
+  ./clean.sh results
+  ./clean.sh builds
+  ./clean.sh deps
+  ./clean.sh data
+  ./clean.sh reports
+  ./clean.sh all
+
+Targets may be combined, for example:
+
+  ./clean.sh builds deps

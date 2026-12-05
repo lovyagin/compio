@@ -1,0 +1,9 @@
+{
+   zlib-slide-hash-uninitialised
+   Memcheck:Cond
+   fun:slide_hash
+   fun:fill_window
+   fun:deflate_fast
+   fun:deflate
+   fun:compress2_z
+}
