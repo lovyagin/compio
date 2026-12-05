@@ -27,9 +27,14 @@
 //   --wal=0|1           enable_wal (default 1)
 //   --flush-every=N     publish the header every N operations; compaction runs only at a
 //                       publication (default 0: only the final one at close)
+//   --cold=0|1          drop the page cache before the read measurements (default 0)
 //   --seed=N            random seed (default 1)
 
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -216,14 +221,27 @@ double random_read_speed(compio_file *file, uint64_t read_size, int count, uint6
     return count / seconds_since(start);
 }
 
+// Drops the clean pages of a file from the page cache, so that the next read goes to the disk.
+// Needs no privileges, unlike writing to /proc/sys/vm/drop_caches.
+void drop_page_cache([[maybe_unused]] const std::string &path) {
+#ifndef _WIN32
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return;
+    fdatasync(fd);
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    close(fd);
+#endif
+}
+
 // Both measurements start cold: the archive is synchronised and then read
 // through a separate read-only handle, which has caches of its own.
 void report_read_speed(const char *label, compio_archive *archive, const std::string &path,
-                       const compio_config &cfg, uint64_t seed) {
+                       const compio_config &cfg, uint64_t seed, bool cold) {
     compio_flush(archive);
 
     double speeds[2] = {0.0, 0.0};
     for (int kind = 0; kind < 2; kind++) {
+        if (cold) drop_page_cache(path);
         compio_archive *reader = compio_open_archive(path.c_str(), "r", &cfg);
         compio_file *file = reader ? compio_open_file("data", reader) : nullptr;
         if (file) {
@@ -261,6 +279,7 @@ int main(int argc, char **argv) {
     cfg.cache_size__blocks = static_cast<int>(opt.number("cache-blocks", cfg.cache_size__blocks));
     cfg.enable_wal = opt.number("wal", 1) != 0;
 
+    const bool cold = opt.number("cold", 0) != 0;
     const uint64_t file_size = static_cast<uint64_t>(opt.number("file-mb", 64)) << 20;
     const int64_t total_ops = opt.number("ops", 50000);
     const int64_t window = std::max<int64_t>(1, opt.number("window", 5000));
@@ -325,7 +344,7 @@ int main(int argc, char **argv) {
     const uint64_t metadata = after_fill.size > payload ? after_fill.size - payload : 0;
     printf("# metadata after fill: %llu bytes, %.3f%% of the container\n",
            static_cast<unsigned long long>(metadata), 100.0 * metadata / after_fill.size);
-    report_read_speed("before", archive, path, cfg, seed + 2);
+    report_read_speed("before", archive, path, cfg, seed + 2, cold);
 
     printf("ops,ops_per_s,mib_per_s,logical_bytes,container_bytes,disk_bytes,free_bytes,free_regions,"
            "fragmentation_percent,container_ratio,disk_ratio\n");
@@ -386,7 +405,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    report_read_speed("after", archive, path, cfg, seed + 2);
+    report_read_speed("after", archive, path, cfg, seed + 2, cold);
 
     const uint64_t final_logical = compio_get_size(file);
     const auto close_start = clock_type::now();

@@ -60,6 +60,8 @@ target_link_libraries(parallel_compression PRIVATE compio)
 
 # Comparison with other random-access libraries. Seekable Zstd and zran are not part of the
 # repository: evaluation/fetch_baselines.sh downloads them, and each is built in when present.
+# POSIX only.
+if (NOT WIN32)
 add_executable(compare_libs custom/compare_libs.cpp)
 target_link_libraries(compare_libs PRIVATE compio)
 set(BASELINES ${CMAKE_CURRENT_SOURCE_DIR}/baselines)
@@ -80,4 +82,5 @@ if (EXISTS ${BASELINES}/zstdseek_compress.c)
     else()
         message(STATUS "xxhash not found: compare_libs is built without Seekable Zstd")
     endif()
+endif()
 endif()

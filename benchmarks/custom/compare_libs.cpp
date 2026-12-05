@@ -17,7 +17,9 @@
 //                     [--compressor=zstd] [--level=N] [--span=1048576] [--wal=1] [--seed=1]
 //                     [--header]
 
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -293,8 +295,19 @@ struct read_speeds {
     double random_ops_s;
 };
 
-bool measure_reads(backend &b, const std::vector<uint8_t> &payload, int reads, uint64_t read_size,
+// Drops the clean pages of a file from the page cache, so that the next read goes to the disk.
+// Needs no privileges, unlike writing to /proc/sys/vm/drop_caches.
+void drop_page_cache(const std::string &path) {
+    const int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return;
+    fdatasync(fd);
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    close(fd);
+}
+
+bool measure_reads(backend &b, const std::string &path, bool cold, const std::vector<uint8_t> &payload, int reads, uint64_t read_size,
                    uint64_t seed, read_speeds *out) {
+    if (cold) drop_page_cache(path);
     if (!b.open_for_read()) return false;
     std::vector<uint8_t> buffer(1 << 20);
 
@@ -311,6 +324,11 @@ bool measure_reads(backend &b, const std::vector<uint8_t> &payload, int reads, u
         done += n;
     }
     out->sequential_mib_s = static_cast<double>(done) / (1 << 20) / seconds_since(start);
+    if (cold) {
+        b.close_read();
+        drop_page_cache(path);
+        if (!b.open_for_read()) return false;
+    }
 
     std::mt19937_64 rng(seed);
     start = clock_type::now();
@@ -346,7 +364,7 @@ int main(int argc, char **argv) {
     }
     if (header) {
         printf("lib,compressor,file_mb,block,container_bytes,index_bytes,ratio,build_mib_s,seq_read_mib_s,"
-               "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s\n");
+               "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s,cold\n");
         if (g_opts.empty()) return 0;
     }
 
@@ -361,6 +379,7 @@ int main(int argc, char **argv) {
     const uint64_t write_size = static_cast<uint64_t>(number("write-size", 4096));
     const uint64_t seed = static_cast<uint64_t>(number("seed", 1));
     const std::string path = dir + "/compare_libs." + lib;
+    const bool cold = number("cold", 0) != 0;
 
     std::vector<uint8_t> payload;
     {
@@ -407,7 +426,7 @@ int main(int argc, char **argv) {
     const uint64_t container = b->container_bytes();
 
     read_speeds before{};
-    if (!measure_reads(*b, payload, reads, read_size, seed, &before)) return 1;
+    if (!measure_reads(*b, path, cold, payload, reads, read_size, seed, &before)) return 1;
 
     double overwrite_ops = -1, seq_after = -1, rand_after = -1;
     if (b->can_modify()) {
@@ -425,17 +444,17 @@ int main(int argc, char **argv) {
         b->close_write();
         overwrite_ops = writes / seconds_since(start);
         read_speeds after{};
-        if (!measure_reads(*b, modified, reads, read_size, seed, &after)) return 1;
+        if (!measure_reads(*b, path, cold, modified, reads, read_size, seed, &after)) return 1;
         seq_after = after.sequential_mib_s;
         rand_after = after.random_ops_s;
     }
 
-    printf("%s,%s,%llu,%d,%llu,%llu,%.4f,%.1f,%.1f,%.0f,%.0f,%.1f,%.0f\n", lib.c_str(),
+    printf("%s,%s,%llu,%d,%llu,%llu,%.4f,%.1f,%.1f,%.0f,%.0f,%.1f,%.0f,%d\n", lib.c_str(),
            lib == "compio" ? compressor.c_str() : (lib == "stdio" ? "none" : (lib == "zran" ? "zlib" : "zstd")),
            static_cast<unsigned long long>(payload.size() >> 20), block,
            static_cast<unsigned long long>(container), static_cast<unsigned long long>(b->index_bytes()),
            static_cast<double>(container + b->index_bytes()) / payload.size(), build_speed,
-           before.sequential_mib_s, before.random_ops_s, overwrite_ops, seq_after, rand_after);
+           before.sequential_mib_s, before.random_ops_s, overwrite_ops, seq_after, rand_after, cold ? 1 : 0);
 
     remove(path.c_str());
     remove((path + ".wal").c_str());

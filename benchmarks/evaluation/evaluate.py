@@ -19,6 +19,7 @@ Usage:
 
 Experiments:
   sequential  fill and read speed and ratio per compressor and file size
+  cold        the same with the page cache dropped before every read measurement
   cache       cache on and off, fixed strategy, no defragmentation
   strategy    every allocation strategy, cache on, no defragmentation
   defrag      fragmentation threshold (defragmentation policy), one strategy
@@ -49,6 +50,7 @@ def experiments(file_mb, ops):
     ]
     # The working set (about 60% of a 64 MiB file after compression) fits into the larger
     # caches, so the sweep shows where the cache starts to matter.
+    exps["cold"] = [dict(run, cold=1) for run in exps["sequential"]]
     exps["cache"] = [
         dict(base, compressor="lz4", strategy="best", threshold=100, **{"file-mb": min(file_mb, 64), "cache-blocks": cache})
         for cache in (0, 256, 1024, 4096, 16384)
@@ -78,7 +80,7 @@ def compare_runs(file_mb):
     runs = [{"lib": "stdio"}]
     runs += [{"lib": "compio", "compressor": c} for c in ("lz4", "zstd", "zlib")]
     runs += [{"lib": "zstd-seekable"}, {"lib": "zran"}]
-    return [dict(r, **{"file-mb": file_mb}) for r in runs]
+    return [dict(r, **{"file-mb": file_mb, "cold": cold}) for cold in (0, 1) for r in runs]
 
 
 def run_once(binary, params, disk_dir, data):
@@ -125,7 +127,7 @@ def run_compare(args):
         print("[compare] skipped: needs --compare-bin and --data", file=sys.stderr)
         return
     header = ("lib,compressor,file_mb,block,container_bytes,index_bytes,ratio,build_mib_s,seq_read_mib_s,"
-              "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s").split(",")
+              "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s,cold").split(",")
     rows = []
     for idx, params in enumerate(compare_runs(args.compare_mb)):
         reps = []
@@ -203,6 +205,30 @@ def read_csv(path):
         return list(csv.DictReader(f))
 
 
+def plot_sequential(plt, out_dir, name):
+    summary = os.path.join(out_dir, f"{name}.csv")
+    if not os.path.exists(summary):
+        return
+    rows = read_csv(summary)
+    fig, axes = plt.subplots(1, 3, figsize=(12.6, 3.4))
+    for ax, (col, label) in zip(axes, [("fill_mib_s", "write, MiB/s"),
+                                       ("before_seq_mib_s", "sequential read, MiB/s"),
+                                       ("fill_ratio", "container size / logical size")]):
+        for size in dict.fromkeys(r["file-mb"] for r in rows):
+            pts = [r for r in rows if r["file-mb"] == size]
+            ax.bar([i + 0.4 * list(dict.fromkeys(r["file-mb"] for r in rows)).index(size)
+                    for i in range(len(pts))],
+                   [float(r[col]) for r in pts], width=0.4, label=f"{size} MiB")
+        ax.set_xticks([i + 0.2 for i in range(len(COMPRESSORS))])
+        ax.set_xticklabels([r["compressor"] for r in rows if r["file-mb"] == rows[0]["file-mb"]])
+        ax.set_ylabel(label)
+        ax.grid(alpha=0.3, axis="y")
+    axes[0].legend(fontsize=7)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, f"{name}.pdf"))
+    plt.close(fig)
+
+
 def cmd_plot(args):
     import matplotlib
 
@@ -235,31 +261,14 @@ def cmd_plot(args):
         fig.savefig(os.path.join(args.out, f"{name}.pdf"))
         plt.close(fig)
 
-    summary = os.path.join(args.out, "sequential.csv")
-    if os.path.exists(summary):
-        rows = read_csv(summary)
-        fig, axes = plt.subplots(1, 3, figsize=(12.6, 3.4))
-        for ax, (col, label) in zip(axes, [("fill_mib_s", "write, MiB/s"),
-                                           ("before_seq_mib_s", "sequential read, MiB/s"),
-                                           ("fill_ratio", "container size / logical size")]):
-            for size in dict.fromkeys(r["file-mb"] for r in rows):
-                pts = [r for r in rows if r["file-mb"] == size]
-                ax.bar([i + 0.4 * list(dict.fromkeys(r["file-mb"] for r in rows)).index(size)
-                        for i in range(len(pts))],
-                       [float(r[col]) for r in pts], width=0.4, label=f"{size} MiB")
-            ax.set_xticks([i + 0.2 for i in range(len(COMPRESSORS))])
-            ax.set_xticklabels([r["compressor"] for r in rows if r["file-mb"] == rows[0]["file-mb"]])
-            ax.set_ylabel(label)
-            ax.grid(alpha=0.3, axis="y")
-        axes[0].legend(fontsize=7)
-        fig.tight_layout()
-        fig.savefig(os.path.join(args.out, "sequential.pdf"))
-        plt.close(fig)
+    for name in ("sequential", "cold"):
+        plot_sequential(plt, args.out, name)
 
     summary = os.path.join(args.out, "compare.csv")
     if os.path.exists(summary):
         rows = read_csv(summary)
-        names = [r["lib"] if r["lib"] != "compio" else f"compio-{r['compressor']}" for r in rows]
+        names = [(r["lib"] if r["lib"] != "compio" else f"compio-{r['compressor']}") + (" cold" if r["cold"] == "1" else "")
+                 for r in rows]
         fig, axes = plt.subplots(1, 4, figsize=(16.8, 3.4))
         for ax, (col, label, log) in zip(axes, [("ratio", "container (+ index) / logical size", False),
                                                 ("seq_read_mib_s", "sequential read, MiB/s", False),

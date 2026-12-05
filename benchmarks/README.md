@@ -50,7 +50,8 @@ python3 benchmarks/evaluation/evaluate.py plot --out results
 ```
 
 `--data` takes any file (webster from the Silesia corpus, enwik9); the sweeps built on
-`random_modification` use its first 32 MiB as the payload. Run on a real disk, not tmpfs.
+`random_modification` use its first 32 MiB as the payload. Run on a real disk, not tmpfs. The `cold` experiment and the cold rows of the comparison drop the file
+from the page cache before each read measurement (`--cold=1`, via `posix_fadvise`, no root needed).
 The defragmentation sweep uses a mix of overwrites, inserts and erases and publishes the header
 twice per interval (`--flush-every`), because compaction runs only at a publication that finds
 space unused over a whole interval. `random_modification` also reports the share of metadata in the container after the initial
@@ -70,8 +71,8 @@ benchmarks/evaluation/fetch_baselines.sh      # sources of Seekable Zstd and zra
 ```
 
 Seekable Zstd needs the xxhash development package. Pass `--compare-bin` to `evaluate.py run`
-to include this comparison in the sweeps. The files stay in the page cache, so read speeds
-compare the libraries' own overhead, not the disk.
+to include this comparison in the sweeps. Without `--cold=1` the files stay in the page cache, so read speeds
+compare the libraries' own overhead, not the disk; with it every read measurement starts from the disk.
 
 ### 2. **Fragmentation Benchmark** (`fragmentation_benchmark`)
 Advanced parametric grid testing for memory fragmentation under realistic workloads.
