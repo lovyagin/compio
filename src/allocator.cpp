@@ -42,20 +42,55 @@ free_blocks_manager::free_blocks_manager(const uint64_t *file_size)
     assert(file_size_ != nullptr);
 }
 
+void free_blocks_manager::set_chunk_max(size_t chunk, uint64_t value) {
+    if (chunk >= chunk_cap_) {
+        size_t cap = chunk_cap_ == 0 ? 16 : chunk_cap_;
+        while (cap <= chunk)
+            cap *= 2;
+        std::vector<uint64_t> grown(2 * cap, 0);
+        std::copy(chunk_tree_.begin() + static_cast<std::ptrdiff_t>(chunk_cap_), chunk_tree_.end(),
+                  grown.begin() + static_cast<std::ptrdiff_t>(cap));
+        for (size_t i = cap - 1; i > 0; --i)
+            grown[i] = std::max(grown[2 * i], grown[2 * i + 1]);
+        chunk_tree_ = std::move(grown);
+        chunk_cap_ = cap;
+    }
+    size_t i = chunk_cap_ + chunk;
+    chunk_tree_[i] = value;
+    for (i >>= 1; i > 0; i >>= 1)
+        chunk_tree_[i] = std::max(chunk_tree_[2 * i], chunk_tree_[2 * i + 1]);
+}
+
 free_blocks_manager::region_map::iterator
 free_blocks_manager::insert_region(region_map::iterator hint, uint64_t offset, uint64_t size) {
     by_size_.emplace(size, offset);
+    const size_t chunk = offset >> chunk_shift_;
+    if (chunk >= chunk_cap_ || size > chunk_tree_[chunk_cap_ + chunk])
+        set_chunk_max(chunk, size);
     return by_offset_.emplace_hint(hint, offset, size);
 }
 
 free_blocks_manager::region_map::iterator free_blocks_manager::erase_region(region_map::iterator it) {
     by_size_.erase({it->second, it->first});
-    return by_offset_.erase(it);
+    const size_t chunk = it->first >> chunk_shift_;
+    const bool was_largest = it->second == chunk_tree_[chunk_cap_ + chunk];
+    it = by_offset_.erase(it);
+    if (was_largest) {
+        // The chunk holds a few regions, so a rescan is cheap.
+        uint64_t largest = 0;
+        for (auto r = by_offset_.lower_bound(static_cast<uint64_t>(chunk) << chunk_shift_);
+             r != by_offset_.end() && (r->first >> chunk_shift_) == chunk; ++r)
+            largest = std::max(largest, r->second);
+        set_chunk_max(chunk, largest);
+    }
+    return it;
 }
 
 void free_blocks_manager::clear_regions() {
     by_offset_.clear();
     by_size_.clear();
+    chunk_tree_.clear();
+    chunk_cap_ = 0;
     next_fit_cursor_ = 0;
     total_free_ = 0;
     fragmentation_dirty_ = true;
@@ -505,10 +540,15 @@ bool free_blocks_manager::load_from_file(compio_archive *archive) {
 // Private helper methods
 
 free_blocks_manager::region_map::iterator free_blocks_manager::find_first_fit(const uint64_t size) {
-    // Nothing fits: skip the walk over every region.
-    if (by_size_.rbegin()->first < size)
+    // Nothing fits: skip the descent.
+    if (chunk_cap_ == 0 || chunk_tree_[1] < size)
         return by_offset_.end();
-    return std::find_if(by_offset_.begin(), by_offset_.end(),
+    // The leftmost chunk with a region that fits, then the first such region inside it.
+    size_t node = 1;
+    while (node < chunk_cap_)
+        node = chunk_tree_[2 * node] >= size ? 2 * node : 2 * node + 1;
+    const size_t chunk = node - chunk_cap_;
+    return std::find_if(by_offset_.lower_bound(static_cast<uint64_t>(chunk) << chunk_shift_), by_offset_.end(),
                         [size](const auto &region) { return region.second >= size; });
 }
 
