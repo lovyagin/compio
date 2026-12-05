@@ -35,6 +35,51 @@ python3 ../../benchmarks/cantor_compare.py ./cantor_set --runs 5 --dir /path/on/
 The expected dimension is `ln(m^n p) / ln(m)`; the run prints it next to the measured one.
 Wall time depends on the disk, so compare the `cpu_seconds` line as well.
 
+### Evaluation sweeps (`evaluation/evaluate.py`)
+Runs the evaluation experiments as sweeps of `random_modification`
+(sequential speed per compressor, cache on and off, allocation strategies, defragmentation
+threshold, block size against file size; each configuration is repeated `--reps` times and the
+median is reported) and plots them. Each experiment writes a summary CSV
+(one row per run) and a series CSV (one row per window of modifications, so the degradation
+is visible over time).
+
+```bash
+python3 benchmarks/evaluation/evaluate.py run --bin build/benchmarks/random_modification \
+    --out results --dir /path/on/disk --data webster --file-mb 256 --ops 100000
+python3 benchmarks/evaluation/evaluate.py plot --out results
+```
+
+`--data` takes any file (webster from the Silesia corpus, enwik9); the sweeps built on
+`random_modification` use its first 32 MiB as the payload. Run on a real disk, not tmpfs. The `cold` experiment and the cold rows of the comparison drop the file
+from the page cache before each read measurement (`--cold=1`, via `posix_fadvise`, no root needed).
+The defragmentation sweep uses a mix of overwrites, inserts and erases and publishes the header
+twice per interval (`--flush-every`), because compaction runs only at a publication that finds
+space unused over a whole interval. `random_modification` also reports the share of metadata in the container after the initial
+fill (container size minus the bytes the compressor produced).
+
+### Comparison with other libraries (`compare_libs`)
+Builds a container with one library from the first `--file-mb` MiB of `--data`, then measures
+sequential read, random 4 KiB read and, for the libraries that can modify data in place,
+random overwrites and the read speeds after them. Every read is checked against the payload.
+Libraries: `stdio`, `compio`, `zstd-seekable` (Seekable Zstd, read only) and `zran` (gzip with
+an access-point index, read only; the index size is counted into the container).
+
+```bash
+benchmarks/evaluation/fetch_baselines.sh      # sources of Seekable Zstd and zran, then re-run cmake
+./build/benchmarks/compare_libs --header
+./build/benchmarks/compare_libs --lib=compio --compressor=zstd --data=enwik9 --file-mb=1024 --dir=/path/on/disk
+```
+
+`--pattern=hot` reads with the profile of the optimal-usage experiment: gamma distributed read sizes
+(shape 2, scale 4096) inside a 128 KiB hot region that moves every `--switch` reads. `evaluate.py`
+runs it as the `hotregion` experiment, and the `sparse` experiment compares defragmentation with and
+without hole punching (`--punch-holes=1`), where the container size and the disk usage differ.
+On macOS cold reads fall back to warm ones: there is no `posix_fadvise` there.
+
+Seekable Zstd needs the xxhash development package. Pass `--compare-bin` to `evaluate.py run`
+to include this comparison in the sweeps. Without `--cold=1` the files stay in the page cache, so read speeds
+compare the libraries' own overhead, not the disk; with it every read measurement starts from the disk.
+
 ### 2. **Fragmentation Benchmark** (`fragmentation_benchmark`)
 Advanced parametric grid testing for memory fragmentation under realistic workloads.
 

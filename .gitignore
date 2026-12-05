@@ -102,3 +102,4 @@ fragmentation_results_report.txt
 bench_*.tmp
 bench_*.tmp.wal
 build*/
+benchmarks/baselines/
