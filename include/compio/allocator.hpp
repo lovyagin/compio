@@ -192,6 +192,10 @@ private:
 
     region_map by_offset_;                              /**< Free regions: offset -> size */
     std::set<std::pair<uint64_t, uint64_t>> by_size_;   /**< The same regions as (size, offset) */
+    /** Largest region starting in each chunk of the file, as a max segment tree (leaves from index chunk_cap_) */
+    static constexpr unsigned chunk_shift_ = 20;
+    std::vector<uint64_t> chunk_tree_;
+    size_t chunk_cap_ = 0;
     uint64_t next_fit_cursor_ = 0;                      /**< Offset the next NEXT_FIT search starts from */
     uint64_t total_free_;                               /**< Total free space in bytes */
     const uint64_t *file_size_;                         /**< Reference to total file size */
@@ -211,6 +215,8 @@ private:
     region_map::iterator insert_region(region_map::iterator hint, uint64_t offset, uint64_t size);
     region_map::iterator erase_region(region_map::iterator it);
     void clear_regions();
+    /** Sets the largest region of a chunk and refreshes the tree above it */
+    void set_chunk_max(size_t chunk, uint64_t value);
 
     /** Take the start of a region, leaving the rest free */
     uint64_t take_region(region_map::iterator target, uint64_t size);
