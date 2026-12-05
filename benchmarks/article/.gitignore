@@ -1,0 +1,41 @@
+build/
+build-debug/
+.deps/
+bench_tests
+bench_tests_debug
+bin/bench_tests
+bin/bench_tests_debug
+bin/test_*
+enwik9
+webster
+*.zip
+*.compio
+*.wal
+*.raw
+article_compare_*
+bin/data/
+bin/out/
+__pycache__/
+*.pyc
+
+# LaTeX build artifacts
+*.aux
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*-eps-converted-to.pdf
+
+# Archives
+*.tar
+*.tar.gz
+*.tgz
+*.tar.bz2
+*.tbz2
+*.tar.xz
+*.txz
+*.7z
+*.rar
+
+# Generated benchmark outputs (CSV/logs, reports, figures, tables)
+results/

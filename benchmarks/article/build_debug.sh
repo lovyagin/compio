@@ -19,7 +19,22 @@ fi
 
 ./fetch_deps.sh
 
+if [ ! -f "$VCPKG_ROOT/bootstrap-vcpkg.sh" ] && [ "$VCPKG_ROOT" = "$ROOT/vcpkg" ]; then
+    if command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        if ! git -C "$ROOT" submodule update --init --recursive vcpkg; then
+            printf '%s\n' "error: failed to initialize the vcpkg submodule" \
+                "set VCPKG_ROOT to an existing vcpkg checkout" >&2
+            exit 1
+        fi
+    fi
+fi
+
 if [ ! -x "$VCPKG_ROOT/vcpkg" ]; then
+    if [ ! -f "$VCPKG_ROOT/bootstrap-vcpkg.sh" ]; then
+        printf '%s\n' "error: vcpkg is not initialized at $VCPKG_ROOT" \
+            "run 'git submodule update --init --recursive' or set VCPKG_ROOT" >&2
+        exit 1
+    fi
     "$VCPKG_ROOT/bootstrap-vcpkg.sh"
 fi
 
