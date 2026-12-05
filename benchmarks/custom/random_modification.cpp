@@ -227,8 +227,12 @@ void drop_page_cache([[maybe_unused]] const std::string &path) {
 #ifndef _WIN32
     const int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) return;
+#ifdef __linux__
     fdatasync(fd);
     posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#else
+    fsync(fd); // no portable way to evict the pages: the cold figures are warm there
+#endif
     close(fd);
 #endif
 }

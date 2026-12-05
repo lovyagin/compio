@@ -24,7 +24,9 @@ Experiments:
   strategy    every allocation strategy, cache on, no defragmentation
   defrag      fragmentation threshold (defragmentation policy), one strategy
   blocksize   block size against file size, with modifications of matching size
+  sparse      defragmentation with and without hole punching: container size against disk usage
   compare     compio against stdio, Seekable Zstd and zran (needs --compare-bin)
+  hotregion   the same libraries under reads that concentrate in a moving hot region
 """
 
 import argparse
@@ -66,6 +68,12 @@ def experiments(file_mb, ops):
              **{"flush-every": max(1, ops // 100)})
         for t in (100, 15, 10, 7, 5)
     ]
+    exps["sparse"] = [
+        dict(base, compressor="lz4", strategy="best", threshold=t, overwrite=50, insert=25, erase=25,
+             **{"flush-every": max(1, ops // 100), "punch-holes": holes})
+        for t in (100, 10)
+        for holes in (0, 1)
+    ]
     blocks = [(4096, "4096"), (16384, "16384"), (65536, "65536")]
     exps["blocksize"] = [
         dict(base, compressor="lz4", strategy="best", threshold=100, block=b,
@@ -81,6 +89,15 @@ def compare_runs(file_mb):
     runs += [{"lib": "compio", "compressor": c} for c in ("lz4", "zstd", "zlib")]
     runs += [{"lib": "zstd-seekable"}, {"lib": "zran"}]
     return [dict(r, **{"file-mb": file_mb, "cold": cold}) for cold in (0, 1) for r in runs]
+
+
+def hot_runs(file_mb):
+    """Reads in a hot region of 128 KiB that moves every `switch` reads (switch 1 is uniform)."""
+    runs = [{"lib": "stdio"}, {"lib": "zran"}]
+    runs += [{"lib": "compio", "compressor": "zstd", "block": b} for b in (4096, 16384, 65536)]
+    runs += [{"lib": "zstd-seekable", "block": b} for b in (4096, 16384, 65536)]
+    return [dict(r, **{"file-mb": file_mb, "cold": cold, "pattern": "hot", "switch": sw})
+            for sw in (1, 64, 4096) for cold in (0, 1) for r in runs]
 
 
 def run_once(binary, params, disk_dir, data):
@@ -122,17 +139,17 @@ def parse(text):
     return result
 
 
-def run_compare(args):
+def run_compare(args, name, runs):
     if not (args.compare_bin and args.data):
-        print("[compare] skipped: needs --compare-bin and --data", file=sys.stderr)
+        print(f"[{name}] skipped: needs --compare-bin and --data", file=sys.stderr)
         return
     header = ("lib,compressor,file_mb,block,container_bytes,index_bytes,ratio,build_mib_s,seq_read_mib_s,"
-              "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s,cold").split(",")
+              "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s,cold,pattern,switch").split(",")
     rows = []
-    for idx, params in enumerate(compare_runs(args.compare_mb)):
+    for idx, params in enumerate(runs):
         reps = []
         for rep in range(args.reps):
-            print(f"[compare] {idx + 1} rep {rep + 1}/{args.reps} {params}", file=sys.stderr, flush=True)
+            print(f"[{name}] {idx + 1}/{len(runs)} rep {rep + 1}/{args.reps} {params}", file=sys.stderr, flush=True)
             cmd = [args.compare_bin, f"--data={args.data}", f"--dir={args.dir}"]
             cmd += [f"--{k}={v}" for k, v in params.items()]
             out = subprocess.run(cmd, capture_output=True, text=True)
@@ -142,7 +159,7 @@ def run_compare(args):
             reps.append(dict(zip(header, out.stdout.strip().split(","))))
         if reps:
             rows.append(aggregate(reps))
-    write_csv(os.path.join(args.out, "compare.csv"), rows)
+    write_csv(os.path.join(args.out, f"{name}.csv"), rows)
 
 
 def median_of(values):
@@ -183,7 +200,9 @@ def cmd_run(args):
         write_csv(os.path.join(args.out, f"{name}_runs.csv"), raw_rows)
         write_csv(os.path.join(args.out, f"{name}_series.csv"), series_rows)
     if not args.only or "compare" in args.only:
-        run_compare(args)
+        run_compare(args, "compare", compare_runs(args.compare_mb))
+    if not args.only or "hotregion" in args.only:
+        run_compare(args, "hotregion", hot_runs(args.hot_mb))
 
 
 def write_csv(path, rows):
@@ -319,6 +338,7 @@ def main():
     run.add_argument("--ops", type=int, default=100000)
     run.add_argument("--reps", type=int, default=3, help="repetitions per configuration, median is reported")
     run.add_argument("--compare-mb", type=int, default=1024, help="file size of the library comparison")
+    run.add_argument("--hot-mb", type=int, default=256, help="file size of the hot-region comparison")
     run.add_argument("--compare-bin", help="path to compare_libs; enables the compare experiment")
     run.add_argument("--only", nargs="*")
     run.set_defaults(func=cmd_run)

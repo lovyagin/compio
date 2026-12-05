@@ -15,7 +15,11 @@
 // Usage: compare_libs --lib=NAME --data=PATH [--file-mb=256] [--dir=PATH] [--block=16384]
 //                     [--reads=20000] [--read-size=4096] [--writes=5000] [--write-size=4096]
 //                     [--compressor=zstd] [--level=N] [--span=1048576] [--wal=1] [--seed=1]
-//                     [--header]
+//                     [--pattern=uniform|hot] [--switch=1] [--header]
+//
+// --pattern=hot reads with the access profile of the optimal-usage experiment: the size of a read is
+// gamma distributed (shape 2, scale 4096, at most 128 KiB), the offset is uniform inside a hot
+// region of 128 KiB, and the region moves to a random place every --switch reads.
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -300,10 +304,42 @@ struct read_speeds {
 void drop_page_cache(const std::string &path) {
     const int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) return;
+#ifdef __linux__
     fdatasync(fd);
     posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#else
+    fsync(fd); // no portable way to evict the pages: the cold figures are warm there
+#endif
     close(fd);
 }
+
+struct access_pattern {
+    bool hot = false;
+    uint64_t switch_every = 1;
+    static constexpr uint64_t region = 128 << 10;
+    std::mt19937_64 rng;
+    std::gamma_distribution<double> gamma{2.0, 4096.0};
+    uint64_t region_start = 0, left = 0;
+
+    // Offset and size of the next read inside a payload of the given length.
+    void next(uint64_t length, uint64_t fixed_size, uint64_t *offset, uint64_t *size) {
+        if (!hot) {
+            *size = fixed_size;
+            *offset = rng() % (length - fixed_size);
+            return;
+        }
+        if (left == 0) {
+            region_start = rng() % (length - region);
+            left = switch_every;
+        }
+        left--;
+        *size = std::clamp<uint64_t>(static_cast<uint64_t>(gamma(rng)), 1, region);
+        *offset = region_start + rng() % (region - *size + 1);
+    }
+};
+
+bool g_hot = false;
+uint64_t g_switch = 1;
 
 bool measure_reads(backend &b, const std::string &path, bool cold, const std::vector<uint8_t> &payload, int reads, uint64_t read_size,
                    uint64_t seed, read_speeds *out) {
@@ -330,12 +366,16 @@ bool measure_reads(backend &b, const std::string &path, bool cold, const std::ve
         if (!b.open_for_read()) return false;
     }
 
-    std::mt19937_64 rng(seed);
+    access_pattern pattern;
+    pattern.rng.seed(seed);
+    pattern.hot = g_hot;
+    pattern.switch_every = g_switch;
     start = clock_type::now();
     for (int i = 0; i < reads; i++) {
-        const uint64_t offset = rng() % (payload.size() - read_size);
-        const uint64_t n = b.read_at(offset, buffer.data(), read_size);
-        if (n != read_size || !verify(payload, offset, buffer.data(), n)) {
+        uint64_t offset = 0, size = 0;
+        pattern.next(payload.size(), read_size, &offset, &size);
+        const uint64_t n = b.read_at(offset, buffer.data(), size);
+        if (n != size || !verify(payload, offset, buffer.data(), n)) {
             fprintf(stderr, "random read mismatch at %llu\n", static_cast<unsigned long long>(offset));
             b.close_read();
             return false;
@@ -364,7 +404,7 @@ int main(int argc, char **argv) {
     }
     if (header) {
         printf("lib,compressor,file_mb,block,container_bytes,index_bytes,ratio,build_mib_s,seq_read_mib_s,"
-               "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s,cold\n");
+               "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s,cold,pattern,switch\n");
         if (g_opts.empty()) return 0;
     }
 
@@ -380,6 +420,8 @@ int main(int argc, char **argv) {
     const uint64_t seed = static_cast<uint64_t>(number("seed", 1));
     const std::string path = dir + "/compare_libs." + lib;
     const bool cold = number("cold", 0) != 0;
+    g_hot = text("pattern", "uniform") == "hot";
+    g_switch = std::max<uint64_t>(1, static_cast<uint64_t>(number("switch", 1)));
 
     std::vector<uint8_t> payload;
     {
@@ -449,12 +491,13 @@ int main(int argc, char **argv) {
         rand_after = after.random_ops_s;
     }
 
-    printf("%s,%s,%llu,%d,%llu,%llu,%.4f,%.1f,%.1f,%.0f,%.0f,%.1f,%.0f,%d\n", lib.c_str(),
+    printf("%s,%s,%llu,%d,%llu,%llu,%.4f,%.1f,%.1f,%.0f,%.0f,%.1f,%.0f,%d,%s,%llu\n", lib.c_str(),
            lib == "compio" ? compressor.c_str() : (lib == "stdio" ? "none" : (lib == "zran" ? "zlib" : "zstd")),
            static_cast<unsigned long long>(payload.size() >> 20), block,
            static_cast<unsigned long long>(container), static_cast<unsigned long long>(b->index_bytes()),
            static_cast<double>(container + b->index_bytes()) / payload.size(), build_speed,
-           before.sequential_mib_s, before.random_ops_s, overwrite_ops, seq_after, rand_after, cold ? 1 : 0);
+           before.sequential_mib_s, before.random_ops_s, overwrite_ops, seq_after, rand_after, cold ? 1 : 0, g_hot ? "hot" : "uniform",
+           static_cast<unsigned long long>(g_hot ? g_switch : 0));
 
     remove(path.c_str());
     remove((path + ".wal").c_str());

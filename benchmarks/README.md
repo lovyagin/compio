@@ -70,6 +70,12 @@ benchmarks/evaluation/fetch_baselines.sh      # sources of Seekable Zstd and zra
 ./build/benchmarks/compare_libs --lib=compio --compressor=zstd --data=enwik9 --file-mb=1024 --dir=/path/on/disk
 ```
 
+`--pattern=hot` reads with the profile of the optimal-usage experiment: gamma distributed read sizes
+(shape 2, scale 4096) inside a 128 KiB hot region that moves every `--switch` reads. `evaluate.py`
+runs it as the `hotregion` experiment, and the `sparse` experiment compares defragmentation with and
+without hole punching (`--punch-holes=1`), where the container size and the disk usage differ.
+On macOS cold reads fall back to warm ones: there is no `posix_fadvise` there.
+
 Seekable Zstd needs the xxhash development package. Pass `--compare-bin` to `evaluate.py run`
 to include this comparison in the sweeps. Without `--cold=1` the files stay in the page cache, so read speeds
 compare the libraries' own overhead, not the disk; with it every read measurement starts from the disk.
