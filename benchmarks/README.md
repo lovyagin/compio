@@ -35,6 +35,22 @@ python3 ../../benchmarks/cantor_compare.py ./cantor_set --runs 5 --dir /path/on/
 The expected dimension is `ln(m^n p) / ln(m)`; the run prints it next to the measured one.
 Wall time depends on the disk, so compare the `cpu_seconds` line as well.
 
+### Evaluation sweeps (`evaluation/evaluate.py`)
+Runs the evaluation experiments as sweeps of `random_modification`
+(sequential speed per compressor, cache on and off, allocation strategies, defragmentation
+threshold, block size against file size) and plots them. Each experiment writes a summary CSV
+(one row per run) and a series CSV (one row per window of modifications, so the degradation
+is visible over time).
+
+```bash
+python3 benchmarks/evaluation/evaluate.py run --bin build/benchmarks/random_modification \
+    --out results --dir /path/on/disk --data webster --file-mb 256 --ops 100000
+python3 benchmarks/evaluation/evaluate.py plot --out results
+```
+
+`--data` takes any file (webster from the Silesia corpus, enwik9); only its first 32 MiB are
+used as the payload. Run on a real disk, not tmpfs.
+
 ### 2. **Fragmentation Benchmark** (`fragmentation_benchmark`)
 Advanced parametric grid testing for memory fragmentation under realistic workloads.
 
