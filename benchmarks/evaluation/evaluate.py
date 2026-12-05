@@ -6,13 +6,15 @@ file, applies random modifications, and reports the container state per window o
 operations plus sequential and random read speed before and after. Two files come out
 per experiment in the output directory:
 
-  <experiment>.csv         one row per run: parameters, fill speed, ratios, read speed
-                           before and after, speed of the first and last window
-  <experiment>_series.csv  one row per window of every run (degradation over time)
+  <experiment>.csv         one row per configuration: parameters, fill speed, ratios, read speed
+                           before and after, speed of the first and last window; the median
+                           over --reps repetitions with different seeds
+  <experiment>_runs.csv    the same, one row per repetition
+  <experiment>_series.csv  one row per window of every configuration (median over repetitions)
 
 Usage:
   evaluate.py run  --bin PATH_TO/random_modification --out DIR [--dir DISK_DIR]
-                   [--data FILE] [--file-mb 256] [--ops 100000] [--only NAME ...]
+                   [--data FILE] [--file-mb 256] [--ops 100000] [--reps 3] [--only NAME ...]
   evaluate.py plot --out DIR
 
 Experiments:
@@ -29,6 +31,7 @@ import csv
 import itertools
 import os
 import re
+import statistics
 import subprocess
 import sys
 
@@ -44,15 +47,22 @@ def experiments(file_mb, ops):
         for c in COMPRESSORS
         for size in sorted({max(16, file_mb // 4), file_mb})
     ]
+    # The working set (about 60% of a 64 MiB file after compression) fits into the larger
+    # caches, so the sweep shows where the cache starts to matter.
     exps["cache"] = [
-        dict(base, compressor="lz4", strategy="best", threshold=100, **{"cache-blocks": cache})
-        for cache in (0, 8192)
+        dict(base, compressor="lz4", strategy="best", threshold=100, **{"file-mb": min(file_mb, 64), "cache-blocks": cache})
+        for cache in (0, 256, 1024, 4096, 16384)
     ]
     exps["strategy"] = [
         dict(base, compressor="lz4", strategy=s, threshold=100) for s in ("first", "best", "worst", "next")
     ]
+    # Compaction runs at a publication that finds enough space unused over a whole interval,
+    # so the workload mixes inserts and erases and publishes twice per interval, as an
+    # application does when it goes idle.
     exps["defrag"] = [
-        dict(base, compressor="lz4", strategy="best", threshold=t) for t in (100, 50, 30, 10)
+        dict(base, compressor="lz4", strategy="best", threshold=t, overwrite=50, insert=25, erase=25,
+             **{"flush-every": max(1, ops // 100)})
+        for t in (100, 15, 10, 7, 5)
     ]
     blocks = [(4096, "4096"), (16384, "16384"), (65536, "65536")]
     exps["blocksize"] = [
@@ -114,19 +124,37 @@ def run_compare(args):
     if not (args.compare_bin and args.data):
         print("[compare] skipped: needs --compare-bin and --data", file=sys.stderr)
         return
+    header = ("lib,compressor,file_mb,block,container_bytes,index_bytes,ratio,build_mib_s,seq_read_mib_s,"
+              "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s").split(",")
     rows = []
-    for idx, params in enumerate(compare_runs(args.file_mb)):
-        print(f"[compare] {idx + 1} {params}", file=sys.stderr, flush=True)
-        cmd = [args.compare_bin, f"--data={args.data}", f"--dir={args.dir}"]
-        cmd += [f"--{k}={v}" for k, v in params.items()]
-        out = subprocess.run(cmd, capture_output=True, text=True)
-        if out.returncode != 0:
-            print(f"  failed: {out.stderr.strip()}", file=sys.stderr)
-            continue
-        header = ("lib,compressor,file_mb,block,container_bytes,index_bytes,ratio,build_mib_s,seq_read_mib_s,"
-                  "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s").split(",")
-        rows.append(dict(zip(header, out.stdout.strip().split(","))))
+    for idx, params in enumerate(compare_runs(args.compare_mb)):
+        reps = []
+        for rep in range(args.reps):
+            print(f"[compare] {idx + 1} rep {rep + 1}/{args.reps} {params}", file=sys.stderr, flush=True)
+            cmd = [args.compare_bin, f"--data={args.data}", f"--dir={args.dir}"]
+            cmd += [f"--{k}={v}" for k, v in params.items()]
+            out = subprocess.run(cmd, capture_output=True, text=True)
+            if out.returncode != 0:
+                print(f"  failed: {out.stderr.strip()}", file=sys.stderr)
+                break
+            reps.append(dict(zip(header, out.stdout.strip().split(","))))
+        if reps:
+            rows.append(aggregate(reps))
     write_csv(os.path.join(args.out, "compare.csv"), rows)
+
+
+def median_of(values):
+    try:
+        nums = [float(v) for v in values]
+    except ValueError:
+        return values[0]
+    m = statistics.median(nums)
+    return str(int(m)) if all(v == int(v) for v in nums) and m == int(m) else f"{m:.4f}"
+
+
+def aggregate(rows):
+    """One row per key with the median of every column over the repetitions."""
+    return {k: median_of([r[k] for r in rows]) for k in rows[0]}
 
 
 def cmd_run(args):
@@ -135,15 +163,22 @@ def cmd_run(args):
     for name, runs in exps.items():
         if args.only and name not in args.only:
             continue
-        rows, series_rows = [], []
+        rows, raw_rows, series_rows = [], [], []
         for idx, params in enumerate(runs):
-            print(f"[{name}] {idx + 1}/{len(runs)} {params}", file=sys.stderr, flush=True)
-            res = run_once(args.bin, params, args.dir, args.data)
-            row = {**params, **{k: v for k, v in res.items() if k != "series"}}
-            rows.append(row)
-            for s in res["series"]:
-                series_rows.append({"run": idx, **{k: params.get(k, "") for k in params}, **s})
+            reps, rep_series = [], {}
+            for rep in range(args.reps):
+                print(f"[{name}] {idx + 1}/{len(runs)} rep {rep + 1}/{args.reps} {params}", file=sys.stderr, flush=True)
+                res = run_once(args.bin, dict(params, seed=rep + 1), args.dir, args.data)
+                row = {**params, **{k: v for k, v in res.items() if k != "series"}}
+                reps.append(row)
+                raw_rows.append({"config": idx, "rep": rep + 1, **row})
+                for s in res["series"]:
+                    rep_series.setdefault(s["ops"], []).append(s)
+            rows.append(aggregate(reps))
+            for window in rep_series.values():
+                series_rows.append({"run": idx, **params, **aggregate(window)})
         write_csv(os.path.join(args.out, f"{name}.csv"), rows)
+        write_csv(os.path.join(args.out, f"{name}_runs.csv"), raw_rows)
         write_csv(os.path.join(args.out, f"{name}_series.csv"), series_rows)
     if not args.only or "compare" in args.only:
         run_compare(args)
@@ -273,6 +308,8 @@ def main():
     run.add_argument("--data", help="payload file, e.g. webster or enwik9")
     run.add_argument("--file-mb", type=int, default=256)
     run.add_argument("--ops", type=int, default=100000)
+    run.add_argument("--reps", type=int, default=3, help="repetitions per configuration, median is reported")
+    run.add_argument("--compare-mb", type=int, default=1024, help="file size of the library comparison")
     run.add_argument("--compare-bin", help="path to compare_libs; enables the compare experiment")
     run.add_argument("--only", nargs="*")
     run.set_defaults(func=cmd_run)

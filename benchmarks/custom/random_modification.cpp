@@ -25,6 +25,8 @@
 //   --degree=N          B-tree degree (default: library default)
 //   --cache-blocks=N    cache_size__blocks (default: library default)
 //   --wal=0|1           enable_wal (default 1)
+//   --flush-every=N     publish the header every N operations; compaction runs only at a
+//                       publication (default 0: only the final one at close)
 //   --seed=N            random seed (default 1)
 
 #include <sys/stat.h>
@@ -328,6 +330,7 @@ int main(int argc, char **argv) {
     printf("ops,ops_per_s,mib_per_s,logical_bytes,container_bytes,disk_bytes,free_bytes,free_regions,"
            "fragmentation_percent,container_ratio,disk_ratio\n");
 
+    const int64_t flush_every = opt.number("flush-every", 0);
     std::mt19937_64 rng(seed + 3);
     std::normal_distribution<double> size_dist(size_mean, size_sigma);
     auto window_start = clock_type::now();
@@ -355,6 +358,12 @@ int main(int argc, char **argv) {
             compio_erase(size, file);
         }
         window_bytes += size;
+        if (flush_every > 0 && i % flush_every == 0) {
+            // The first publication releases the space freed so far; the second one, as in an idle
+            // moment of an application, is where compaction can see it.
+            compio_flush(archive);
+            compio_flush(archive);
+        }
 
         if (i % window == 0 || i == total_ops) {
             const double elapsed = seconds_since(window_start);

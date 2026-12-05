@@ -38,7 +38,8 @@ Wall time depends on the disk, so compare the `cpu_seconds` line as well.
 ### Evaluation sweeps (`evaluation/evaluate.py`)
 Runs the evaluation experiments as sweeps of `random_modification`
 (sequential speed per compressor, cache on and off, allocation strategies, defragmentation
-threshold, block size against file size) and plots them. Each experiment writes a summary CSV
+threshold, block size against file size; each configuration is repeated `--reps` times and the
+median is reported) and plots them. Each experiment writes a summary CSV
 (one row per run) and a series CSV (one row per window of modifications, so the degradation
 is visible over time).
 
@@ -50,7 +51,9 @@ python3 benchmarks/evaluation/evaluate.py plot --out results
 
 `--data` takes any file (webster from the Silesia corpus, enwik9); the sweeps built on
 `random_modification` use its first 32 MiB as the payload. Run on a real disk, not tmpfs.
-`random_modification` also reports the share of metadata in the container after the initial
+The defragmentation sweep uses a mix of overwrites, inserts and erases and publishes the header
+twice per interval (`--flush-every`), because compaction runs only at a publication that finds
+space unused over a whole interval. `random_modification` also reports the share of metadata in the container after the initial
 fill (container size minus the bytes the compressor produced).
 
 ### Comparison with other libraries (`compare_libs`)
