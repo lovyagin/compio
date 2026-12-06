@@ -66,7 +66,8 @@ block::block(context_t &context, const tree_key &key, uint64_t addr)
     _c_size = b.size;
     _size = b.original_size;
 
-    if (b.is_compressed()) {
+    // A dummy payload is the plain data, which the block checksum has just verified.
+    if (b.is_compressed() && !(b.codec == COMPIO_COMPRESS_DUMMY && b.size == b.original_size)) {
         const compio_compressor *compressor = context.compressors->find(b.codec);
         if (!compressor) {
             WARNING_PRINT("warning: no compressor registered for codec %u of the block at addr %" PRIu64 "\n",
@@ -74,7 +75,7 @@ block::block(context_t &context, const tree_key &key, uint64_t addr)
             _is_valid = false;
             return;
         }
-        _data = std::make_unique<uint8_t[]>(_size);
+        _data.reset(new uint8_t[_size]);
         int ret = compressor->decompress(compressor, _data.get(), &_size, b.data.get(), b.size);
         if (ret != 0 || _size != b.original_size) {
             WARNING_PRINT("warning: block at addr %" PRIu64 " does not decompress to %" PRIu64 " bytes\n", addr,
@@ -102,7 +103,7 @@ block::block(context_t &context, const tree_key &key, uint64_t size, bool unused
       _key(key),
       _addr(0),
       _c_size(0),
-      _data(std::make_unique<uint8_t[]>(size)),
+      _data(new uint8_t[size]),  // every caller fills the whole block
       _size(size),
       _is_modified(true),
       _is_removed(false),
@@ -136,7 +137,7 @@ void block::pack(storage_block &b) const {
         }
 
         b.codec = storage_block::codec_stored;
-        b.data = std::make_unique<uint8_t[]>(_size);
+        b.data.reset(new uint8_t[_size]);
         std::memcpy(b.data.get(), _data.get(), _size);
         b.size = _size;
     } else {
