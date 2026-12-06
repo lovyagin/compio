@@ -361,6 +361,9 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
     if (file == nullptr) {
         return NULL;
     }
+    // Almost every access seeks first; a buffered stream refills its buffer after
+    // each seek to an unaligned address, reading more than the access needs.
+    setvbuf(file, nullptr, _IONBF, 0);
     // A new directory entry must reach the disk too, or a power cut can take the
     // whole archive with it.
     if (may_have_created && !compio::sync_parent_directory(fp)) {
