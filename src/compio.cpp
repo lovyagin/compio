@@ -46,6 +46,7 @@ void compio_build_default_config(compio_config *result) {
     result->compression_threads = 0;
     result->allocation_strategy = COMPIO_ALLOC_BEST_FIT;
     result->fragmentation_threshold = 30;
+    result->defrag_step_bytes = 64ull << 20;
     result->max_files = COMPIO_MAX_FILES;
     result->wal_max_size_bytes = 64 * 1024 * 1024; // 64 MB
     result->checksum_type = COMPIO_CHECKSUM_CRC32C;
@@ -1052,7 +1053,7 @@ static bool publish(compio_archive *archive) {
         return true;
     }
     drop_file_caches(archive);
-    return archive->allocator->force_defragmentation() && flush_impl(archive);
+    return archive->allocator->force_defragmentation(archive->config.defrag_step_bytes) && flush_impl(archive);
 }
 
 // The journal can only be truncated by a checkpoint over a published header, so

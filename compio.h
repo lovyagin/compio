@@ -308,6 +308,13 @@ typedef struct {
                                         compio_end_batch, a checkpoint at wal_max_size_bytes); a
                                         publication counts only space that stayed free since the
                                         previous one. compio_defragment() compacts regardless of it. */
+    uint64_t defrag_step_bytes; /**< Most bytes of blocks that one automatic compaction moves
+                                     (default: 64 MiB; 0 = no limit). A compaction that stops at
+                                     the budget continues at the next publication while free
+                                     regions still take more than fragmentation_threshold. Applies
+                                     to the compaction at a publication (compio_flush,
+                                     compio_end_batch); closing the archive and compio_defragment()
+                                     compact everything. Not stored in the archive. */
     int max_files; /**< Expected number of files; memory for that many entries is reserved
                         (default: COMPIO_MAX_FILES, 0 = default). Not a limit and not stored in
                         the archive: the table grows up to COMPIO_MAX_FILES_LIMIT files. */
