@@ -319,6 +319,9 @@ public:
      */
     bool force_defragmentation(uint64_t budget_bytes = 0);
 
+    /** True while a budgeted compaction has more to move at the next publication. */
+    bool compaction_unfinished() const { return compaction_unfinished_; }
+
     /**
      * @brief Save allocator state to archive
      * @param archive Target archive
@@ -356,6 +359,7 @@ private:
     WalManager *wal_;                    /**< WAL manager for ensuring durability */
     free_blocks_manager blocks_manager_; /**< Free blocks manager */
     uint8_t last_fragmentation_;         /**< Last measured fragmentation */
+    bool compaction_unfinished_ = false; /**< A budgeted compaction stopped before it was done */
     uint64_t deallocate_count_ = 0;      /**< Counter to throttle maintenance checks */
     std::atomic<int> maintenance_suspended_{0};      /**< Maintenance suspension counter */
     uint64_t fs_block_size_ = 0;         /**< Filesystem block size, read on first use */

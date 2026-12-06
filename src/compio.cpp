@@ -1048,7 +1048,7 @@ static bool publication_deferred(const compio_archive *archive) {
 static bool publish(compio_archive *archive) {
     bool compact = false;
     if (!flush_impl(archive, &compact)) return false;
-    if (!compact || archive->is_readonly() || !archive->index || !archive->file ||
+    if ((!compact && !archive->allocator->compaction_unfinished()) || archive->is_readonly() || !archive->index || !archive->file ||
         publication_deferred(archive)) {
         return true;
     }

@@ -849,7 +849,7 @@ bool block_allocator::maintenance(bool at_checkpoint) {
     uint8_t current_fragmentation = get_fragmentation();
     uint8_t threshold = archive_->config.fragmentation_threshold;
 
-    if (current_fragmentation > threshold) {
+    if (current_fragmentation > threshold || compaction_unfinished_) {
         // Flush caches before compacting: block write-back calls allocate/deallocate.
         if (archive_->file) {
             archive_->block_reader->set_maintenance_mode(true);
@@ -871,9 +871,10 @@ bool block_allocator::maintenance(bool at_checkpoint) {
         bool compact = false;
         {
             std::unique_lock<std::shared_mutex> alloc_lock(archive_->allocator_mutex);
-            if (maintenance_suspended_ == 0 && blocks_manager_.get_cached_fragmentation() > threshold) {
+            if (maintenance_suspended_ == 0 &&
+                (compaction_unfinished_ || blocks_manager_.get_cached_fragmentation() > threshold)) {
                 blocks_manager_.defragment();
-                compact = blocks_manager_.get_cached_fragmentation() > threshold;
+                compact = compaction_unfinished_ || blocks_manager_.get_cached_fragmentation() > threshold;
             }
         }
         if (compact && archive_->file && archive_->index) {
@@ -1284,6 +1285,7 @@ bool block_allocator::perform_defragmentation(uint64_t budget_bytes) {
         idle = (moved || trimmed) ? 0 : idle + 1;
     }
     --maintenance_suspended_;
+    compaction_unfinished_ = ok && budget && budget_left == 0;
     if (!ok) {
         archive_->compacting = false;
         return false;
