@@ -22,9 +22,12 @@ cd build/benchmarks
 Generates a random Cantor set in R^n: the cube [-1, 1]^n is split into m^n subcubes, each
 survives with probability p, the step repeats k times, and the last generation is replaced
 by one random point per cube. Every generation is a logical file read sequentially while the
-next one is appended, so the working set is the files, not memory. Backends: `stdio`, `ram`
-and `compio` (any compressor, WAL on or off). All backends consume the same random stream
-and print the same checksum.
+next one is appended, so the working set is the files, not memory. Backends: `stdio` (with
+`--fsync=1`, every file is synced once complete), `zstd-stream` (every file is one Zstandard
+stream at compio's default level), `ram` and `compio` (any compressor, WAL on or off). All
+backends consume the same random stream and print the same checksum. The run reports both
+the size of the files and the space allocated to them, which is smaller where a file has
+holes.
 
 ```bash
 cd build/benchmarks
