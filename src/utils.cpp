@@ -127,78 +127,131 @@ static uint32_t crc32c_sw(uint32_t crc, const uint8_t *data, size_t size) {
     #pragma GCC target("sse4.2")
     #include <nmmintrin.h>
     #pragma GCC pop_options
-    
-    #define COMPIO_HAVE_SSE42 1
-    
-    __attribute__((target("sse4.2")))
-    static uint32_t crc32c_hw(uint32_t crc, const uint8_t *data, size_t size) {
-        uint64_t c = ~crc;
-        const uint8_t *p = data;
-        
-        // Align to 8 bytes (optional optimization, but good for u64)
-        while (size > 0 && ((uintptr_t)p & 7) != 0) {
-            c = _mm_crc32_u8((uint32_t)c, *p++);
-            size--;
-        }
-        
-        // Process 64-bit chunks
-        while (size >= 8) {
-            uint64_t chunk;
-            std::memcpy(&chunk, p, sizeof(chunk));
-            c = _mm_crc32_u64(c, chunk);
-            p += 8;
-            size -= 8;
-        }
-        
-        // Process remaining bytes
-        while (size > 0) {
-            c = _mm_crc32_u8((uint32_t)c, *p++);
-            size--;
-        }
-        
-        return ~(uint32_t)c;
-    }
 
-#elif defined(_MSC_VER)
     #define COMPIO_HAVE_SSE42 1
-    
-    static uint32_t crc32c_hw(uint32_t crc, const uint8_t *data, size_t size) {
-        // MSVC's _mm_crc32_u64 takes unsigned __int64
-        unsigned __int64 c = ~static_cast<unsigned __int64>(crc);
-        const uint8_t *p = data;
-        
-        #if defined(_M_X64) || defined(_M_AMD64)
-        // Process 64-bit chunks (x64 only)
-        // Align to 8 bytes
-        while (size > 0 && ((uintptr_t)p & 7) != 0) {
-            c = _mm_crc32_u8((unsigned int)c, *p++);
-            size--;
-        }
-        
-        while (size >= 8) {
-            // MSVC intrinsics handle unaligned loads on x64 usually, but memcpy is safer or explicit cast if we trust alignment
-            // However, we aligned p above.
-            c = _mm_crc32_u64(c, *(const unsigned __int64*)p);
-            p += 8;
-            size -= 8;
-        }
-        #else
-        // x86 fallback to 32-bit chunks
-        while (size >= 4) {
-            c = _mm_crc32_u32((unsigned int)c, *(const unsigned int*)p);
-            p += 4;
-            size -= 4;
-        }
-        #endif
-        
-        // Process remaining bytes
-        while (size > 0) {
-            c = _mm_crc32_u8((unsigned int)c, *p++);
-            size--;
-        }
-        
-        return ~(uint32_t)c;
+    #define COMPIO_SSE42_TARGET __attribute__((target("sse4.2")))
+
+    COMPIO_SSE42_TARGET static inline uint64_t crc32c_u64(uint64_t c, const uint8_t *p) {
+        uint64_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return _mm_crc32_u64(c, v);
     }
+    COMPIO_SSE42_TARGET static inline uint64_t crc32c_u8(uint64_t c, uint8_t b) {
+        return _mm_crc32_u8(static_cast<uint32_t>(c), b);
+    }
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+    #define COMPIO_HAVE_SSE42 1
+    #define COMPIO_SSE42_TARGET
+
+    static inline uint64_t crc32c_u64(uint64_t c, const uint8_t *p) {
+        unsigned __int64 v;
+        std::memcpy(&v, p, sizeof(v));
+        return _mm_crc32_u64(c, v);
+    }
+    static inline uint64_t crc32c_u8(uint64_t c, uint8_t b) {
+        return _mm_crc32_u8(static_cast<unsigned int>(c), b);
+    }
+#endif
+
+#if defined(COMPIO_HAVE_SSE42)
+// The crc32 instruction has a latency of three cycles and a throughput of one,
+// so three independent lanes run about three times faster than one chain; the
+// lanes are joined by shifting a CRC over the zeros of the following lanes.
+static constexpr size_t crc32c_long = 8192;
+static constexpr size_t crc32c_short = 256;
+static uint32_t crc32c_long_shift[4][256];
+static uint32_t crc32c_short_shift[4][256];
+static std::once_flag crc32c_shift_flag;
+
+static uint32_t gf2_matrix_times(const uint32_t *mat, uint32_t vec) {
+    uint32_t sum = 0;
+    for (; vec; vec >>= 1, ++mat) {
+        if (vec & 1) sum ^= *mat;
+    }
+    return sum;
+}
+
+static void gf2_matrix_square(uint32_t *square, const uint32_t *mat) {
+    for (int n = 0; n < 32; ++n) square[n] = gf2_matrix_times(mat, mat[n]);
+}
+
+// Operator that feeds len zero bytes, len a power of two.
+static void crc32c_zeros_op(uint32_t *even, size_t len) {
+    uint32_t odd[32];
+    odd[0] = 0x82F63B78;
+    uint32_t row = 1;
+    for (int n = 1; n < 32; ++n) {
+        odd[n] = row;
+        row <<= 1;
+    }
+    gf2_matrix_square(even, odd);
+    gf2_matrix_square(odd, even);
+    do {
+        gf2_matrix_square(even, odd);
+        len >>= 1;
+        if (len == 0) return;
+        gf2_matrix_square(odd, even);
+        len >>= 1;
+    } while (len);
+    std::memcpy(even, odd, sizeof(odd));
+}
+
+static void crc32c_zeros(uint32_t zeros[4][256], size_t len) {
+    uint32_t op[32];
+    crc32c_zeros_op(op, len);
+    for (uint32_t n = 0; n < 256; ++n) {
+        zeros[0][n] = gf2_matrix_times(op, n);
+        zeros[1][n] = gf2_matrix_times(op, n << 8);
+        zeros[2][n] = gf2_matrix_times(op, n << 16);
+        zeros[3][n] = gf2_matrix_times(op, n << 24);
+    }
+}
+
+static void init_crc32c_shift() {
+    crc32c_zeros(crc32c_long_shift, crc32c_long);
+    crc32c_zeros(crc32c_short_shift, crc32c_short);
+}
+
+static inline uint64_t crc32c_shift(const uint32_t zeros[4][256], uint64_t crc) {
+    return zeros[0][crc & 0xff] ^ zeros[1][(crc >> 8) & 0xff] ^ zeros[2][(crc >> 16) & 0xff] ^
+           zeros[3][(crc >> 24) & 0xff];
+}
+
+template <size_t lane>
+COMPIO_SSE42_TARGET static inline uint64_t crc32c_lanes(uint64_t crc0, const uint8_t *&p, size_t &size,
+                                                        const uint32_t zeros[4][256]) {
+    while (size >= lane * 3) {
+        uint64_t crc1 = 0;
+        uint64_t crc2 = 0;
+        const uint8_t *const end = p + lane;
+        do {
+            crc0 = crc32c_u64(crc0, p);
+            crc1 = crc32c_u64(crc1, p + lane);
+            crc2 = crc32c_u64(crc2, p + lane * 2);
+            p += sizeof(uint64_t);
+        } while (p < end);
+        crc0 = crc32c_shift(zeros, crc0) ^ crc1;
+        crc0 = crc32c_shift(zeros, crc0) ^ crc2;
+        p += lane * 2;
+        size -= lane * 3;
+    }
+    return crc0;
+}
+
+COMPIO_SSE42_TARGET static uint32_t crc32c_hw(uint32_t crc, const uint8_t *data, size_t size) {
+    std::call_once(crc32c_shift_flag, init_crc32c_shift);
+    uint64_t c = ~crc;
+    const uint8_t *p = data;
+    while (size > 0 && (reinterpret_cast<uintptr_t>(p) & 7) != 0) {
+        c = crc32c_u8(c, *p++);
+        --size;
+    }
+    c = crc32c_lanes<crc32c_long>(c, p, size, crc32c_long_shift);
+    c = crc32c_lanes<crc32c_short>(c, p, size, crc32c_short_shift);
+    for (; size >= sizeof(uint64_t); size -= sizeof(uint64_t), p += sizeof(uint64_t)) c = crc32c_u64(c, p);
+    for (; size > 0; --size) c = crc32c_u8(c, *p++);
+    return ~static_cast<uint32_t>(c);
+}
 #endif
 
 uint32_t crc32c_continue(uint32_t crc, const uint8_t *data, size_t size) {

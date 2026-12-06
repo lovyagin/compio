@@ -1,5 +1,6 @@
 #include "gtest/gtest.h"
 #include "compio.h"
+#include "compio/utils.hpp"
 #include <vector>
 #include <string>
 #include <cstdio>
@@ -94,4 +95,31 @@ TEST_F(ChecksumTest, MixedChecksums) {
     std::string read_s2(buf2.begin(), buf2.end());
     EXPECT_EQ(read_s2, data2);
     compio_close_file(f2);
+}
+
+static uint32_t crc32c_bitwise(const uint8_t *data, size_t size) {
+    uint32_t crc = 0xFFFFFFFF;
+    for (size_t i = 0; i < size; ++i) {
+        crc ^= data[i];
+        for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0x82F63B78 & (0u - (crc & 1)));
+    }
+    return ~crc;
+}
+
+TEST(Crc32cTest, MatchesBitwiseAcrossLanesAndAlignment) {
+    const uint8_t check[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    EXPECT_EQ(compio::crc32c(check, sizeof(check)), 0xE3069283u);
+
+    std::mt19937 rng(7);
+    std::vector<uint8_t> buf(3 * 8192 * 2 + 64);
+    for (auto &b : buf) b = static_cast<uint8_t>(rng());
+    for (size_t size : std::initializer_list<size_t>{0, 1, 7, 8, 255, 767, 768, 769, 16384 + 16, 24575, 24576, 24577, 3 * 8192 * 2 + 3}) {
+        for (size_t offset = 0; offset < 8; ++offset) {
+            if (offset + size > buf.size()) continue;
+            EXPECT_EQ(compio::crc32c(buf.data() + offset, size), crc32c_bitwise(buf.data() + offset, size))
+                << "size " << size << " offset " << offset;
+        }
+    }
+    const uint32_t head = compio::crc32c(buf.data(), 1000);
+    EXPECT_EQ(compio::crc32c_continue(head, buf.data() + 1000, 30000), crc32c_bitwise(buf.data(), 31000));
 }
