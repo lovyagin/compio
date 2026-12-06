@@ -9,6 +9,7 @@
 #include <utility>
 #include <cerrno>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <vector>
 #include <set>
@@ -822,6 +823,8 @@ int compio_remove_file(compio_archive *archive, const char *name) {
         } maintenance_guard(archive->allocator);
 
         const int64_t saved_pos = ftell64(archive->file);
+        const uint64_t seekable_end = std::min(readonly(archive->header, header)->file_size,
+                                               static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
         struct removal_block {
             std::shared_ptr<block> cached;
             uint64_t disk_size = 0;
@@ -836,11 +839,8 @@ int compio_remove_file(compio_archive *archive, const char *name) {
                 blocks[i].cached = archive->block_reader->read_block(val.addr, key);
                 valid = static_cast<bool>(blocks[i].cached);
             } else if (val.addr != 0) {
-                storage_block sb;
-                valid = sb.read_from(archive->file, val.addr);
-                if (valid) {
-                    blocks[i].disk_size = STORAGE_BLOCK_METASIZE + sb.size;
-                }
+                // Freeing the block needs only its size: the header has it.
+                valid = archive->allocator->block_footprint(val.addr, seekable_end, blocks[i].disk_size);
             }
             if (!valid) {
                 WARNING_PRINT("warning: failed to read block at %" PRIu64 " during removal\n", val.addr);

@@ -286,6 +286,9 @@ public:
      */
     void deallocate(uint64_t offset, uint64_t size, bool perform_maintenance);
 
+    /** Size of the block stored at @p addr, read from its header; false if it does not fit below @p seekable_end */
+    bool block_footprint(uint64_t addr, uint64_t seekable_end, uint64_t &size);
+
     /**
      * @brief Perform maintenance operations if needed
      * @param at_checkpoint True if the caller publishes a header right after the
@@ -382,8 +385,6 @@ private:
     /** Give back a free region that ends at the container end; false if there is none */
     bool trim_tail();
     uint64_t allocate_below(uint64_t size, uint64_t limit);
-    /** Size of the block stored at @p addr, read from its header; false if it does not fit below @p seekable_end */
-    bool block_footprint(uint64_t addr, uint64_t seekable_end, uint64_t &size);
 
     friend class TestAllocatorAccess;
 };
