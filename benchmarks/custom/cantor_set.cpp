@@ -11,12 +11,18 @@
 // All backends consume the same random stream in the same order and must produce the
 // same points; the checksum printed at the end verifies it.
 //
-// Output is CSV on stdout; lines starting with '#' describe the run.
+// zstd-stream keeps every file as one Zstandard stream in a file of its own, which suits this
+// workload: a file is appended until complete and then read once from the start.
+//
+// Output is CSV on stdout; lines starting with '#' describe the run. disk_bytes is the size
+// of the files, allocated_bytes the space the filesystem gives them, which differs from it
+// where a file has holes.
 //
 // Usage: cantor_set [--key=value ...]
-//   --backend=NAME      stdio | ram | compio (default compio)
+//   --backend=NAME      stdio | zstd-stream | ram | compio (default compio)
 //   --compressor=NAME   lz4 | zlib | zstd | brotli | none, compio only (default none)
 //   --wal=0|1           enable_wal, compio only (default 1)
+//   --fsync=0|1         stdio and zstd-stream: fsync every file once it is complete (default 0)
 //   --n=N --m=N         dimension and split factor (default 3, 4)
 //   --p=X               survival probability of a subcube (default 0.1)
 //   --k=N               steps (default 6)
@@ -26,11 +32,13 @@
 //   --seed=N            random seed (default 1)
 
 #ifdef _WIN32
+#include <io.h>
 #include <process.h>
 #define fseeko _fseeki64
 #define ftello _ftelli64
 #else
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -49,6 +57,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include <zstd.h>
 
 #include "compio.h"
 
@@ -74,6 +84,32 @@ long max_rss_kb() {
 #endif
 }
 
+void sync_file(FILE *f) {
+    if (std::fflush(f) != 0) throw std::runtime_error("fflush");
+#ifdef _WIN32
+    if (_commit(_fileno(f)) != 0) throw std::runtime_error("_commit");
+#else
+    if (::fsync(::fileno(f)) != 0) throw std::runtime_error("fsync");
+#endif
+}
+
+struct footprint {
+    uint64_t size = 0;
+    uint64_t allocated = 0;
+    void add(const std::string &path) {
+        std::error_code ec;
+        const auto s = std::filesystem::file_size(path, ec);
+        if (ec) return;
+        size += s;
+#ifdef _WIN32
+        allocated += s;
+#else
+        struct stat st;
+        if (::stat(path.c_str(), &st) == 0) allocated += static_cast<uint64_t>(st.st_blocks) * 512;
+#endif
+    }
+};
+
 double seconds_since(clock_type::time_point start) {
     return std::chrono::duration<double>(clock_type::now() - start).count();
 }
@@ -97,8 +133,8 @@ struct store {
     virtual size_t read(const std::string &name, uint64_t offset, void *buf, size_t size) = 0;
     virtual void remove(const std::string &name) = 0;
     virtual uint64_t size(const std::string &name) = 0;
-    // Closes everything and returns the bytes the candidate occupies on disk.
-    virtual uint64_t finish() = 0;
+    // Closes everything and returns what the candidate occupies on disk.
+    virtual footprint finish() = 0;
 };
 
 struct ram_store : store {
@@ -118,56 +154,170 @@ struct ram_store : store {
     }
     void remove(const std::string &name) override { files.erase(name); }
     uint64_t size(const std::string &name) override { return files[name].size(); }
-    uint64_t finish() override { return 0; }
+    footprint finish() override { return {}; }
 };
 
 struct stdio_store : store {
+    struct file {
+        FILE *f;
+        bool unsynced;
+    };
     std::string dir;
-    std::map<std::string, FILE *> files;
+    bool fsync;
+    std::map<std::string, file> files;
 
-    explicit stdio_store(std::string d) : dir(std::move(d)) {}
+    stdio_store(std::string d, bool s) : dir(std::move(d)), fsync(s) {}
     std::string path(const std::string &name) const { return dir + "/" + name; }
-    uint64_t on_disk() const {
-        uint64_t total = 0;
-        for (const auto &[name, f] : files) {
-            (void)f;
-            std::error_code ec;
-            const auto s = std::filesystem::file_size(path(name), ec);
-            if (!ec) total += s;
-        }
-        return total;
-    }
     void create(const std::string &name) override {
         FILE *f = std::fopen(path(name).c_str(), "w+b");
         if (!f) throw std::runtime_error("fopen " + name);
-        files[name] = f;
+        files[name] = {f, fsync};
     }
     void append(const std::string &name, const void *data, size_t size) override {
-        FILE *f = files.at(name);
+        FILE *f = files.at(name).f;
         fseeko(f, 0, SEEK_END);
         if (std::fwrite(data, 1, size, f) != size) throw std::runtime_error("fwrite " + name);
     }
     size_t read(const std::string &name, uint64_t offset, void *buf, size_t size) override {
-        FILE *f = files.at(name);
-        fseeko(f, static_cast<int64_t>(offset), SEEK_SET);
-        return std::fread(buf, 1, size, f);
+        file &fl = files.at(name);
+        // A file is read only once it is complete.
+        if (fl.unsynced) {
+            sync_file(fl.f);
+            fl.unsynced = false;
+        }
+        fseeko(fl.f, static_cast<int64_t>(offset), SEEK_SET);
+        return std::fread(buf, 1, size, fl.f);
     }
     void remove(const std::string &name) override {
-        std::fclose(files.at(name));
+        std::fclose(files.at(name).f);
         files.erase(name);
         std::remove(path(name).c_str());
     }
     uint64_t size(const std::string &name) override {
-        FILE *f = files.at(name);
+        FILE *f = files.at(name).f;
         std::fflush(f);
         fseeko(f, 0, SEEK_END);
         return static_cast<uint64_t>(ftello(f));
     }
-    uint64_t finish() override {
-        for (auto &[name, f] : files) std::fflush(f);
-        const uint64_t total = on_disk();
-        for (auto &[name, f] : files) {
-            std::fclose(f);
+    footprint finish() override {
+        footprint total;
+        for (auto &[name, fl] : files) {
+            if (fl.unsynced) sync_file(fl.f);
+            else std::fflush(fl.f);
+            total.add(path(name));
+        }
+        for (auto &[name, fl] : files) {
+            std::fclose(fl.f);
+            std::remove(path(name).c_str());
+        }
+        files.clear();
+        return total;
+    }
+};
+
+// Same level as compio's default zstd compressor.
+constexpr int zstd_level = 5;
+
+void check_zstd(size_t code) {
+    if (ZSTD_isError(code)) throw std::runtime_error(std::string("zstd: ") + ZSTD_getErrorName(code));
+}
+
+struct zstd_stream_store : store {
+    struct file {
+        FILE *f = nullptr;
+        ZSTD_CCtx *cctx = nullptr;
+        ZSTD_DCtx *dctx = nullptr;
+        uint64_t size = 0;
+        uint64_t read_pos = 0;
+        std::vector<uint8_t> in;
+        ZSTD_inBuffer input{};
+        bool eof = false;
+    };
+    std::string dir;
+    bool fsync;
+    std::map<std::string, file> files;
+    std::vector<uint8_t> out = std::vector<uint8_t>(ZSTD_CStreamOutSize());
+
+    zstd_stream_store(std::string d, bool s) : dir(std::move(d)), fsync(s) {}
+    ~zstd_stream_store() override {
+        for (auto &[name, fl] : files) release(fl);
+    }
+    std::string path(const std::string &name) const { return dir + "/" + name; }
+    static void release(file &fl) {
+        ZSTD_freeCCtx(fl.cctx);
+        ZSTD_freeDCtx(fl.dctx);
+        std::fclose(fl.f);
+    }
+    void compress(file &fl, const void *data, size_t size, ZSTD_EndDirective mode) {
+        ZSTD_inBuffer input{data, size, 0};
+        size_t left;
+        do {
+            ZSTD_outBuffer output{out.data(), out.size(), 0};
+            left = ZSTD_compressStream2(fl.cctx, &output, &input, mode);
+            check_zstd(left);
+            if (std::fwrite(out.data(), 1, output.pos, fl.f) != output.pos) throw std::runtime_error("fwrite");
+        } while (mode == ZSTD_e_end ? left != 0 : input.pos != input.size);
+    }
+    // Ends the stream of a complete file.
+    void seal(file &fl) {
+        if (!fl.cctx) return;
+        compress(fl, nullptr, 0, ZSTD_e_end);
+        ZSTD_freeCCtx(fl.cctx);
+        fl.cctx = nullptr;
+        if (fsync) sync_file(fl.f);
+        else std::fflush(fl.f);
+    }
+    void create(const std::string &name) override {
+        file fl;
+        fl.f = std::fopen(path(name).c_str(), "w+b");
+        if (!fl.f) throw std::runtime_error("fopen " + name);
+        fl.cctx = ZSTD_createCCtx();
+        check_zstd(ZSTD_CCtx_setParameter(fl.cctx, ZSTD_c_compressionLevel, zstd_level));
+        files[name] = std::move(fl);
+    }
+    void append(const std::string &name, const void *data, size_t size) override {
+        file &fl = files.at(name);
+        if (!fl.cctx) throw std::runtime_error("append to a sealed stream " + name);
+        compress(fl, data, size, ZSTD_e_continue);
+        fl.size += size;
+    }
+    size_t read(const std::string &name, uint64_t offset, void *buf, size_t size) override {
+        file &fl = files.at(name);
+        if (!fl.dctx) {
+            seal(fl);
+            std::rewind(fl.f);
+            fl.dctx = ZSTD_createDCtx();
+            fl.in.resize(ZSTD_DStreamInSize());
+        }
+        if (offset != fl.read_pos) throw std::runtime_error("a stream is read in order: " + name);
+        ZSTD_outBuffer output{buf, size, 0};
+        while (output.pos < output.size) {
+            if (fl.input.pos == fl.input.size && !fl.eof) {
+                const size_t got = std::fread(fl.in.data(), 1, fl.in.size(), fl.f);
+                fl.eof = got == 0;
+                fl.input = {fl.in.data(), got, 0};
+            }
+            const size_t before = output.pos;
+            check_zstd(ZSTD_decompressStream(fl.dctx, &output, &fl.input));
+            if (fl.eof && output.pos == before) break;
+        }
+        fl.read_pos += output.pos;
+        return output.pos;
+    }
+    void remove(const std::string &name) override {
+        release(files.at(name));
+        files.erase(name);
+        std::remove(path(name).c_str());
+    }
+    uint64_t size(const std::string &name) override { return files.at(name).size; }
+    footprint finish() override {
+        footprint total;
+        for (auto &[name, fl] : files) {
+            seal(fl);
+            total.add(path(name));
+        }
+        for (auto &[name, fl] : files) {
+            release(fl);
             std::remove(path(name).c_str());
         }
         files.clear();
@@ -214,16 +364,18 @@ struct compio_store : store {
         if (compio_remove_file(archive, name.c_str()) != 0) throw std::runtime_error("compio_remove_file " + name);
     }
     uint64_t size(const std::string &name) override { return compio_get_size(files.at(name)); }
-    uint64_t finish() override {
+    footprint finish() override {
         for (auto &[name, f] : files) compio_close_file(f);
         files.clear();
         if (compio_close_archive(archive) != 0) throw std::runtime_error("compio_close_archive");
         archive = nullptr;
+        footprint total;
+        total.add(archive_path);
+        total.add(archive_path + ".wal");
         std::error_code ec;
-        const auto s = std::filesystem::file_size(archive_path, ec);
         std::filesystem::remove(archive_path, ec);
         std::filesystem::remove(archive_path + ".wal", ec);
-        return ec ? 0 : s;
+        return total;
     }
 };
 
@@ -237,6 +389,7 @@ struct options {
     uint32_t k = 6;
     bool keep = false;
     bool wal = true;
+    bool fsync = false;
     size_t chunk = 4096;
     uint64_t seed = 1;
 };
@@ -258,6 +411,7 @@ options parse(int argc, char **argv) {
         else if (key == "k") o.k = static_cast<uint32_t>(std::stoul(v));
         else if (key == "keep") o.keep = v != "0";
         else if (key == "wal") o.wal = v != "0";
+        else if (key == "fsync") o.fsync = v != "0";
         else if (key == "chunk") o.chunk = std::stoul(v);
         else if (key == "seed") o.seed = std::stoull(v);
         else throw std::runtime_error("unknown option " + key);
@@ -322,7 +476,9 @@ int main(int argc, char **argv) {
         if (o.backend == "ram") {
             st = std::make_unique<ram_store>();
         } else if (o.backend == "stdio") {
-            st = std::make_unique<stdio_store>(o.dir);
+            st = std::make_unique<stdio_store>(o.dir, o.fsync);
+        } else if (o.backend == "zstd-stream") {
+            st = std::make_unique<zstd_stream_store>(o.dir, o.fsync);
         } else if (o.backend == "compio") {
             st = std::make_unique<compio_store>(o.dir + "/cantor_" + std::to_string(process_id()) + ".compio",
                                                 o.compressor, o.wal);
@@ -337,9 +493,10 @@ int main(int argc, char **argv) {
             o.p >= 1.0 ? UINT64_MAX : static_cast<uint64_t>(static_cast<long double>(o.p) * 18446744073709551616.0L);
         splitmix64 rng{o.seed};
 
-        std::printf("# backend=%s compressor=%s wal=%d n=%u m=%u p=%g k=%u keep=%d chunk=%zu seed=%" PRIu64 "\n",
-                    o.backend.c_str(), o.backend == "compio" ? o.compressor.c_str() : "-", o.wal ? 1 : 0, o.n, o.m, o.p, o.k,
-                    o.keep ? 1 : 0, o.chunk, o.seed);
+        std::printf("# backend=%s compressor=%s wal=%d fsync=%d n=%u m=%u p=%g k=%u keep=%d chunk=%zu seed=%" PRIu64
+                    "\n",
+                    o.backend.c_str(), o.backend == "compio" ? o.compressor.c_str() : "-", o.wal ? 1 : 0, o.fsync ? 1 : 0,
+                    o.n, o.m, o.p, o.k, o.keep ? 1 : 0, o.chunk, o.seed);
         std::printf("generation,cubes,logical_bytes,seconds\n");
 
         const std::vector<uint32_t> origin(o.n, 0);
@@ -383,12 +540,13 @@ int main(int argc, char **argv) {
         if (!o.keep) st->remove(last);
         std::printf("points,%" PRIu64 ",%" PRIu64 ",%.4f\n", last_cubes, st->size("points"), seconds_since(t));
 
-        const uint64_t disk_bytes = st->finish();
+        const footprint disk = st->finish();
         const double expected = std::log(static_cast<double>(subcubes) * o.p) / std::log(static_cast<double>(o.m));
         const double measured = std::log(static_cast<double>(last_cubes)) / (o.k * std::log(static_cast<double>(o.m)));
-        std::printf("# total_seconds=%.4f cpu_seconds=%.4f disk_bytes=%" PRIu64 " max_rss_kb=%ld\n",
-                    seconds_since(start),
-                    static_cast<double>(std::clock()) / CLOCKS_PER_SEC, disk_bytes, max_rss_kb());
+        std::printf("# total_seconds=%.4f cpu_seconds=%.4f disk_bytes=%" PRIu64 " allocated_bytes=%" PRIu64
+                    " max_rss_kb=%ld\n",
+                    seconds_since(start), static_cast<double>(std::clock()) / CLOCKS_PER_SEC, disk.size, disk.allocated,
+                    max_rss_kb());
         std::printf("# dimension expected=%.4f measured=%.4f checksum=%016" PRIx64 "\n", expected, measured, checksum);
     } catch (const std::exception &e) {
         std::fprintf(stderr, "cantor_set: %s\n", e.what());
