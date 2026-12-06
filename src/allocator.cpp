@@ -982,13 +982,18 @@ bool block_allocator::trim_tail() {
 }
 
 bool block_allocator::block_footprint(uint64_t addr, uint64_t seekable_end, uint64_t &size) {
-    uint8_t sig = 0;
+    // Signature, codec and compressed size, little endian.
+    uint8_t prefix[sizeof(uint8_t) + sizeof(uint32_t) + sizeof(uint64_t)];
     uint64_t compressed_size = 0;
-    if (fseek64(archive_->file, static_cast<int64_t>(addr), SEEK_SET) != 0 ||
-        fread(&sig, 1, 1, archive_->file) != 1 ||
-        fseek64(archive_->file, static_cast<int64_t>(addr + sizeof(uint8_t) + sizeof(uint32_t)), SEEK_SET) != 0 ||
-        lendian_fread(&compressed_size, sizeof(compressed_size), 1, archive_->file) != 1 ||
-        compressed_size == 0) {
+    const bool read = fseek64(archive_->file, static_cast<int64_t>(addr), SEEK_SET) == 0 &&
+                      fread(prefix, 1, sizeof(prefix), archive_->file) == sizeof(prefix);
+    if (read) {
+        for (size_t i = sizeof(uint64_t); i-- > 0;) {
+            compressed_size = (compressed_size << 8) | prefix[sizeof(uint8_t) + sizeof(uint32_t) + i];
+        }
+    }
+    const uint8_t sig = prefix[0];
+    if (!read || compressed_size == 0) {
         WARNING_PRINT("warning: failed to read block header at %" PRIu64 "\n", addr);
         errno = EIO;
         return false;
@@ -1058,7 +1063,7 @@ bool block_allocator::rebuild_from_index() {
     return true;
 }
 
-bool block_allocator::compaction_round(bool &moved, bool validate_only) {
+bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, bool validate_only) {
     const auto &hdr = *readonly(archive_->header, header);
     const uint64_t container_end = hdr.file_size;
     const uint64_t seekable_end = std::min(container_end,
@@ -1136,7 +1141,17 @@ bool block_allocator::compaction_round(bool &moved, bool validate_only) {
         }
 
         uint64_t block_size = 0;
-        if (!block_footprint(src, seekable_end, block_size)) return false;
+        const auto known = footprints.find(src);
+        if (known != footprints.end()) {
+            block_size = known->second;
+            if (block_size > seekable_end - src) {
+                errno = EIO;
+                return false;
+            }
+        } else {
+            if (!block_footprint(src, seekable_end, block_size)) return false;
+            footprints.emplace(src, block_size);
+        }
         if (overlaps_node(src, block_size) || overlaps_metadata(src, block_size)) {
             WARNING_PRINT("warning: perform_defragmentation: block overlaps metadata at %" PRIu64 "\n", src);
             errno = EIO;
@@ -1182,6 +1197,8 @@ bool block_allocator::compaction_round(bool &moved, bool validate_only) {
         }
         // The old copy stays reserved until the header that no longer references it is durable.
         deallocate(src, block_size, false);
+        footprints.erase(src);
+        footprints.insert_or_assign(target, block_size);
         moved = true;
     }
 
@@ -1237,8 +1254,9 @@ bool block_allocator::perform_defragmentation() {
     constexpr int MAX_ROUNDS = 8;
 
     // A damaged index is reported before anything is written.
+    footprint_map footprints;
     bool unused = false;
-    if (!compaction_round(unused, true)) return false;
+    if (!compaction_round(footprints, unused, true)) return false;
 
     if (!archive_->checkpoint()) return false;
     {
@@ -1253,7 +1271,7 @@ bool block_allocator::perform_defragmentation() {
     int idle = 0;
     for (int round = 0; round < MAX_ROUNDS && idle < 2; ++round) {
         bool moved = false;
-        if (!compaction_round(moved) || !archive_->checkpoint()) {
+        if (!compaction_round(footprints, moved) || !archive_->checkpoint()) {
             ok = false;
             break;
         }
