@@ -46,7 +46,7 @@ void compio_build_default_config(compio_config *result) {
     result->compression_threads = 0;
     result->allocation_strategy = COMPIO_ALLOC_BEST_FIT;
     result->fragmentation_threshold = 30;
-    result->defrag_step_bytes = 64ull << 20;
+    result->defrag_step_bytes = 0;
     result->max_files = COMPIO_MAX_FILES;
     result->wal_max_size_bytes = 64 * 1024 * 1024; // 64 MB
     result->checksum_type = COMPIO_CHECKSUM_CRC32C;

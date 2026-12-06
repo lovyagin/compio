@@ -309,9 +309,9 @@ typedef struct {
                                         publication counts only space that stayed free since the
                                         previous one. compio_defragment() compacts regardless of it. */
     uint64_t defrag_step_bytes; /**< Most bytes of blocks that one automatic compaction moves
-                                     (default: 64 MiB; 0 = no limit). A compaction that stops at
-                                     the budget continues at the next publication while free
-                                     regions still take more than fragmentation_threshold. Applies
+                                     (default: 0 = no limit). A compaction that stops at the
+                                     budget continues at the next publication until it is done;
+                                     it bounds the pause of one flush, not the total work. Applies
                                      to the compaction at a publication (compio_flush,
                                      compio_end_batch); closing the archive and compio_defragment()
                                      compact everything. Not stored in the archive. */
