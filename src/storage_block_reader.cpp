@@ -392,8 +392,9 @@ bool storage_block_reader::flush_cache() {
 
     // Blocks are compressed in parallel, then placed and indexed in order. An
     // external compressor is called from one thread: it need not be reentrant.
-    const bool parallel = packers.threads() > 1 &&
-                          context.compressors->active()->compression_type < COMPIO_COMPRESS_CUSTOM;
+    // The dummy codec only copies, which costs less than waking the workers.
+    const uint32_t codec = context.compressors->active()->compression_type;
+    const bool parallel = packers.threads() > 1 && codec != COMPIO_COMPRESS_DUMMY && codec < COMPIO_COMPRESS_CUSTOM;
     const size_t group = parallel ? 8 * static_cast<size_t>(packers.threads()) : 1;
     std::vector<storage_block> packed;
     for (size_t first = 0; first < blocks.size(); first += group) {
