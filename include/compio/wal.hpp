@@ -35,7 +35,7 @@ struct WalRecordHeader {
     uint64_t epoch;         ///< sequence_id of the archive header this record extends
     uint64_t addr;          ///< Address/offset in the main archive file where data will be written
     uint64_t size;          ///< Size of the record payload in bytes
-    uint32_t checksum;      ///< FNV-1a (32-bit) of the other header fields and the payload
+    uint32_t checksum;      ///< CRC32C of the other header fields and the payload (FNV-1a in older journals)
 };
 
 /**

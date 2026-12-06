@@ -34,7 +34,9 @@ static bool read_u32_le(FILE* f, uint32_t* v) {
 
 // Record: [type u8][epoch u64][addr u64][size u64][checksum u32][payload]. The
 // checksum covers the 25 header bytes before it and the payload, so a torn or
-// bit-rotted header can never redirect a valid payload to another address.
+// bit-rotted header can never redirect a valid payload to another address. It is
+// CRC32C; journals of earlier versions carry FNV-1a, which recovery still accepts
+// so that a journal left by a crash survives an upgrade.
 static constexpr size_t kRecordFieldsBytes = 1 + 8 + 8 + 8;
 static constexpr uint64_t kRecordHeaderBytes = kRecordFieldsBytes + 4;
 static constexpr uint64_t kMaxRecordPayload = 64ULL * 1024 * 1024;
@@ -80,9 +82,13 @@ bool read_record(FILE* f, int64_t file_size, ParsedRecord* rec) {
     rec->payload.assign(size, 0);
     if (size > 0 && fread(rec->payload.data(), 1, size, f) != size) return false;
 
-    uint32_t computed = fnv1a_32(fields, sizeof(fields));
-    if (size > 0) computed = fnv1a_32_continue(computed, rec->payload.data(), size);
-    if (computed != expected) return false;
+    uint32_t computed = crc32c(fields, sizeof(fields));
+    if (size > 0) computed = crc32c_continue(computed, rec->payload.data(), size);
+    if (computed != expected) {
+        uint32_t legacy = fnv1a_32(fields, sizeof(fields));
+        if (size > 0) legacy = fnv1a_32_continue(legacy, rec->payload.data(), size);
+        if (legacy != expected) return false;
+    }
 
     rec->type = fields[0];
     rec->epoch = get_u64_le(fields + 1);
@@ -141,10 +147,10 @@ bool WalManager::write_record(WalRecordType type, uint64_t addr, const iovec_buf
 
     uint8_t fields[kRecordFieldsBytes];
     encode_record_fields(fields, type, epoch_, addr, size);
-    uint32_t checksum = fnv1a_32(fields, sizeof(fields));
+    uint32_t checksum = crc32c(fields, sizeof(fields));
     for (size_t i = 0; i < count; ++i) {
         if (buffers[i].size > 0) {
-            checksum = fnv1a_32_continue(checksum, static_cast<const uint8_t*>(buffers[i].data), buffers[i].size);
+            checksum = crc32c_continue(checksum, static_cast<const uint8_t*>(buffers[i].data), buffers[i].size);
         }
     }
 
