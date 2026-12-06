@@ -313,9 +313,14 @@ public:
     /**
      * @brief Force defragmentation unconditionally (ignores fragmentation threshold).
      * Use this for on-demand defragmentation via the public API.
+     * @param budget_bytes Stop moving blocks after about this many bytes (0 = no limit);
+     *        the rest waits for the next publication
      * @return False if cache write-back or compaction failed
      */
-    bool force_defragmentation();
+    bool force_defragmentation(uint64_t budget_bytes = 0);
+
+    /** True while a budgeted compaction has more to move at the next publication. */
+    bool compaction_unfinished() const { return compaction_unfinished_; }
 
     /**
      * @brief Save allocator state to archive
@@ -354,6 +359,7 @@ private:
     WalManager *wal_;                    /**< WAL manager for ensuring durability */
     free_blocks_manager blocks_manager_; /**< Free blocks manager */
     uint8_t last_fragmentation_;         /**< Last measured fragmentation */
+    bool compaction_unfinished_ = false; /**< A budgeted compaction stopped before it was done */
     uint64_t deallocate_count_ = 0;      /**< Counter to throttle maintenance checks */
     std::atomic<int> maintenance_suspended_{0};      /**< Maintenance suspension counter */
     uint64_t fs_block_size_ = 0;         /**< Filesystem block size, read on first use */
@@ -376,12 +382,15 @@ private:
 
     /**
      * @brief Perform defragmentation of the storage
+     * @param budget_bytes Bytes of blocks to move at most (0 = no limit)
      */
-    bool perform_defragmentation();
+    bool perform_defragmentation(uint64_t budget_bytes);
     /** Sizes of the blocks a compaction has seen, by address: blocks change only through its own moves */
     using footprint_map = std::unordered_map<uint64_t, uint64_t>;
-    /** Move blocks and index nodes into free space below them; @p moved is set if anything moved. With @p validate_only just check the layout. */
-    bool compaction_round(footprint_map &footprints, bool &moved, bool validate_only = false);
+    /** Move blocks and index nodes into free space below them; @p moved is set if anything moved. With @p validate_only just check the layout.
+     *  Blocks move from the end of the file; with @p budget_left they stop once it reaches 0 (a block that starts under budget moves whole). */
+    bool compaction_round(footprint_map &footprints, bool &moved, bool validate_only = false,
+                          uint64_t *budget_left = nullptr);
     /** Give back a free region that ends at the container end; false if there is none */
     bool trim_tail();
     uint64_t allocate_below(uint64_t size, uint64_t limit);

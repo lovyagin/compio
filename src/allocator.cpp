@@ -792,7 +792,7 @@ void block_allocator::release_to_filesystem(uint64_t offset, uint64_t size, uint
     fflush(archive_->file);
 }
 
-bool block_allocator::force_defragmentation() {
+bool block_allocator::force_defragmentation(uint64_t budget_bytes) {
     // Flush caches before locking allocator/index to avoid deadlock.
     // Block write-back locks allocator/index; pinned blocks cannot be relocated.
     if (archive_->file) {
@@ -820,7 +820,7 @@ bool block_allocator::force_defragmentation() {
     }
     bool success = true;
     if (archive_->file && archive_->index) {
-        success = perform_defragmentation();
+        success = perform_defragmentation(budget_bytes);
     }
     {
         std::unique_lock<std::shared_mutex> alloc_lock(archive_->allocator_mutex);
@@ -849,7 +849,7 @@ bool block_allocator::maintenance(bool at_checkpoint) {
     uint8_t current_fragmentation = get_fragmentation();
     uint8_t threshold = archive_->config.fragmentation_threshold;
 
-    if (current_fragmentation > threshold) {
+    if (current_fragmentation > threshold || compaction_unfinished_) {
         // Flush caches before compacting: block write-back calls allocate/deallocate.
         if (archive_->file) {
             archive_->block_reader->set_maintenance_mode(true);
@@ -871,13 +871,14 @@ bool block_allocator::maintenance(bool at_checkpoint) {
         bool compact = false;
         {
             std::unique_lock<std::shared_mutex> alloc_lock(archive_->allocator_mutex);
-            if (maintenance_suspended_ == 0 && blocks_manager_.get_cached_fragmentation() > threshold) {
+            if (maintenance_suspended_ == 0 &&
+                (compaction_unfinished_ || blocks_manager_.get_cached_fragmentation() > threshold)) {
                 blocks_manager_.defragment();
-                compact = blocks_manager_.get_cached_fragmentation() > threshold;
+                compact = compaction_unfinished_ || blocks_manager_.get_cached_fragmentation() > threshold;
             }
         }
         if (compact && archive_->file && archive_->index) {
-            success = perform_defragmentation();
+            success = perform_defragmentation(0);
         }
         {
             std::unique_lock<std::shared_mutex> alloc_lock(archive_->allocator_mutex);
@@ -1063,7 +1064,8 @@ bool block_allocator::rebuild_from_index() {
     return true;
 }
 
-bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, bool validate_only) {
+bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, bool validate_only,
+                                       uint64_t *budget_left) {
     const auto &hdr = *readonly(archive_->header, header);
     const uint64_t container_end = hdr.file_size;
     const uint64_t seekable_end = std::min(container_end,
@@ -1172,6 +1174,7 @@ bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, b
         const uint64_t src = val.addr;
         const uint64_t block_size = it->size;
 
+        if (budget_left && *budget_left == 0) break;
         const uint64_t target = allocate_below(block_size, src);
         if (target == UINT64_MAX) continue;
 
@@ -1197,6 +1200,7 @@ bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, b
         }
         // The old copy stays reserved until the header that no longer references it is durable.
         deallocate(src, block_size, false);
+        if (budget_left) *budget_left -= std::min(*budget_left, block_size);
         footprints.erase(src);
         footprints.insert_or_assign(target, block_size);
         moved = true;
@@ -1245,7 +1249,7 @@ bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, b
     return true;
 }
 
-bool block_allocator::perform_defragmentation() {
+bool block_allocator::perform_defragmentation(uint64_t budget_bytes) {
     // Everything moves into space that is free in the durable state as well, so a
     // crash at any point leaves the previous layout intact. Vacated space is
     // reusable only after the header that no longer references it is published,
@@ -1269,9 +1273,11 @@ bool block_allocator::perform_defragmentation() {
     archive_->compacting = true;
     bool ok = true;
     int idle = 0;
-    for (int round = 0; round < MAX_ROUNDS && idle < 2; ++round) {
+    uint64_t budget_left = budget_bytes;
+    uint64_t *budget = budget_bytes ? &budget_left : nullptr;
+    for (int round = 0; round < MAX_ROUNDS && idle < 2 && (!budget || budget_left > 0); ++round) {
         bool moved = false;
-        if (!compaction_round(footprints, moved) || !archive_->checkpoint()) {
+        if (!compaction_round(footprints, moved, false, budget) || !archive_->checkpoint()) {
             ok = false;
             break;
         }
@@ -1279,6 +1285,7 @@ bool block_allocator::perform_defragmentation() {
         idle = (moved || trimmed) ? 0 : idle + 1;
     }
     --maintenance_suspended_;
+    compaction_unfinished_ = ok && budget && budget_left == 0;
     if (!ok) {
         archive_->compacting = false;
         return false;
