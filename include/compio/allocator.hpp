@@ -15,6 +15,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -374,8 +375,10 @@ private:
      * @brief Perform defragmentation of the storage
      */
     bool perform_defragmentation();
+    /** Sizes of the blocks a compaction has seen, by address: blocks change only through its own moves */
+    using footprint_map = std::unordered_map<uint64_t, uint64_t>;
     /** Move blocks and index nodes into free space below them; @p moved is set if anything moved. With @p validate_only just check the layout. */
-    bool compaction_round(bool &moved, bool validate_only = false);
+    bool compaction_round(footprint_map &footprints, bool &moved, bool validate_only = false);
     /** Give back a free region that ends at the container end; false if there is none */
     bool trim_tail();
     uint64_t allocate_below(uint64_t size, uint64_t limit);
