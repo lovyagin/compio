@@ -119,11 +119,6 @@ public:
         for (auto &s : _shards) s->add_to_range(addition, key_min, key_max);
     }
 
-    handle handle_of(const key_t &key) const { return shard(key).handle_of(key); }
-
-    // shard_hint is any key of the entry's shard, such as its key before a shift.
-    key_t key_of(const key_t &shard_hint, handle h) const { return shard(shard_hint).key_of(h); }
-
     // See lru_2q_cache::live_key; the shard is chosen by fallback.
     key_t live_key(const handle &h, const key_t &fallback) const {
         return shard(fallback).live_key(h, fallback);

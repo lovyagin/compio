@@ -180,17 +180,6 @@ public:
         _items.add_to_range(addition, key_min, key_max);
     }
 
-    // nullptr when the key is not cached.
-    handle handle_of(const key_t &key) const {
-        std::lock_guard<std::recursive_mutex> lock(_mutex);
-        return _items.find(key);
-    }
-
-    key_t key_of(handle h) const {
-        std::lock_guard<std::recursive_mutex> lock(_mutex);
-        return _items.key_of(h);
-    }
-
     // The key of the entry at h, or fallback when h is nullptr. Both are read
     // under the cache lock, which is where the placement hook changes them.
     key_t live_key(const handle &h, const key_t &fallback) const {

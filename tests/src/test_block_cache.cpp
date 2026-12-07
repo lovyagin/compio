@@ -230,17 +230,15 @@ TEST(TwoQueueCacheTest, KeyOfFollowsShift) {
         if (h) placed.push_back(h);
     });
     for (int i = 0; i < 10; i++) c.put(i, i);
-    auto h = c.handle_of(5);
-    ASSERT_NE(h, nullptr);
-    EXPECT_EQ(placed[5], h);
+    ASSERT_EQ(placed.size(), 10u);
+    const auto h = placed[5];
+    EXPECT_EQ(c.live_key(h, 0), 5);
 
     c.add_to_range(100, 5, 9);
-    EXPECT_EQ(c.key_of(h), 105);
-    EXPECT_EQ(c.handle_of(105), h);
-    EXPECT_EQ(c.handle_of(5), nullptr);
     EXPECT_EQ(c.live_key(h, 0), 105);
     EXPECT_EQ(c.live_key(nullptr, 42), 42);
     EXPECT_EQ(c.get(105), std::optional<int>(5));
+    EXPECT_FALSE(c.exists(5));
 }
 
 TEST(SharedCacheBudgetTest, SingleShardCanUseWholeCache) {
