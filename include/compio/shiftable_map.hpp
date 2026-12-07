@@ -57,8 +57,22 @@ public:
     std::pair<handle, bool> insert(const key_t &key, value_t value) {
         if (handle existing = find(key)) return {existing, false};
         node *n = new node{key, std::move(value), static_cast<uint32_t>(_rng())};
-        auto [lower, upper] = split(_root, key, false);
-        set_root(merge(merge(lower, n), upper));
+        // Only the subtree below the new node's place is split: a split from
+        // the root rewrites every node on the path.
+        node *parent = nullptr;
+        node **link = &_root;
+        while (*link && (*link)->priority > n->priority) {
+            parent = *link;
+            push(parent);
+            link = _less(key, parent->key) ? &parent->left : &parent->right;
+        }
+        auto [lower, upper] = split(*link, key, false);
+        n->left = lower;
+        n->right = upper;
+        if (lower) lower->parent = n;
+        if (upper) upper->parent = n;
+        n->parent = parent;
+        *link = n;
         ++_size;
         return {n, true};
     }
@@ -110,6 +124,7 @@ public:
     }
 
     key_t key_of(handle h) const {
+        if (_tagged == 0) return h->key;
         int64_t owed = 0;
         for (const node *p = h->parent; p; p = p->parent) owed += p->pending;
         return shifted(h->key, owed);
@@ -130,19 +145,23 @@ public:
         destroy(_root);
         _root = nullptr;
         _size = 0;
+        _tagged = 0;
     }
 
 private:
-    static void tag(node *n, int64_t addition) {
+    void tag(node *n, int64_t addition) {
         n->key = shifted(n->key, addition);
+        const bool was_tagged = n->pending != 0;
         n->pending += addition;
+        _tagged += static_cast<size_t>(n->pending != 0) - static_cast<size_t>(was_tagged);
     }
 
-    static void push(node *n) {
+    void push(node *n) {
         if (n->pending == 0) return;
         if (n->left) tag(n->left, n->pending);
         if (n->right) tag(n->right, n->pending);
         n->pending = 0;
+        --_tagged;
     }
 
     // Splits a subtree with nothing owed from above into keys before bound and
@@ -165,7 +184,7 @@ private:
     }
 
     // Every key of a is below every key of b; both owe the same from above.
-    static node *merge(node *a, node *b) {
+    node *merge(node *a, node *b) {
         if (!a) return b;
         if (!b) return a;
         if (a->priority > b->priority) {
@@ -218,6 +237,9 @@ private:
 
     node *_root = nullptr;
     size_t _size = 0;
+    // Nodes whose pending addition is not zero: with none, every stored key is
+    // already final and key_of() need not walk up.
+    size_t _tagged = 0;
     std::mt19937 _rng{0x2a};
     comparator _less;
 };

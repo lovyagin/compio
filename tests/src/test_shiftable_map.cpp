@@ -56,6 +56,7 @@ TEST(ShiftableMapTest, MatchesStdMapUnderRandomOps) {
             auto h = m.find(key);
             ASSERT_EQ(h != nullptr, model.count(key) == 1);
             if (h) {
+                ASSERT_EQ(m.key_of(h), key);
                 ASSERT_EQ(m.value_of(h), model[key]);
             }
         } else {
