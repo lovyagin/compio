@@ -275,6 +275,7 @@ void btree::insert_nonfull(shared_node &node, const tree_key &key, const tree_va
 
 void btree::insert(const tree_key &key, const tree_val &value) {
     std::unique_lock<std::shared_mutex> lock(mutex);
+    version_.fetch_add(1, std::memory_order_acq_rel);
     DEBUG_PRINT("[BTREE]: insert(key={...,%" PRIu64 "},value={%" PRIu64 ",%" PRIu64 "})\n", key.pos, value.addr,
                 value.size);
     auto root = write_root();
@@ -360,6 +361,7 @@ void btree::_remove(shared_node &node, const tree_key &key) {
 
 void btree::remove(const tree_key &key) {
     std::unique_lock<std::shared_mutex> lock(mutex);
+    version_.fetch_add(1, std::memory_order_acq_rel);
     DEBUG_PRINT("[BTREE]: remove(key={...,%" PRIu64 "})\n", key.pos);
     auto root = write_root();
     _remove(root, key);
@@ -475,6 +477,7 @@ bool btree::update(const tree_key &key, const tree_val &new_value) {
 }
 
 bool btree::_update_impl(const tree_key &key, const tree_val &new_value) {
+    version_.fetch_add(1, std::memory_order_acq_rel);
     DEBUG_PRINT("[BTREE]: update(key={...,%" PRIu64 "},new_value={%" PRIu64 ",%" PRIu64 "})\n", key.pos, new_value.addr,
                 new_value.size);
     auto root = write_root();
@@ -571,6 +574,7 @@ void btree::_add_to_range(shared_node &node, int64_t addition, const tree_key &k
 
 void btree::add_to_range(int64_t addition, const tree_key &key_min, const tree_key &key_max) {
     std::unique_lock<std::shared_mutex> lock(mutex);
+    version_.fetch_add(1, std::memory_order_acq_rel);
     DEBUG_PRINT("[BTREE]: add_to_range(addition=%" PRId64 ",key_min={...,%" PRIu64 "},key_max={...,%" PRIu64 "})\n",
                 addition, key_min.pos, key_max.pos);
     if (key_min > key_max) {
