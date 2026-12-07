@@ -18,11 +18,10 @@ using namespace compio;
 
 #define RO(x) readonly(x, index_node)
 
-node_reader::node_reader(FILE *file, uint64_t tree_degree, uint64_t max_size, std::mutex *io_mutex, compio::WalManager *wal)
+node_reader::node_reader(FILE *file, uint64_t tree_degree, uint64_t max_size, std::mutex *io_mutex)
     : tree_degree(tree_degree),
       file(file),
       io_mutex(io_mutex),
-      wal(wal),
       max_size(max_size) {}
 
 shared_node node_reader::read_node(uint64_t addr) {
@@ -34,7 +33,7 @@ shared_node node_reader::read_node(uint64_t addr) {
         nodes.splice(nodes.begin(), nodes, found->second);
         return *found->second;
     }
-    auto result = shared_node(file, addr, new index_node(tree_degree), io_mutex, true, wal);
+    auto result = shared_node(file, addr, new index_node(tree_degree), io_mutex, true);
     if (!result.read()) {
         WARNING_PRINT("error: failed to read index node at addr %" PRIu64 "\n", addr);
         return shared_node();
@@ -47,7 +46,7 @@ shared_node node_reader::read_node(uint64_t addr) {
 
 shared_node node_reader::create_node(uint64_t addr) {
     std::lock_guard<std::mutex> lock(cache_mutex);
-    auto result = shared_node(file, addr, new index_node(tree_degree), io_mutex, wal);
+    auto result = shared_node(file, addr, new index_node(tree_degree), io_mutex);
     nodes.push_front(result);
     positions.emplace(addr, nodes.begin());
     trim_cache();
@@ -134,12 +133,12 @@ double node_reader::get_cache_hit_probability() const {
 }
 
 btree::btree(uint64_t degree, bool is_readonly, smart_infile_object<header> archive_header,
-             block_allocator *allocator, FILE *file, uint64_t cache_size, std::mutex *io_mutex, compio::WalManager *wal)
+             block_allocator *allocator, FILE *file, uint64_t cache_size, std::mutex *io_mutex)
     : degree(degree),
       is_readonly(is_readonly),
       archive_header(archive_header),
       allocator(allocator),
-      reader(file, degree, cache_size, io_mutex, wal) {
+      reader(file, degree, cache_size, io_mutex) {
     if (readonly(archive_header, header)->index_root != 0)
         return;
 

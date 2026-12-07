@@ -1,6 +1,5 @@
 #define __STDC_FORMAT_MACROS
 #include "compio/storage_block_reader.hpp"
-#include "compio/wal.hpp"
 #include "compio/file.hpp"
 
 #include <algorithm>
@@ -162,9 +161,9 @@ bool block::store(storage_block &b) {
     bool written;
     if (context.io_mutex) {
         std::lock_guard<std::mutex> lock(*context.io_mutex);
-        written = b.write_to(context.file, new_addr, context.wal);
+        written = b.write_to(context.file, new_addr);
     } else {
-        written = b.write_to(context.file, new_addr, context.wal);
+        written = b.write_to(context.file, new_addr);
     }
 
     const bool updated = written && (tl_maintenance_mode
@@ -262,9 +261,9 @@ uint64_t block::c_size() const { return _c_size; }
 
 storage_block_reader::storage_block_reader(FILE *file, block_allocator *allocator, btree *index,
                                            compressor_set *compressors, int max_size,
-                                           std::mutex *io_mutex, compio::WalManager *wal,
+                                           std::mutex *io_mutex,
                                            compio_checksum_type checksum_type, unsigned compression_threads)
-    : context{file, allocator, index, compressors, io_mutex, wal, checksum_type},
+    : context{file, allocator, index, compressors, io_mutex, checksum_type},
       cache(max_size, shard_by_hash{},
             [this](const std::shared_ptr<block> &b) { return prepare_eviction(b); }),
       packers(compression_threads),
