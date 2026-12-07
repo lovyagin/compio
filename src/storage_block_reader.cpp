@@ -438,7 +438,7 @@ bool storage_block_reader::write_back_if_crowded() {
     if (packers.threads() < 2 || max_blocks < 2 || has_write_error()) return true;
     {
         std::lock_guard<std::mutex> lock(context.dirty_mutex);
-        if (context.dirty.size() < max_blocks / 2) return true;
+        if (context.dirty.size() < max_blocks / 4) return true;
     }
     return flush_cache();
 }

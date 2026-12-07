@@ -377,8 +377,8 @@ public:
 
     /**
      * @brief With several compression threads, write the dirty blocks out as a
-     *        group once they fill half of the cache, so that an eviction (which
-     *        writes one block) seldom has to compress
+     *        group once they fill a quarter of the cache. An eviction writes one
+     *        block, and takes the oldest quarter of the cache first
      */
     bool write_back_if_crowded();
     bool cache_empty() const { return cache.size() == 0; }
