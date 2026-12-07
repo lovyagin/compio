@@ -253,6 +253,37 @@ TEST(BlockCacheTest, EraseDoesNotRedirectReadsAfterOperationEnds) {
     }
 }
 
+TEST(BlockCacheTest, GrowReusesSpareCapacity) {
+    char fn[256];
+    generate_tmp_fn(fn, sizeof(fn));
+    const auto cfg = counting_config();
+    compio_archive *ar = compio_open_archive(fn, "w+", &cfg);
+    ASSERT_NE(ar, nullptr);
+    auto *file = compio_open_file("data", ar);
+    ASSERT_NE(file, nullptr);
+    const std::string data(256, 'a');
+    ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
+    compio_flush(ar);
+    const compio::tree_key key{file->hash, 0};
+    const auto val = ar->index->get(key);
+    ASSERT_TRUE(val);
+    {
+        auto b = ar->block_reader->read_block(val->addr, key);
+        ASSERT_NE(b, nullptr);
+        b->grow(512);
+        const uint8_t *buffer = static_cast<const compio::block &>(*b).data();
+        b->shrink(384);
+        b->grow(512);
+        EXPECT_EQ(static_cast<const compio::block &>(*b).data(), buffer);
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(buffer), data.size()), data);
+        b->shrink(data.size());
+    }
+    EXPECT_EQ(compio_close_file(file), COMPIO_SUCCESS);
+    EXPECT_EQ(compio_close_archive(ar), COMPIO_SUCCESS);
+    remove(fn);
+    remove((std::string(fn) + ".wal").c_str());
+}
+
 // One logical file used to get 1/64 of cache_size__blocks, because the cache is
 // sharded by file and every shard had a fixed share.
 TEST(BlockCacheTest, SingleFileUsesWholeBlockCache) {
