@@ -15,25 +15,30 @@
 
 namespace {
 
-// Read system calls this process has made so far, including the one that
-// reads the counter.
-long reads_so_far() {
+// A counter of this process's reads so far, including the read of the
+// counter itself: syscr for system calls, rchar for bytes.
+long io_so_far(const std::string &counter) {
     std::ifstream io("/proc/self/io");
     std::string name;
     long value = 0;
     while (io >> name >> value) {
-        if (name == "syscr:") return value;
+        if (name == counter + ":") return value;
     }
     return -1;
 }
 
-// Read system calls made by run, without those of the counter itself.
+// What run adds to the counter, without what reading the counter adds.
+template <typename F>
+long io_by(const std::string &counter, F &&run) {
+    const long first = io_so_far(counter);
+    const long before = io_so_far(counter);
+    run();
+    return io_so_far(counter) - before - (before - first);
+}
+
 template <typename F>
 long reads_by(F &&run) {
-    const long first = reads_so_far();
-    const long before = reads_so_far();
-    run();
-    return reads_so_far() - before - (before - first);
+    return io_by("syscr", run);
 }
 
 struct stream_closer {
@@ -113,6 +118,49 @@ TEST(ObjectReadTest, IndexNodeTakesOneRead) {
             EXPECT_EQ(back.key_additions[2], -5);
         }
     }
+}
+
+compio::index_node filled_node(int degree, uint32_t num_keys) {
+    compio::index_node node(degree);
+    node.is_leaf = false;
+    node.num_keys = num_keys;
+    for (uint64_t i = 0; i < num_keys; ++i) {
+        node.keys.push_back({1, i * 4096});
+        node.values.push_back({100 + i, 4096});
+    }
+    for (uint64_t i = 0; i <= num_keys; ++i) {
+        node.children.push_back(10 * (i + 1));
+        node.key_additions.push_back(static_cast<int64_t>(i % 3) - 1);
+    }
+    return node;
+}
+
+// A wide tree must not make every node read as large as its fullest node.
+TEST(ObjectReadTest, SparseWideNodeReadsLittle) {
+    const int degree = 256;
+    auto f = open_unbuffered();
+    ASSERT_TRUE(filled_node(degree, 3).write_to(f.get(), 128));
+    compio::index_node back(degree);
+    bool read = false;
+    EXPECT_LE(io_by("rchar", [&] { read = back.read_from(f.get(), 128); }), 4096);
+    ASSERT_TRUE(read);
+    EXPECT_EQ(back.num_keys, 3u);
+    EXPECT_EQ(back.children[3], 40u);
+}
+
+TEST(ObjectReadTest, FullWideNodeTakesTwoReads) {
+    const int degree = 256;
+    const uint32_t full = 2 * degree - 1;
+    auto f = open_unbuffered();
+    ASSERT_TRUE(filled_node(degree, full).write_to(f.get(), 128));
+    compio::index_node back(degree);
+    bool read = false;
+    EXPECT_EQ(reads_by([&] { read = back.read_from(f.get(), 128); }), 2);
+    ASSERT_TRUE(read);
+    EXPECT_EQ(back.num_keys, full);
+    EXPECT_EQ(back.keys[full - 1].pos, (full - 1) * 4096u);
+    EXPECT_EQ(back.children[full], 10u * (full + 1));
+    EXPECT_EQ(back.key_additions[full - 1], static_cast<int64_t>((full - 1) % 3) - 1);
 }
 
 } // namespace

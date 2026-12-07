@@ -18,6 +18,10 @@ using namespace compio;
 
 static const uint8_t index_node_signature = 68; // 67: nodes without a checksum
 
+// The stream is unbuffered, so every fread is a system call: an object's first
+// read takes this much, a page, and only a larger object needs a second one.
+static const size_t first_read_size = 4096;
+
 static void put_le(std::vector<uint8_t> &out, uint64_t value, size_t bytes) {
     for (size_t i = 0; i < bytes; ++i) out.push_back(static_cast<uint8_t>(value >> (8 * i)));
 }
@@ -326,9 +330,7 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
         return false;
     }
 
-    // One read of the largest node there can be: the stream is unbuffered, so
-    // every fread is a system call.
-    std::vector<uint8_t> raw(INDEX_NODE_SIZE(static_cast<size_t>(tree_degree)));
+    std::vector<uint8_t> raw(std::min(INDEX_NODE_SIZE(static_cast<size_t>(tree_degree)), first_read_size));
     const size_t got = fread(raw.data(), 1, raw.size(), file);
     if (got < 6) return false;
     const uint8_t *header_buf = raw.data();
@@ -360,7 +362,13 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
 
     const size_t body_size = sizeof(tree_key) * num_keys + sizeof(tree_val) * num_keys +
                              (is_leaf ? 0 : (sizeof(uint64_t) + sizeof(int64_t)) * (num_keys + 1));
-    if (got < 6 + body_size + 4) return false;
+    const size_t node_size = 6 + body_size + 4;
+    if (got < node_size) {
+        if (got < raw.size()) return false;
+        raw.resize(node_size);
+        if (fread(raw.data() + got, 1, node_size - got, file) != node_size - got) return false;
+        header_buf = raw.data();
+    }
     const uint8_t *body_data = raw.data() + 6;
     const uint8_t *crc_buf = body_data + body_size;
     const uint32_t stored_crc = static_cast<uint32_t>(crc_buf[0]) | (static_cast<uint32_t>(crc_buf[1]) << 8) |
@@ -550,9 +558,7 @@ bool storage_block::read_from(FILE *file, uint64_t addr) {
         return false;
     }
 
-    // The stream is unbuffered, so the header and the start of the data come
-    // in one system call; only a larger block needs a second one.
-    uint8_t first_read[4096];
+    uint8_t first_read[first_read_size];
     const size_t got = fread(first_read, 1, sizeof(first_read), file);
     if (got < STORAGE_BLOCK_METASIZE) return false;
     const uint8_t *meta_buffer = first_read;
