@@ -127,7 +127,8 @@ public:
 
     size_t size() const { return _size; }
 
-    // Visits (key, value) in key order.
+    // Owed additions are summed on the way down, so no entry walks up to the
+    // root for its key.
     template <typename F>
     void for_each(F &&visit) {
         visit_subtree(_root, 0, visit);

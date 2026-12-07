@@ -214,7 +214,8 @@ private:
         if (_on_place) _on_place(key, value, h);
     }
 
-    // Takes the entry out of its queue and the map, reporting its final key.
+    // The final key is read before the node goes: after that nothing holds
+    // the additions still owed to it.
     key_t drop(handle h) {
         item_info &info = _items.value_of(h);
         const key_t key = _items.key_of(h);

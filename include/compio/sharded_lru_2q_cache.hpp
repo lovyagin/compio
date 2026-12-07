@@ -18,8 +18,9 @@ namespace cache {
 // Concurrency-friendly wrapper over lru_2q_cache: keys are partitioned across
 // several independent shards, each with its own mutex. Point operations
 // (get/put/exists/remove) touch only one shard, so reads of different keys
-// proceed in parallel instead of serializing on a single cache lock. Range and
-// whole-cache operations fan out across all shards (they are off the hot path).
+// proceed in parallel instead of serializing on a single cache lock. Whole-cache
+// operations fan out across all shards (they are off the hot path); a range
+// lies in one file, and so in one shard.
 //
 // shard_selector maps a key to a size_t; the shard is selector(key) % nshards.
 // Choose a selector that spreads the workload (e.g. file identity) so that
