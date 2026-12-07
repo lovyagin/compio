@@ -1271,7 +1271,7 @@ static bool reload_published_state(compio_archive *archive) {
         const auto *entry = table.find(file->name.c_str());
         file->size = entry ? entry->size : 0;
         if (entry) file->hash = entry->file_id;
-        file->cursor = std::min(file->cursor, file->size);
+        file->cursor = std::min(file->cursor, file->size.load());
         file->last_operation_end = 0;
     }
 
@@ -1717,8 +1717,22 @@ struct TemporaryIndexGuard {
 
 } // namespace
 
+namespace {
+
+// Hands the size a handle ends an operation with to the other handles of its file.
+struct SharedSizeGuard {
+    compio_file *file;
+    ~SharedSizeGuard() {
+        for (compio_file *other : file->archive->open_files) {
+            if (other->hash == file->hash) other->size = file->size.load();
+        }
+    }
+};
+
+} // namespace
+
 static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *file) {
-    DEBUG_PRINT("\ncompio_write_impl(cursor=%" PRIu64 ", size=%" PRIu64 ", file_size=%" PRIu64 ")\n", file->cursor, size, file->size);
+    DEBUG_PRINT("\ncompio_write_impl(cursor=%" PRIu64 ", size=%" PRIu64 ", file_size=%" PRIu64 ")\n", file->cursor, size, file->size.load());
 
     // Invalidate cached leaf, because write operation modifies the tree/blocks
     // Even if size is 0 or error occurs later, invalidating cache is safe (just a performance hit)
@@ -1854,7 +1868,7 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
             p_ptr += copy_size;
             ptr_bytes_written += copy_size;
             file->cursor += copy_size;
-            file_table_item->size = file->size = std::max(file->cursor, file->size);
+            file_table_item->size = file->size = std::max(file->cursor, file->size.load());
         } else {
             // WRITE TO NEW BLOCK (GAP or APPEND)
             // Determine size of new block
@@ -1897,7 +1911,7 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
                             p_ptr += append_size;
                             ptr_bytes_written += append_size;
                             file->cursor += append_size;
-                            file_table_item->size = file->size = std::max(file->size, current_pos + append_size);
+                            file_table_item->size = file->size = std::max(file->size.load(), current_pos + append_size);
                             continue;
                         }
                     }
@@ -2040,7 +2054,7 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
              // So `file->size` should take `current_block_size`.
              // `file->size = std::max(file->size, current_pos + current_block_size)`.
              
-             file_table_item->size = file->size = std::max(file->size, current_pos + current_block_size);
+             file_table_item->size = file->size = std::max(file->size.load(), current_pos + current_block_size);
              
              // But `file->cursor` only advances by real bytes written?
              // `compio_write` returns `size`.
@@ -2090,6 +2104,7 @@ uint64_t compio_write(const void *ptr, uint64_t size, compio_file *file) {
         errno = EIO;
         return 0;
     }
+    const SharedSizeGuard shared_size{file};
     return compio_write_impl(ptr, size, file);
 }
 
@@ -2102,7 +2117,7 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) {
         return 0;
     }
 
-    DEBUG_PRINT("\ncompio_read(cursor=%" PRIu64 ", size=%" PRIu64 ", file_size=%" PRIu64 ")\n", file->cursor, size, file->size);
+    DEBUG_PRINT("\ncompio_read(cursor=%" PRIu64 ", size=%" PRIu64 ", file_size=%" PRIu64 ")\n", file->cursor, size, file->size.load());
     std::shared_lock<std::shared_mutex> lock(file->archive->mutex);
 
     const auto *archive = file->archive;
@@ -2334,6 +2349,7 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) {
         errno = EIO;
         return 0;
     }
+    const SharedSizeGuard shared_size{file};
 
 #ifdef COMPIO_DISABLE_INSERT_ERASE
     WARNING_PRINT("warning: insert operations are disabled (COMPIO_DISABLE_INSERT_ERASE)\n");
@@ -2586,6 +2602,7 @@ uint64_t compio_erase(uint64_t size, compio_file *file) {
         errno = EIO;
         return 0;
     }
+    const SharedSizeGuard shared_size{file};
 
 #ifdef COMPIO_DISABLE_INSERT_ERASE
     WARNING_PRINT("warning: erase operations are disabled (COMPIO_DISABLE_INSERT_ERASE)\n");

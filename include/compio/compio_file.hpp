@@ -1,6 +1,7 @@
 #ifndef COMPIO_FILE_HEADER_
 #define COMPIO_FILE_HEADER_
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <shared_mutex>
@@ -85,7 +86,8 @@ struct compio_file {
     compio_archive *archive;
     std::string name;
     uint64_t cursor;
-    uint64_t size;
+    // Kept equal in all handles of the file; compio_get_size reads it without the lock.
+    std::atomic<uint64_t> size;
     uint64_t hash;
     // Cached index node from the B-tree; may be a leaf or an internal node.
     smart_infile_object<compio::index_node> cached_leaf;

@@ -644,3 +644,23 @@ TEST(BlockCacheCoherency, ReadAfterAnInsertThroughAnotherHandle) {
     EXPECT_EQ(read_at(other, kBlock, 16), std::string(16, 'a'));
     compio_close_file(other);
 }
+
+TEST(BlockCacheCoherency, HandlesOfOneFileShareItsSize) {
+    two_block_archive a(8);
+    compio_file *other = compio_open_file("data", a.archive);
+    ASSERT_NE(other, nullptr);
+
+    const std::string tail(kBlock, 't');
+    compio_seek(a.file, 0, COMPIO_SEEK_END);
+    ASSERT_EQ(compio_write(tail.data(), tail.size(), a.file), tail.size());
+    EXPECT_EQ(compio_get_size(other), 3 * kBlock);
+
+    ASSERT_EQ(compio_write("o", 1, other), 1u);
+    EXPECT_EQ(compio_get_size(a.file), 3 * kBlock);
+    EXPECT_EQ(read_at(a.file, 2 * kBlock, 16), std::string(16, 't'));
+
+    compio_seek(a.file, 0, COMPIO_SEEK_SET);
+    ASSERT_EQ(compio_erase(kBlock, a.file), kBlock);
+    EXPECT_EQ(compio_get_size(other), 2 * kBlock);
+    compio_close_file(other);
+}
