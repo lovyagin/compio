@@ -55,17 +55,25 @@ public:
     ~shiftable_map() { clear(); }
 
     std::pair<handle, bool> insert(const key_t &key, value_t value) {
-        if (handle existing = find(key)) return {existing, false};
-        node *n = new node{key, std::move(value), static_cast<uint32_t>(_rng())};
+        const uint32_t priority = static_cast<uint32_t>(_rng());
         // Only the subtree below the new node's place is split: a split from
-        // the root rewrites every node on the path.
+        // the root rewrites every node on the path. The path above it is
+        // pushed on the way down, so its keys and that subtree owe nothing.
         node *parent = nullptr;
         node **link = &_root;
-        while (*link && (*link)->priority > n->priority) {
+        while (*link && (*link)->priority > priority) {
             parent = *link;
             push(parent);
-            link = _less(key, parent->key) ? &parent->left : &parent->right;
+            if (_less(key, parent->key)) {
+                link = &parent->left;
+            } else if (_less(parent->key, key)) {
+                link = &parent->right;
+            } else {
+                return {parent, false};
+            }
         }
+        if (handle existing = find_below(*link, key)) return {existing, false};
+        node *n = new node{key, std::move(value), priority};
         auto [lower, upper] = split(*link, key, false);
         n->left = lower;
         n->right = upper;
@@ -77,23 +85,7 @@ public:
         return {n, true};
     }
 
-    handle find(const key_t &key) const {
-        node *n = _root;
-        int64_t owed = 0;
-        while (n) {
-            const key_t here = shifted(n->key, owed);
-            if (_less(key, here)) {
-                owed += n->pending;
-                n = n->left;
-            } else if (_less(here, key)) {
-                owed += n->pending;
-                n = n->right;
-            } else {
-                return n;
-            }
-        }
-        return nullptr;
-    }
+    handle find(const key_t &key) const { return find_below(_root, key); }
 
     void erase(handle h) {
         push(h);
@@ -149,6 +141,36 @@ public:
     }
 
 private:
+    // Searches a subtree that owes nothing from above.
+    node *find_below(node *n, const key_t &key) const {
+        if (_tagged == 0) {
+            while (n) {
+                if (_less(key, n->key)) {
+                    n = n->left;
+                } else if (_less(n->key, key)) {
+                    n = n->right;
+                } else {
+                    return n;
+                }
+            }
+            return nullptr;
+        }
+        int64_t owed = 0;
+        while (n) {
+            const key_t here = shifted(n->key, owed);
+            if (_less(key, here)) {
+                owed += n->pending;
+                n = n->left;
+            } else if (_less(here, key)) {
+                owed += n->pending;
+                n = n->right;
+            } else {
+                return n;
+            }
+        }
+        return nullptr;
+    }
+
     void tag(node *n, int64_t addition) {
         n->key = shifted(n->key, addition);
         const bool was_tagged = n->pending != 0;

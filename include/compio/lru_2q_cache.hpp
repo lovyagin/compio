@@ -51,8 +51,9 @@ public:
 
     void put(const key_t &key, const value_t &value) {
         std::lock_guard<std::recursive_mutex> lock(_mutex);
-        if (handle h = _items.find(key)) {
-            item_info &info = _items.value_of(h);
+        auto [h, inserted] = _items.insert(key, item_info{value, false, {}});
+        item_info &info = _items.value_of(h);
+        if (!inserted) {
             placed(key, info.value, nullptr);
             info.value = value;
             placed(key, info.value, h);
@@ -65,8 +66,7 @@ public:
 
         auto ghost = _ghost_map.find(key);
         const bool returning = ghost != _ghost_map.end();
-        handle h = _items.insert(key, item_info{value, returning, {}}).first;
-        item_info &info = _items.value_of(h);
+        info.in_main_queue = returning;
         if (returning) {
             _ghost_queue.erase(ghost->second);
             _ghost_map.erase(ghost);
