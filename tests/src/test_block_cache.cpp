@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <optional>
 #include <string>
@@ -239,6 +240,33 @@ TEST(TwoQueueCacheTest, KeyOfFollowsShift) {
     EXPECT_EQ(c.live_key(nullptr, 42), 42);
     EXPECT_EQ(c.get(105), std::optional<int>(5));
     EXPECT_FALSE(c.exists(5));
+}
+
+// A key as the block cache has it: the file picks the shard, a shift moves the
+// position.
+struct file_pos {
+    int file;
+    int64_t pos;
+    bool operator<(const file_pos &o) const { return file != o.file ? file < o.file : pos < o.pos; }
+    file_pos operator+(int64_t addition) const { return {file, pos + addition}; }
+};
+struct by_file {
+    size_t operator()(const file_pos &key) const { return static_cast<size_t>(key.file); }
+};
+
+TEST(SharedCacheBudgetTest, ShiftMovesOnlyItsShard) {
+    cache::sharded_lru_2q_cache<file_pos, int, std::less<>, by_file> c(128);
+    for (int item = 0; item < 8; item++) {
+        c.put({1, item}, item);
+        c.put({2, item}, item);
+    }
+    c.add_to_range(100, {1, 4}, {1, 7});
+    for (int item = 0; item < 4; item++) EXPECT_TRUE(c.exists({1, item})) << item;
+    for (int item = 4; item < 8; item++) {
+        EXPECT_FALSE(c.exists({1, item})) << item;
+        EXPECT_EQ(c.get({1, item + 100}), std::optional<int>(item));
+    }
+    for (int item = 0; item < 8; item++) EXPECT_TRUE(c.exists({2, item})) << item;
 }
 
 TEST(SharedCacheBudgetTest, SingleShardCanUseWholeCache) {
