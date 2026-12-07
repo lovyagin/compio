@@ -1,0 +1,211 @@
+#ifndef _SHIFTABLE_MAP_HPP_INCLUDED_
+#define _SHIFTABLE_MAP_HPP_INCLUDED_
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <random>
+#include <utility>
+
+namespace cache {
+
+// Ordered map whose keys in a range can be moved by one amount in O(log n).
+// A treap: every node keeps an addition still owed to the keys below it, so a
+// shift tags the root of the range instead of visiting its entries. A node's
+// key already includes everything owed by the nodes above it except their
+// pending additions, which key_of() adds up on the way to the root.
+//
+// An addition applies as key + addition. A shift must not move a key past one
+// outside the range, as in a file, where a tail moves into free space.
+template <typename key_t, typename value_t, typename comparator = std::less<key_t>>
+class shiftable_map {
+    struct node {
+        key_t key;
+        value_t value;
+        uint32_t priority;
+        int64_t pending = 0;
+        node *left = nullptr;
+        node *right = nullptr;
+        node *parent = nullptr;
+    };
+
+public:
+    // Stays valid until its entry is erased.
+    using handle = node *;
+
+    shiftable_map() = default;
+    shiftable_map(const shiftable_map &) = delete;
+    shiftable_map &operator=(const shiftable_map &) = delete;
+    ~shiftable_map() { clear(); }
+
+    std::pair<handle, bool> insert(const key_t &key, value_t value) {
+        if (handle existing = find(key)) return {existing, false};
+        node *n = new node{key, std::move(value), static_cast<uint32_t>(_rng())};
+        auto [lower, upper] = split(_root, key, false);
+        set_root(merge(merge(lower, n), upper));
+        ++_size;
+        return {n, true};
+    }
+
+    handle find(const key_t &key) const {
+        node *n = _root;
+        int64_t owed = 0;
+        while (n) {
+            const key_t here = n->key + owed;
+            if (_less(key, here)) {
+                owed += n->pending;
+                n = n->left;
+            } else if (_less(here, key)) {
+                owed += n->pending;
+                n = n->right;
+            } else {
+                return n;
+            }
+        }
+        return nullptr;
+    }
+
+    void erase(handle h) {
+        push(h);
+        node *joined = merge(h->left, h->right);
+        node *parent = h->parent;
+        if (joined) joined->parent = parent;
+        if (!parent) {
+            _root = joined;
+        } else if (parent->left == h) {
+            parent->left = joined;
+        } else {
+            parent->right = joined;
+        }
+        delete h;
+        --_size;
+    }
+
+    void add_to_range(int64_t addition, const key_t &key_min, const key_t &key_max) {
+        auto [lower, rest] = split(_root, key_min, false);
+        auto [range, upper] = split(rest, key_max, true);
+        if (range) {
+            tag(range, addition);
+            assert(!lower || _less(edge(lower, true), edge(range, false)));
+            assert(!upper || _less(edge(range, true), edge(upper, false)));
+        }
+        set_root(merge(merge(lower, range), upper));
+    }
+
+    key_t key_of(handle h) const {
+        int64_t owed = 0;
+        for (const node *p = h->parent; p; p = p->parent) owed += p->pending;
+        return h->key + owed;
+    }
+
+    value_t &value_of(handle h) { return h->value; }
+    const value_t &value_of(handle h) const { return h->value; }
+
+    size_t size() const { return _size; }
+
+    // Visits (key, value) in key order.
+    template <typename F>
+    void for_each(F &&visit) {
+        visit_subtree(_root, 0, visit);
+    }
+
+    void clear() {
+        destroy(_root);
+        _root = nullptr;
+        _size = 0;
+    }
+
+private:
+    static void tag(node *n, int64_t addition) {
+        n->key = n->key + addition;
+        n->pending += addition;
+    }
+
+    static void push(node *n) {
+        if (n->pending == 0) return;
+        if (n->left) tag(n->left, n->pending);
+        if (n->right) tag(n->right, n->pending);
+        n->pending = 0;
+    }
+
+    // Splits a subtree with nothing owed from above into keys before bound and
+    // the rest; with inclusive, the bound itself goes to the first part.
+    std::pair<node *, node *> split(node *t, const key_t &bound, bool inclusive) {
+        if (!t) return {nullptr, nullptr};
+        push(t);
+        t->parent = nullptr;
+        const bool first = inclusive ? !_less(bound, t->key) : _less(t->key, bound);
+        if (first) {
+            auto [lower, upper] = split(t->right, bound, inclusive);
+            t->right = lower;
+            if (lower) lower->parent = t;
+            return {t, upper};
+        }
+        auto [lower, upper] = split(t->left, bound, inclusive);
+        t->left = upper;
+        if (upper) upper->parent = t;
+        return {lower, t};
+    }
+
+    // Every key of a is below every key of b; both owe the same from above.
+    static node *merge(node *a, node *b) {
+        if (!a) return b;
+        if (!b) return a;
+        if (a->priority > b->priority) {
+            push(a);
+            a->right = merge(a->right, b);
+            a->right->parent = a;
+            return a;
+        }
+        push(b);
+        b->left = merge(a, b->left);
+        b->left->parent = b;
+        return b;
+    }
+
+    void set_root(node *n) {
+        _root = n;
+        if (n) n->parent = nullptr;
+    }
+
+#ifndef NDEBUG
+    static key_t edge(const node *n, bool last) {
+        int64_t owed = 0;
+        for (const node *next = last ? n->right : n->left; next; next = last ? n->right : n->left) {
+            owed += n->pending;
+            n = next;
+        }
+        return n->key + owed;
+    }
+#endif
+
+    template <typename F>
+    static void visit_subtree(node *n, int64_t owed, F &visit) {
+        while (n) {
+            visit_subtree(n->left, owed + n->pending, visit);
+            const key_t key = n->key + owed;
+            visit(key, n->value);
+            owed += n->pending;
+            n = n->right;
+        }
+    }
+
+    static void destroy(node *n) {
+        while (n) {
+            destroy(n->left);
+            node *right = n->right;
+            delete n;
+            n = right;
+        }
+    }
+
+    node *_root = nullptr;
+    size_t _size = 0;
+    std::mt19937 _rng{0x2a};
+    comparator _less;
+};
+
+} // namespace cache
+
+#endif /* _SHIFTABLE_MAP_HPP_INCLUDED_ */

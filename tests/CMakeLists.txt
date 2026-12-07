@@ -23,6 +23,7 @@ add_executable(compio_gtest
     src/test_files_table_v6.cpp
     src/test_files_table_compression.cpp
     src/test_flat_map.cpp
+    src/test_shiftable_map.cpp
     src/test_btree.cpp
     src/test_btree_advanced.cpp
     src/test_btree_edge_cases.cpp
