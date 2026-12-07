@@ -341,8 +341,12 @@ struct btree {
      */
     double get_cache_hit_probability() const;
 
+    /** @brief Changes with every modification of the entries; a copy of a node is stale after it */
+    uint64_t version() const { return version_.load(std::memory_order_acquire); }
+
 private:
     mutable std::shared_mutex mutex;
+    std::atomic<uint64_t> version_{0};
     /** @brief The degree of the B-Tree (branching factor) */
     uint64_t degree;
     /** @brief Is compio_archive opened with readonly (should we propagate key_additions and save

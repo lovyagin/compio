@@ -2141,8 +2141,10 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) {
         int block_idx = -1;
         bool used_cached_node = false;
 
-        // Try cached node first
-        if (file->cached_leaf) {
+        // The copy holds block positions, which any write-back changes: a read
+        // evicting a modified block, or another handle writing.
+        const uint64_t version = archive->index->version();
+        if (file->cached_leaf && file->cached_leaf_version == version) {
             const auto& node = *readonly(file->cached_leaf, index_node);
             auto it = std::upper_bound(node.keys.begin(), node.keys.end(), search_key);
             if (it != node.keys.begin()) {
@@ -2159,6 +2161,7 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) {
         // Cache miss?
         if (block_idx == -1) {
             file->cached_leaf = archive->index->find_node(search_key);
+            file->cached_leaf_version = version;
             if (!file->cached_leaf) {
                 errno = EIO;
                 break;
