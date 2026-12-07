@@ -1,5 +1,7 @@
 #include "compio/wal.hpp"
 #include "compio/compio_file.hpp"
+#include <algorithm>
+#include <iterator>
 #include <vector>
 #include <iostream>
 #include <cinttypes> // for PRIu64
@@ -40,6 +42,10 @@ static bool read_u32_le(FILE* f, uint32_t* v) {
 static constexpr size_t kRecordFieldsBytes = 1 + 8 + 8 + 8;
 static constexpr uint64_t kRecordHeaderBytes = kRecordFieldsBytes + 4;
 static constexpr uint64_t kMaxRecordPayload = 64ULL * 1024 * 1024;
+static constexpr uint64_t kMaxOperationData = kMaxRecordPayload / 2;
+// Not a seekable offset, so a version that does not know operation records fails to
+// apply one as a block image and leaves the journal alone.
+static constexpr uint64_t kNoAddress = UINT64_MAX;
 
 static void put_u64_le(uint8_t* out, uint64_t v) {
     for (int i = 0; i < 8; ++i) out[i] = static_cast<uint8_t>(v >> (8 * i));
@@ -94,6 +100,36 @@ bool read_record(FILE* f, int64_t file_size, ParsedRecord* rec) {
     rec->epoch = get_u64_le(fields + 1);
     rec->addr = get_u64_le(fields + 9);
     return true;
+}
+
+bool is_operation(uint8_t type) {
+    return type >= static_cast<uint8_t>(WalRecordType::CREATE) && type <= static_cast<uint8_t>(WalRecordType::ERASE);
+}
+
+// Payload: [name length u16][name][pos u64][size u64][data]
+bool parse_operation(ParsedRecord& rec, WalOp* op) {
+    const std::vector<uint8_t>& in = rec.payload;
+    if (in.size() < 2) return false;
+    const size_t name_len = static_cast<size_t>(in[0]) | static_cast<size_t>(in[1]) << 8;
+    const size_t fixed = 2 + name_len + 16;
+    if (in.size() < fixed) return false;
+    op->type = static_cast<WalRecordType>(rec.type);
+    op->name.assign(reinterpret_cast<const char*>(in.data()) + 2, name_len);
+    op->pos = get_u64_le(in.data() + 2 + name_len);
+    op->size = get_u64_le(in.data() + 10 + name_len);
+    const bool carries_data = op->type == WalRecordType::WRITE || op->type == WalRecordType::INSERT;
+    if (in.size() - fixed != (carries_data ? op->size : 0)) return false;
+    rec.payload.erase(rec.payload.begin(), rec.payload.begin() + static_cast<std::ptrdiff_t>(fixed));
+    op->data = std::move(rec.payload);
+    return true;
+}
+
+bool truncate_stream(FILE* f, uint64_t size) {
+#ifdef _WIN32
+    return _chsize_s(_fileno(f), static_cast<int64_t>(size)) == 0;
+#else
+    return ftruncate(fileno(f), static_cast<off_t>(size)) == 0;
+#endif
 }
 
 }  // namespace
@@ -233,6 +269,34 @@ bool WalManager::log_write_vectored(WalRecordType type, uint64_t addr, const std
     return write_record(type, addr, buffers.data(), buffers.size());
 }
 
+bool WalManager::log_op(WalRecordType type, const std::string& name, uint64_t pos, uint64_t size, const void* data) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (gap_) return false;
+    if (!wal_file_ || name.size() > UINT16_MAX) {
+        gap_ = true;
+        return false;
+    }
+    const uint8_t name_len[2] = {static_cast<uint8_t>(name.size()), static_cast<uint8_t>(name.size() >> 8)};
+    const uint8_t* bytes = static_cast<const uint8_t*>(data);
+    uint64_t done = 0;
+    do {
+        const uint64_t part = bytes ? std::min(size - done, kMaxOperationData) : size;
+        uint8_t range[16];
+        put_u64_le(range, pos + done);
+        put_u64_le(range + 8, part);
+        const iovec_buf buffers[] = {{name_len, sizeof(name_len)},
+                                     {name.data(), name.size()},
+                                     {range, sizeof(range)},
+                                     {bytes ? bytes + done : nullptr, bytes ? part : 0}};
+        if (!write_record(type, kNoAddress, buffers, 4)) {
+            gap_ = true;
+            return false;
+        }
+        done += part;
+    } while (done < size && bytes);
+    return true;
+}
+
 void WalManager::begin_transaction() {
     std::unique_lock<std::mutex> lock(mutex_);
     begin_transaction_impl();
@@ -274,6 +338,7 @@ bool WalManager::commit_transaction_impl(compio_wal_sync_mode sync_mode) {
     if (!wal_file_) return true; // No-op success for read-only scenario
 
     if (transaction_depth_ > 0) return true; // Nested commit, defer actual commit
+    if (gap_) return false;
 
     if (!write_record(WalRecordType::COMMIT, 0, nullptr, 0)) return false;
 
@@ -343,7 +408,8 @@ bool WalManager::checkpoint() {
     // Update stdio buffer position as well
     rewind(wal_file_);
     current_wal_size_ = 0;
-    
+    gap_ = false;
+
     return true;
 }
 
@@ -366,6 +432,8 @@ bool WalManager::clear() {
     fclose(truncated);
     if (!durable) return false;
     
+    gap_ = false;
+
     // Reopen in append mode
     lock.unlock();
     return open();
@@ -379,7 +447,7 @@ bool WalManager::has_pending_recovery() const {
     return false;
 }
 
-bool WalManager::recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t>* meta) {
+bool WalManager::recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t>* meta, std::vector<WalOp>* ops) {
     std::unique_lock<std::mutex> lock(mutex_);
     // Close current handle if open, to read from start
     if (wal_file_) {
@@ -422,6 +490,8 @@ bool WalManager::recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t
     std::vector<uint8_t> pending_meta;
     bool has_pending_meta = false;
     bool has_meta = false;
+    std::vector<WalOp> pending_ops;
+    if (ops) ops->clear();
 
     while (true) {
         int64_t pos = ftell64(wal_in);
@@ -465,6 +535,21 @@ bool WalManager::recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t
                 has_meta = true;
             }
             has_pending_meta = false;
+            if (ops) {
+                std::move(pending_ops.begin(), pending_ops.end(), std::back_inserter(*ops));
+                pending_ops.clear();
+            }
+            continue;
+        }
+
+        if (is_operation(rec.type)) {
+            WalOp op;
+            if (!ops || !parse_operation(rec, &op)) {
+                fprintf(stderr, "[WAL] Operation record cannot be recovered at offset %" PRId64 ".\n", pos);
+                success = false;
+                break;
+            }
+            pending_ops.push_back(std::move(op));
             continue;
         }
 
@@ -491,9 +576,14 @@ bool WalManager::recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t
     // Sync archive first
     if (!compio::sync_file(archive_file)) return false;
 
-    // A META record is applied by the caller, which truncates the WAL once the
-    // state it describes is published.
-    if (has_meta) {
+    // META and operations are applied by the caller, which truncates the WAL once the
+    // result is published. The uncommitted tail goes now: a later COMMIT must not reach it.
+    if (has_meta || (ops && !ops->empty())) {
+        FILE* kept = fopen(wal_path_.c_str(), "rb+");
+        if (!kept) return false;
+        const bool cut = truncate_stream(kept, valid_limit) && compio::sync_file(kept);
+        fclose(kept);
+        if (!cut) return false;
         lock.unlock();
         return open();
     }
@@ -543,7 +633,8 @@ bool WalManager::end_batch() {
     }
     
     if (failed_) return false;
-    if (!wal_file_) return true;
+    // Nothing to commit past a gap; the publication that follows ends it.
+    if (!wal_file_ || gap_) return true;
     
     if (transaction_depth_ != 0) {
         return true;
