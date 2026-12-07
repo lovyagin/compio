@@ -36,8 +36,14 @@
  *
  * @par Crash Recovery:
  * If the program crashes, a .wal file may exist alongside the archive.
- * Upon next open (compio_open_archive), WAL recovery is automatic. Uncommitted
- * changes are rolled back, ensuring consistency.
+ * Upon next open (compio_open_archive), WAL recovery is automatic: the committed
+ * operations are executed again and published; uncommitted ones are dropped.
+ *
+ * @par Write Errors:
+ * Modified blocks are written when they leave the cache or at a flush, so a block
+ * that cannot be written is reported by the next compio_flush() or
+ * compio_close_archive(). If the journal cannot be written, further changes fail
+ * with EIO until a flush succeeds.
  */
 
 #ifndef COMPIO_COMPIO_H
@@ -396,7 +402,8 @@ typedef struct compio_file compio_file;
  *
  * @par WAL Recovery:
  * If a .wal file exists alongside the archive, recovery is attempted automatically.
- * Uncommitted transactions are rolled back, ensuring data consistency.
+ * Committed operations are executed again, which needs the same compressors as
+ * writing them did; uncommitted ones are dropped.
  *
  * @par Smart Open (auto-detection):
  * When config->block_size or config->b_tree_degree are 0, they are auto-detected

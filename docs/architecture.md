@@ -108,14 +108,26 @@ written to fresh space, and space freed since the last publication is reused onl
 after the next one. A crash therefore returns the state of the last published
 header (`compio_flush`, `compio_end_batch`, close, or an automatic checkpoint).
 
-With the write-ahead log enabled, every operation outside a batch also writes
-back its dirty blocks and index nodes, logs them, and then logs one record with
-the resulting index root, container end and files table before its commit marker.
-Automatic batches commit the same way when they end. On open, recovery replays
-the committed records, adopts the last such record, rebuilds the free list from
-what the index references and publishes the result, so every completed operation
-survives a crash. An explicit batch is atomic: it is lost as a whole unless its
-end completed.
+With the write-ahead log enabled, every operation also appends itself to the
+journal: the file name, the position and the bytes written or inserted (or the
+length erased). Modified blocks stay in the cache and are compressed only when
+they leave it or at a publication, so a small write costs its own bytes in the
+journal, not a rewrite of the block it touches. Outside a batch each operation
+commits its record; automatic batches commit when they end. On open, recovery
+re-executes the committed operations on the published state and publishes the
+result, so every completed operation survives a crash. An explicit batch is
+atomic: it is lost as a whole unless its end completed. A crash during recovery
+changes nothing, because recovery publishes only at its end.
+
+Two consequences for error handling. A block that cannot be written (a full
+disk) is reported by the next flush, not by the call that modified it; the
+operation stays in the journal. If the journal itself cannot be written, the
+operation is lost to recovery, so every further change fails with `EIO` until a
+flush publishes the archive and empties the journal.
+
+Journals of earlier versions, which hold block and node images, are still
+replayed. An earlier version refuses to open an archive with a journal of this
+one and leaves both untouched.
 
 #### Transactions
 `compio_begin_transaction` publishes the pending changes and opens a transaction
