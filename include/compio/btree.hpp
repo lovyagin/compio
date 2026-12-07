@@ -25,7 +25,6 @@
 
 namespace compio {
 
-class WalManager;
 
 using shared_node = smart_infile_object<index_node>;
 
@@ -43,9 +42,8 @@ struct node_reader {
      * @param tree_degree The degree of the B-Tree (branching factor)
      * @param max_size Maximum number of nodes to cache
      * @param io_mutex Mutex for I/O operations
-     * @param wal WAL manager
      */
-    node_reader(FILE *file, uint64_t tree_degree, uint64_t max_size, std::mutex *io_mutex, compio::WalManager *wal = nullptr);
+    node_reader(FILE *file, uint64_t tree_degree, uint64_t max_size, std::mutex *io_mutex);
 
     /**
      * @brief Read a node from the specified address
@@ -113,7 +111,6 @@ private:
     /** @brief File handle for reading/writing nodes */
     FILE *file;
     std::mutex *io_mutex;
-    compio::WalManager *wal;
     // Pinned nodes and failed writes stay resident even when the cache is full.
     using node_list = std::list<shared_node>;
     node_list nodes;
@@ -155,10 +152,9 @@ struct btree {
      * @param file File handle for reading/writing B-Tree nodes
      * @param cache_size Maximum number of nodes to cache for performance optimization
      * @param io_mutex Mutex for I/O operations
-     * @param wal WAL manager
      */
     btree(uint64_t degree, bool is_readonly, smart_infile_object<header> archive_header,
-          block_allocator *allocator, FILE *file, uint64_t cache_size, std::mutex *io_mutex, compio::WalManager *wal = nullptr);
+          block_allocator *allocator, FILE *file, uint64_t cache_size, std::mutex *io_mutex);
 
     /**
      * @brief Re-point the B-Tree at a new header storage.

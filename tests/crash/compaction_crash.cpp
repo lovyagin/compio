@@ -77,10 +77,18 @@ int main(int argc, char **argv) {
 
     for (int t = 0; t < trials; ++t) {
         const std::string path = (dir / ("a" + std::to_string(t) + ".compio")).string();
-        compio_config c = make_config(wal, degree, block);
-        {
+        const int delay = std::uniform_int_distribution<int>(0, max_delay)(rng);
+        // A trial leaves its handle open, so it runs in its own process: kept in this
+        // one the handles pile up until fork() fails, and kill(-1) hits every process.
+        const pid_t trial = fork();
+        if (trial < 0) {
+            perror("fork");
+            return 2;
+        }
+        if (trial == 0) {
+            compio_config c = make_config(wal, degree, block);
             compio_archive *a = compio_open_archive(path.c_str(), "w+", &c);
-            if (!a) return 2;
+            if (!a) _exit(2);
             for (int i = 0; i < 8; ++i) {
                 compio_file *drop = compio_open_file(("drop" + std::to_string(i)).c_str(), a);
                 const auto d = random_bytes(SIZE / 8, 100 + i);
@@ -96,16 +104,23 @@ int main(int argc, char **argv) {
             compio_flush(a);
 
             const pid_t child = fork();
+            if (child < 0) _exit(2);
             if (child == 0) {
                 if (use_explicit) compio_defragment(a);
                 else compio_flush(a);
                 _exit(0);
             }
-            usleep(std::uniform_int_distribution<int>(0, max_delay)(rng));
+            usleep(delay);
             kill(child, SIGKILL);
-            int status;
-            waitpid(child, &status, 0);
-            // The parent drops its handle without closing: it must not touch the archive.
+            waitpid(child, nullptr, 0);
+            // Exits without closing: it must not touch the archive.
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(trial, &status, 0);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "trial %d: setup failed\n", t);
+            return 2;
         }
         if (!intact(path, wal, keep)) {
             ++bad;

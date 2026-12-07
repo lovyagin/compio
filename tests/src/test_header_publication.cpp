@@ -153,27 +153,6 @@ protected:
     }
 };
 
-TEST_F(IndexNodeWriteTest, WalCommitFailureKeepsDirtyNodeForRetry) {
-    compio::WalManager wal(path);
-    ASSERT_TRUE(wal.open());
-    compio::shared_node node(stream, 4096, new compio::index_node(3), nullptr, &wal);
-    node->keys.push_back({42, 0});
-    node->values.push_back({1234, 16});
-    node->num_keys = 1;
-    fault.stream = stream;
-    fault.wal_record = static_cast<int>(compio::WalRecordType::COMMIT);
-    EXPECT_FALSE(node.flush());
-    EXPECT_TRUE(fault.triggered);
-    EXPECT_EQ(std::filesystem::file_size(path), 0u);
-    fault = {};
-    EXPECT_TRUE(node.flush());
-    EXPECT_TRUE(wal.checkpoint()); // A failed nested operation must balance its transaction.
-    compio::index_node recovered(3);
-    ASSERT_TRUE(recovered.read_from(stream, 4096));
-    ASSERT_EQ(recovered.keys.size(), 1u);
-    EXPECT_EQ(recovered.keys.front(), (compio::tree_key{42, 0}));
-}
-
 TEST_F(IndexNodeWriteTest, PinnedNodeRemainsCanonicalAcrossEvictionAndClear) {
     for (uint64_t capacity : {0, 1, 3}) {
         compio::node_reader reader(stream, 3, capacity, nullptr);
@@ -463,29 +442,10 @@ TEST_P(HeaderPublicationTest, IndexFailureMakesCloseFail) {
     EXPECT_EQ(fclose(stream), 0);
 }
 
-TEST_P(HeaderPublicationTest, IndexWalLogFailureBlocksPublicationAndRetries) {
-    if (!wal_enabled()) GTEST_SKIP();
-    archive->index->insert({42, 0}, {1234, 16});
-    arm();
-    fault.target = -1;
-    fault.wal_record = static_cast<int>(compio::WalRecordType::INDEX_NODE);
-    compio_flush(archive);
-    expect_old_slot();
-    expect_wal_retained();
-    fault = {};
-    compio_flush(archive);
-    EXPECT_GT(readonly(archive->header, compio::header)->sequence_id, sequence);
-    compio::index_node recovered(archive->config.b_tree_degree);
-    ASSERT_TRUE(recovered.read_from(archive->file, readonly(archive->header, compio::header)->index_root));
-    ASSERT_EQ(recovered.keys.size(), 1u);
-    EXPECT_EQ(recovered.keys.front(), (compio::tree_key{42, 0}));
-}
-
 TEST_P(HeaderPublicationTest, EvictionFailureKeepsNodeAndBlocksCheckpoint) {
     if (std::get<1>(GetParam()) != failure::seek &&
         std::get<1>(GetParam()) != failure::short_write) GTEST_SKIP();
-    compio::node_reader reader(archive->file, 3, 1, &archive->io_mutex,
-                               wal_enabled() ? archive->wal.get() : nullptr);
+    compio::node_reader reader(archive->file, 3, 1, &archive->io_mutex);
     const auto addr = archive->allocator->allocate(INDEX_NODE_SIZE(3));
     {
         auto node = reader.create_node(addr);
@@ -1274,30 +1234,6 @@ TEST_P(BlockWriteTest, PayloadWriteFailurePreservesOldBlockAndRetries) {
     check_write_failure(failure::short_write, 2);
 }
 
-TEST_P(BlockWriteTest, WalLogFailureBlocksPublicationAndRetries) {
-    if (!config.enable_wal) GTEST_SKIP();
-    const auto old_addr = block->addr();
-    arm(failure::seek);
-    fault.next_seek = false;
-    fault.wal_record = static_cast<int>(compio::WalRecordType::BLOCK);
-    compio_flush(archive);
-    expect_checkpoint_unchanged();
-    EXPECT_EQ(block->addr(), old_addr);
-    retry_and_reopen();
-}
-
-TEST_P(BlockWriteTest, WalCommitFailurePreservesBlockAndBalancesTransaction) {
-    if (!config.enable_wal) GTEST_SKIP();
-    const auto old_addr = block->addr();
-    arm(failure::seek);
-    fault.next_seek = false;
-    fault.wal_record = static_cast<int>(compio::WalRecordType::COMMIT);
-    EXPECT_FALSE(block->write_back());
-    EXPECT_TRUE(fault.triggered);
-    EXPECT_EQ(block->addr(), old_addr);
-    retry_and_reopen();
-}
-
 TEST_P(BlockWriteTest, BatchReportsBlockWriteFailure) {
     ASSERT_EQ(compio_begin_batch(archive), COMPIO_SUCCESS);
     arm(failure::seek);
@@ -1379,17 +1315,19 @@ TEST_P(BlockWriteTest, EvictionFailurePreventsAutomaticWalCheckpoint) {
     auto *file = compio_open_file("other", archive);
     ASSERT_NE(file, nullptr);
     const std::string data(8 * config.block_size, 'x');
-    errno = 0;
-    EXPECT_EQ(compio_write(data.data(), data.size(), file), 0u);
-    EXPECT_EQ(errno, EIO);
+    // The write is in the journal; the block that could not be evicted stays dirty
+    // and no checkpoint may drop the journal.
+    EXPECT_EQ(compio_write(data.data(), data.size(), file), data.size());
     EXPECT_TRUE(fault.triggered);
     EXPECT_TRUE(archive->block_reader->has_write_error());
     EXPECT_GT(std::filesystem::file_size(std::string(path) + ".wal"), 0u);
+    EXPECT_EQ(readonly(archive->header, compio::header)->sequence_id, sequence);
     EXPECT_EQ(compio_close_file(file), COMPIO_SUCCESS);
     fault = {};
     clearerr(archive->file);
-    // The write reported the failed commit; the blocks stayed dirty, so this
-    // flush retries them and publishes.
+    // The first flush reports the failed eviction, the next one publishes.
+    compio_flush(archive);
+    EXPECT_EQ(readonly(archive->header, compio::header)->sequence_id, sequence);
     compio_flush(archive);
     EXPECT_GT(readonly(archive->header, compio::header)->sequence_id, sequence);
     retry_and_reopen();
@@ -1526,6 +1464,43 @@ TEST(WalSyncFailure, WalSyncFailureBreaksArchive) {
     remove((std::string(path) + ".wal").c_str());
 }
 
+// NORMAL promises nothing about a flush that did not finish, and the publication
+// discards the journal, so syncing it first would only cost time.
+TEST(WalSyncFailure, NormalFlushPublishesBeforeSyncingTheJournal) {
+    char path[256];
+    generate_tmp_fn(path, sizeof(path));
+    compio_config cfg;
+    compio_build_default_config(&cfg);
+    compio_archive *archive = compio_open_archive(path, "w", &cfg);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("a", archive);
+    ASSERT_NE(file, nullptr);
+    ASSERT_EQ(compio_write("base", 4, file), 4u);
+
+    const uint64_t sequence = readonly(archive->header, compio::header)->sequence_id;
+
+    fault = {};
+    fault.descriptor = descriptor_of(std::string(std::filesystem::absolute(path)) + ".wal");
+    ASSERT_GE(fault.descriptor, 0);
+    fault.publishing = true;
+    fault.kind = failure::sync;
+    compio_flush(archive);
+    // The only sync of the journal left is the one of the checkpoint, after the header.
+    EXPECT_TRUE(fault.triggered);
+    EXPECT_GT(readonly(archive->header, compio::header)->sequence_id, sequence);
+
+    fault = {};
+    compio_close_file(file);
+    compio_close_archive(archive);
+
+    archive = compio_open_archive(path, "r+", &cfg);
+    ASSERT_NE(archive, nullptr);
+    EXPECT_EQ(read_a(archive), "base");
+    EXPECT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    remove(path);
+    remove((std::string(path) + ".wal").c_str());
+}
+
 // A record that fails midway leaves a fragment; the journal must be cut back, or every
 // later commit lands behind bytes recovery cannot get past.
 TEST(WalSyncFailure, WriteReportsNothingWrittenWhenCommitFails) {
@@ -1653,4 +1628,49 @@ TEST(WalDirectory, JournalEntryIsSyncedAfterItIsCreated) {
     compio_close_archive(archive);
     remove(path);
     remove((absolute + ".wal").c_str());
+}
+
+// A lost operation record cannot be journaled later: nothing changes until a flush.
+TEST(OperationJournalTest, LogFailureStopsWritesUntilFlush) {
+    char path[256];
+    generate_tmp_fn(path, sizeof(path));
+    compio_config config;
+    compio_build_default_config(&config);
+    config.auto_batch_size = 0;
+    compio_archive *archive = compio_open_archive(path, "w+", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("data", archive);
+    ASSERT_NE(file, nullptr);
+    compio_flush(archive);
+
+    fault = {};
+    fault.stream = archive->file;
+    fault.descriptor = fileno(archive->file);
+    fault.target = -1;
+    fault.wal_record = static_cast<int>(compio::WalRecordType::WRITE);
+    errno = 0;
+    EXPECT_EQ(compio_write("lost", 4, file), 0u);
+    EXPECT_EQ(errno, EIO);
+    EXPECT_TRUE(fault.triggered);
+    fault = {};
+    EXPECT_EQ(compio_write("still refused", 13, file), 0u);
+    EXPECT_EQ(compio_open_file("other", archive), nullptr);
+
+    compio_flush(archive);
+    ASSERT_EQ(compio_seek(file, 0, COMPIO_SEEK_SET), 0);
+    EXPECT_EQ(compio_write("kept", 4, file), 4u);
+    EXPECT_EQ(compio_close_file(file), COMPIO_SUCCESS);
+    EXPECT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+
+    archive = compio_open_archive(path, "r", &config);
+    ASSERT_NE(archive, nullptr);
+    file = compio_open_file("data", archive);
+    ASSERT_NE(file, nullptr);
+    char back[4] = {};
+    EXPECT_EQ(compio_read(back, 4, file), 4u);
+    EXPECT_EQ(std::string(back, 4), "kept");
+    compio_close_file(file);
+    compio_close_archive(archive);
+    remove(path);
+    remove((std::string(path) + ".wal").c_str());
 }

@@ -68,6 +68,8 @@ struct compio_archive {
     std::unordered_set<std::string> table_dirty;
     // Between compio_begin_transaction and its commit or abort: no header is published.
     bool in_transaction = false;
+    // The journal is being re-executed on open: nothing is logged or published until it is done.
+    bool replaying = false;
     // Set by a failed sync of the archive file. Linux reports a lost write once and then
     // forgets it, so a retry could succeed over pages that never reached the disk: the
     // archive refuses writes and publications from then on. Reads keep working.

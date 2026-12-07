@@ -13,6 +13,7 @@
 #include <map>
 #include <vector>
 #include <set>
+#include <unordered_map>
 
 #ifdef _WIN32
 #include <io.h>
@@ -84,16 +85,11 @@ int compio_get_compression_type(const char *fp, compio_compression_type *t) {
 
 static bool flush_header_double_buffered(compio_archive *archive);
 static bool flush_impl(compio_archive *archive, bool *stale_space_over_threshold = nullptr);
-static bool log_operation_state(compio_archive *archive);
 
 static uint64_t read_le(const uint8_t *p, unsigned bytes) {
     uint64_t value = 0;
     for (unsigned i = 0; i < bytes; ++i) value |= static_cast<uint64_t>(p[i]) << (8 * i);
     return value;
-}
-
-static void put_le(std::vector<uint8_t> &out, uint64_t value, unsigned bytes) {
-    for (unsigned i = 0; i < bytes; ++i) out.push_back(static_cast<uint8_t>(value >> (8 * i)));
 }
 
 // Adopt the state of the last committed operation found in the journal. The record
@@ -135,6 +131,45 @@ static bool apply_wal_meta(smart_infile_object<compio::header> &header_obj, cons
     header_obj->file_size = std::max(header_obj->file_size, file_size);
     header_obj->ftable = std::move(table);
     return true;
+}
+
+// Re-executes the committed operations of the journal on the published state.
+static bool replay_wal_ops(compio_archive *archive, const std::vector<compio::WalOp> &ops) {
+    std::unordered_map<std::string, compio_file *> files;
+    bool ok = true;
+    for (const compio::WalOp &op : ops) {
+        const char *name = op.name.c_str();
+        if (op.type == compio::WalRecordType::REMOVE) {
+            if (const auto open = files.find(op.name); open != files.end()) {
+                compio_close_file(open->second);
+                files.erase(open);
+            }
+            ok = compio_remove_file(archive, name) == 0;
+        } else if (op.type != compio::WalRecordType::CREATE &&
+                   !readonly(archive->header, header)->ftable.find(name)) {
+            ok = false;
+        } else {
+            compio_file *file = files[op.name];
+            if (!file) file = files[op.name] = compio_open_file(name, archive);
+            if (!file) {
+                ok = false;
+            } else {
+                file->cursor = op.pos;
+                if (op.type == compio::WalRecordType::WRITE) {
+                    ok = compio_write(op.data.data(), op.size, file) == op.size;
+                } else if (op.type == compio::WalRecordType::INSERT) {
+                    ok = compio_insert(op.data.data(), op.size, file) == op.size;
+                } else if (op.type == compio::WalRecordType::ERASE) {
+                    ok = compio_erase(op.size, file) == op.size;
+                }
+            }
+        }
+        if (!ok) break;
+    }
+    for (const auto &entry : files) {
+        if (entry.second) compio_close_file(entry.second);
+    }
+    return ok;
 }
 
 // The valid header slot with the higher sequence id. Returns its index, or -1 when neither
@@ -377,6 +412,7 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
     // WalManager at all: writers receive a null wal pointer and skip logging.
     std::unique_ptr<compio::WalManager> wal;
     std::vector<uint8_t> wal_meta;
+    std::vector<compio::WalOp> wal_ops;
     if (!c || c->enable_wal) {
         wal = std::make_unique<compio::WalManager>(fp);
         if (c) {
@@ -415,7 +451,7 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
                         }
                         epoch = current.sequence_id;
                     }
-                    if (!wal->recover(file, epoch, &wal_meta)) {
+                    if (!wal->recover(file, epoch, &wal_meta, &wal_ops)) {
                         WARNING_PRINT("warning: WAL recovery failed\n");
                         // Continue anyway? Or fail?
                         // Fail seems safer.
@@ -585,7 +621,7 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
                               !(mode_b & mode_bit::w) &&
                               !(mode_b & mode_bit::a);
     archive->index = new btree(c->b_tree_degree, btree_readonly, archive->header,
-                               archive->allocator, file, c->cache_size__nodes, &archive->io_mutex, archive->wal.get());
+                               archive->allocator, file, c->cache_size__nodes, &archive->io_mutex);
     }
     if (!archive->index) {
         WARNING_PRINT("warning: failed to allocate memory for btree\n");
@@ -595,7 +631,7 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
     if (!archive->compressors.activate(archive->config.compressor)) goto no_block_reader;
     archive->block_reader = new compio::storage_block_reader(
         file, archive->allocator, archive->index,
-        &archive->compressors, archive->config.cache_size__blocks, &archive->io_mutex, archive->wal.get(),
+        &archive->compressors, archive->config.cache_size__blocks, &archive->io_mutex,
         archive->config.checksum_type, compression_threads(archive->config));
     if (!archive->block_reader) {
         WARNING_PRINT("warning: failed to allocate memory for storage_block_reader\n");
@@ -628,6 +664,19 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
         }
         archive->header->allocator_state_offset = 0;
         archive->header->allocator_state_size = 0;
+    }
+
+    if (!wal_ops.empty()) {
+        archive->replaying = true;
+        const bool replayed = replay_wal_ops(archive, wal_ops);
+        archive->replaying = false;
+        if (!replayed || !flush_impl(archive)) {
+            WARNING_PRINT("warning: failed to replay the operations of the WAL\n");
+            if (errno == 0) errno = EIO;
+            archive->index->discard_cache();
+            archive->header.unmodify();
+            goto no_recovery;
+        }
     }
 
     // A new archive has no header on disk yet, so a kill before its first flush leaves
@@ -678,6 +727,19 @@ int compio_get_features(compio_archive *archive, uint64_t *compat, uint64_t *ro_
     return COMPIO_SUCCESS;
 }
 
+// A lost operation cannot be journaled later, so nothing may change until a flush
+// has published the archive and emptied the journal.
+static bool journal_has_gap(const compio_archive *archive) {
+    return archive->wal && archive->wal->has_gap();
+}
+
+// Records a finished change. The bytes of a write or an insert are in data.
+static bool journal_op(compio_archive *archive, compio::WalRecordType type, const std::string &name,
+                       uint64_t pos, uint64_t size, const void *data) {
+    if (!archive->wal || archive->replaying || archive->is_readonly()) return true;
+    return archive->wal->log_op(type, name, pos, size, data);
+}
+
 compio_file *compio_open_file(const char *name, compio_archive *archive) {
     if (!archive) {
         return NULL;
@@ -700,9 +762,19 @@ compio_file *compio_open_file(const char *name, compio_archive *archive) {
     auto file_table_item = readonly(archive->header, header)->ftable.find(name);
     if (file_table_item == nullptr) {
         if (!archive->is_readonly()) {
+            if (journal_has_gap(archive)) {
+                errno = EIO;
+                return NULL;
+            }
             file_table_item = archive->header->ftable.add(name);
             if (file_table_item == NULL) {
                 errno = ENFILE;
+                return NULL;
+            }
+            // Committed with the first operation that follows.
+            if (!journal_op(archive, compio::WalRecordType::CREATE, name, 0, 0, nullptr)) {
+                archive->header->ftable.remove(name);
+                errno = EIO;
                 return NULL;
             }
             archive->table_dirty.insert(name);
@@ -743,12 +815,11 @@ compio_file *compio_open_file(const char *name, compio_archive *archive) {
 
 // RAII guard for WAL transactions when not in batch mode
 struct WalTransactionGuard {
-    compio_archive *archive;
     compio::WalManager* wal;
     bool active;
 
-    WalTransactionGuard(compio_archive *a, compio::WalManager* w)
-        : archive(a), wal(w), active(false) {
+    explicit WalTransactionGuard(compio::WalManager* w)
+        : wal(w), active(false) {
         if (wal && wal->get_batch_depth() == 0) {
             wal->begin_transaction();
             active = true;
@@ -757,10 +828,7 @@ struct WalTransactionGuard {
 
     bool commit() {
         if (!active || !wal) return true;
-        // A replay must reproduce the operation, so its state is logged first.
-        const bool logged = log_operation_state(archive);
-        bool result = logged && wal->commit_transaction();
-        if (!logged) wal->rollback_transaction();
+        const bool result = wal->commit_transaction();
         active = false;
         return result;
     }
@@ -785,7 +853,7 @@ int compio_remove_file(compio_archive *archive, const char *name) {
         return -1;
     }
     std::unique_lock<std::shared_mutex> lock(archive->mutex);
-    if (archive->is_broken()) {
+    if (archive->is_broken() || journal_has_gap(archive)) {
         errno = EIO;
         return -1;
     }
@@ -807,7 +875,7 @@ int compio_remove_file(compio_archive *archive, const char *name) {
     const uint64_t hash = file_table_item->file_id;
 
     const bool can_write = archive->mode_b & (mode_bit::w | mode_bit::a | mode_bit::plus);
-    WalTransactionGuard wal_tx_guard(archive, (archive->wal && can_write) ? archive->wal.get() : nullptr);
+    WalTransactionGuard wal_tx_guard((archive->wal && can_write && !archive->replaying) ? archive->wal.get() : nullptr);
 
     if (file_size > 0) {
         tree_key key_min = {hash, 0};
@@ -875,7 +943,7 @@ int compio_remove_file(compio_archive *archive, const char *name) {
     // Remove file from file table
     archive->table_dirty.insert(name);
     const int removed = archive->header->ftable.remove(name);
-    if (!wal_tx_guard.commit()) {
+    if (!journal_op(archive, compio::WalRecordType::REMOVE, name, 0, 0, nullptr) || !wal_tx_guard.commit()) {
         errno = EIO;
         return -1;
     }
@@ -937,7 +1005,7 @@ static void truncate_after_header_publish(compio_archive *archive) {
  * Check if current operation is sequential and should be auto-batched
  */
 static bool should_auto_batch(compio_file *file, uint64_t current_offset) {
-    if (!file || file->archive->config.auto_batch_size <= 0) {
+    if (!file || file->archive->config.auto_batch_size <= 0 || file->archive->replaying) {
         return false;
     }
     
@@ -984,8 +1052,7 @@ static void start_auto_batch_if_needed(compio_file *file, uint64_t current_offse
 // cost a full flush and two fsyncs every auto_batch_size operations.
 static bool end_auto_batch(compio_file *file) {
     compio::WalManager *wal = file->archive->wal.get();
-    const bool outermost = wal && wal->get_batch_depth() == 1;
-    const bool committed = !wal || ((!outermost || log_operation_state(file->archive)) && wal->end_batch());
+    const bool committed = !wal || wal->end_batch();
     file->is_auto_batching = false;
     file->auto_batch_count = 0;
     auto &batching = file->archive->auto_batching_files;
@@ -1038,7 +1105,7 @@ static void drop_file_caches(compio_archive *archive) {
 
 // A batch or a transaction is open: the header is published at its end.
 static bool publication_deferred(const compio_archive *archive) {
-    return archive->in_transaction || (archive->wal && archive->wal->get_batch_depth() > 0);
+    return archive->in_transaction || archive->replaying || (archive->wal && archive->wal->get_batch_depth() > 0);
 }
 
 // Space freed since the last publication stays reserved until the next one,
@@ -1256,14 +1323,13 @@ static bool reload_published_state(compio_archive *archive) {
         archive->header->allocator_state_size = 0;
     }
     archive->index = new compio::btree(archive->config.b_tree_degree, false, archive->header, archive->allocator,
-                                       archive->file, archive->config.cache_size__nodes, &archive->io_mutex,
-                                       archive->wal.get());
+                                       archive->file, archive->config.cache_size__nodes, &archive->io_mutex);
     const compio_compressor *active =
         archive->compressors.find(static_cast<compio_compression_type>(readonly(archive->header, header)->compression_type));
     if (active) archive->compressors.activate(*active);
     archive->block_reader = new compio::storage_block_reader(
         archive->file, archive->allocator, archive->index, &archive->compressors, archive->config.cache_size__blocks,
-        &archive->io_mutex, archive->wal.get(), archive->config.checksum_type,
+        &archive->io_mutex, archive->config.checksum_type,
         compression_threads(archive->config));
 
     const auto &table = readonly(archive->header, header)->ftable;
@@ -1776,8 +1842,8 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
                      (archive->mode_b & mode_bit::a) || 
                      (archive->mode_b & mode_bit::plus);
     
-    compio::WalManager* wal_ptr = (archive->wal && can_write) ? archive->wal.get() : nullptr;
-    WalTransactionGuard wal_tx_guard(archive, wal_ptr);
+    compio::WalManager* wal_ptr = (archive->wal && can_write && !archive->replaying) ? archive->wal.get() : nullptr;
+    WalTransactionGuard wal_tx_guard(wal_ptr);
 
     // actual range in file, where we need to write (write-range)
     const uint64_t write_start = file->cursor;
@@ -1820,6 +1886,17 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
 
     auto range_it = range.begin();
 
+    // The part written before a failure is applied, so it is journaled like any write.
+    auto stop_early = [&]() {
+        const int error = errno;
+        if (ptr_bytes_written > 0 && journal_op(archive, compio::WalRecordType::WRITE, file->name, write_start,
+                                                ptr_bytes_written, ptr)) {
+            wal_tx_guard.commit();
+        }
+        errno = error;
+        return ptr_bytes_written;
+    };
+
     while (ptr_bytes_written < size) {
         const uint64_t current_pos = write_start + ptr_bytes_written;
         
@@ -1853,7 +1930,7 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
                 WARNING_PRINT(
                     "warning: failed to decompress data (compressed block is corrupted)\n");
                 errno = EIO;
-                return ptr_bytes_written;
+                return stop_early();
             }
             assert(b->size() == val.size);
 
@@ -1887,7 +1964,7 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
                 const auto tail_range = archive->index->get_range(tail_probe, tail_probe + 1);
                 if (!tail_range) {
                     errno = EIO;
-                    return ptr_bytes_written;
+                    return stop_early();
                 }
                 if (!tail_range->empty()) {
                     const auto &[tail_key, tail_val] = tail_range->front();
@@ -1898,7 +1975,7 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
                             WARNING_PRINT(
                                 "warning: failed to decompress data (compressed block is corrupted)\n");
                             errno = EIO;
-                            return ptr_bytes_written;
+                            return stop_early();
                         }
 
                         const uint64_t append_size =
@@ -2075,7 +2152,8 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
 
     validate_tree(archive->index, file);
 
-    if (!wal_tx_guard.commit()) {
+    if (!journal_op(archive, compio::WalRecordType::WRITE, file->name, write_start, size, ptr) ||
+        !wal_tx_guard.commit()) {
         errno = EIO;
         return 0;
     }
@@ -2100,7 +2178,7 @@ uint64_t compio_write(const void *ptr, uint64_t size, compio_file *file) {
         return 0;
     }
     std::unique_lock<std::shared_mutex> lock(file->archive->mutex);
-    if (file->archive->is_broken()) {
+    if (file->archive->is_broken() || journal_has_gap(file->archive)) {
         errno = EIO;
         return 0;
     }
@@ -2345,7 +2423,7 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) {
     }
     DEBUG_PRINT("\ncompio_insert(cursor=%" PRIu64 ", size=%" PRIu64 ")\n", file->cursor, size);
     std::unique_lock<std::shared_mutex> lock(file->archive->mutex);
-    if (file->archive->is_broken()) {
+    if (file->archive->is_broken() || journal_has_gap(file->archive)) {
         errno = EIO;
         return 0;
     }
@@ -2391,8 +2469,9 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) {
                      (archive->mode_b & mode_bit::a) || 
                      (archive->mode_b & mode_bit::plus);
     
-    compio::WalManager* wal_ptr = (archive->wal && can_write) ? archive->wal.get() : nullptr;
-    WalTransactionGuard wal_tx_guard(archive, wal_ptr);
+    compio::WalManager* wal_ptr = (archive->wal && can_write && !archive->replaying) ? archive->wal.get() : nullptr;
+    WalTransactionGuard wal_tx_guard(wal_ptr);
+    const uint64_t insert_start = file->cursor;
 
     const tree_key cursor_key = {file->hash, file->cursor};
     const auto cursor_range = archive->index->get_range(cursor_key, cursor_key + 1);
@@ -2578,7 +2657,8 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) {
 
     validate_tree(archive->index, file);
 
-    if (!wal_tx_guard.commit()) {
+    if (!journal_op(archive, compio::WalRecordType::INSERT, file->name, insert_start, size, ptr) ||
+        !wal_tx_guard.commit()) {
         errno = EIO;
         return 0;
     }
@@ -2598,7 +2678,7 @@ uint64_t compio_erase(uint64_t size, compio_file *file) {
     DEBUG_PRINT("\ncompio_erase(cursor=%" PRIu64 ", size=%" PRIu64 ")\n", file->cursor, size);
 
     std::unique_lock<std::shared_mutex> lock(file->archive->mutex);
-    if (file->archive->is_broken()) {
+    if (file->archive->is_broken() || journal_has_gap(file->archive)) {
         errno = EIO;
         return 0;
     }
@@ -2626,8 +2706,8 @@ uint64_t compio_erase(uint64_t size, compio_file *file) {
                      (archive->mode_b & mode_bit::a) || 
                      (archive->mode_b & mode_bit::plus);
     
-    compio::WalManager* wal_ptr = (archive->wal && can_write) ? archive->wal.get() : nullptr;
-    WalTransactionGuard wal_tx_guard(archive, wal_ptr);
+    compio::WalManager* wal_ptr = (archive->wal && can_write && !archive->replaying) ? archive->wal.get() : nullptr;
+    WalTransactionGuard wal_tx_guard(wal_ptr);
 
     if (file->cursor > file->size) {
         return 0;
@@ -2676,6 +2756,8 @@ uint64_t compio_erase(uint64_t size, compio_file *file) {
             // failed to decompress
             WARNING_PRINT("warning: failed to decompress data (compressed block is corrupted)\n");
             errno = EIO;
+            // Earlier blocks of the range are already erased and no record describes that.
+            if (key.pos != range.front().first.pos && archive->wal) archive->wal->mark_gap();
             return bytes_erased;
         }
         assert(b->size() == val.size);
@@ -2837,7 +2919,8 @@ after_merge:
 
     validate_tree(archive->index, file, true);
 
-    if (!wal_tx_guard.commit()) {
+    if (!journal_op(archive, compio::WalRecordType::ERASE, file->name, erase_start, size, nullptr) ||
+        !wal_tx_guard.commit()) {
         errno = EIO;
         return 0;
     }
@@ -2848,36 +2931,6 @@ after_merge:
     checkpoint_if_wal_full(file->archive);
 
     return size;
-}
-
-// Journal the dirty blocks and nodes of the finished operation, then the state
-// that references them. Nothing durable is overwritten between publications, so
-// recovery can replay these images and adopt the state without the allocator.
-static bool log_operation_state(compio_archive *archive) {
-    compio::WalManager *wal = archive->wal.get();
-    if (!wal) return true;
-    if (archive->block_reader && !archive->block_reader->flush_cache()) return false;
-    if (archive->index && !archive->index->flush_cache()) return false;
-
-    const auto &current = *readonly(archive->header, header);
-    std::vector<uint8_t> meta;
-    for (const uint64_t value : {current.index_root, current.file_size,
-                                 static_cast<uint64_t>(current.ftable.files.size()),
-                                 current.ftable.next_file_id}) {
-        put_le(meta, value, 8);
-    }
-    put_le(meta, archive->table_dirty.size(), 4);
-    for (const std::string &name : archive->table_dirty) {
-        const compio::files_table::file *entry = current.ftable.find(name.c_str());
-        meta.push_back(entry ? 1 : 0);
-        put_le(meta, name.size(), 2);
-        if (entry) {
-            put_le(meta, entry->size, 8);
-            put_le(meta, entry->file_id, 8);
-        }
-        meta.insert(meta.end(), name.begin(), name.end());
-    }
-    return wal->log_write(compio::WalRecordType::META, 0, meta.data(), meta.size());
 }
 
 static bool sync_files_table(compio_archive *archive) {
@@ -2953,13 +3006,7 @@ static bool flush_impl(compio_archive *archive, bool *stale_space_over_threshold
         return false;
     }
 
-    // Start atomic transaction for the entire flush operation
     compio::WalManager* wal_ptr = archive->wal.get();
-    
-    if (wal_ptr && wal_ptr->get_batch_depth() == 0) {
-        wal_ptr->begin_transaction();
-    }
-    
     bool wal_active = (wal_ptr != nullptr);
 
     // Track whether all durability operations succeed; used to decide if we can safely checkpoint.
@@ -2986,18 +3033,10 @@ static bool flush_impl(compio_archive *archive, bool *stale_space_over_threshold
             archive->allocator->get_fragmentation() > archive->config.fragmentation_threshold;
     }
 
-    // Commit the transaction FIRST, so the data, allocator state and files table
-    // are durably recoverable before the header is published. The double-buffered
-    // header is written directly to the archive (outside the WAL): writing it
-    // before the commit risks a crash that leaves a durable header referencing
-    // writes the WAL later rolls back (header valid but pointing past EOF).
-    if (wal_active && wal_ptr->get_batch_depth() == 0) {
-        // The state record goes into the same transaction as the images it describes:
-        // replaying images alone would pair them with a stale root and file size.
-        if (durable && !log_operation_state(archive)) {
-            WARNING_PRINT("warning: failed to journal the flushed state\n");
-            durable = false;
-        }
+    // Commit what no operation has committed yet, such as a file creation, so that
+    // it survives even if the publication below fails.
+    if (wal_active && wal_ptr->get_batch_depth() == 0 && !wal_ptr->has_gap()) {
+        wal_ptr->begin_transaction();
         if (!wal_ptr->commit_transaction()) {
             WARNING_PRINT("warning: WAL commit failed in compio_flush\n");
             durable = false;

@@ -24,7 +24,6 @@
 
 namespace compio {
 
-class WalManager;
 class block;
 
 struct context_t {
@@ -33,7 +32,6 @@ struct context_t {
     btree *index;
     compressor_set *compressors;
     std::mutex *io_mutex;
-    WalManager *wal;
     compio_checksum_type checksum_type;
     // Range operations can hold addresses that become stale during cache eviction.
     // Successful write-back records replacements until the operation finishes.
@@ -58,14 +56,13 @@ struct context_t {
     context_t& operator=(const context_t&) = delete;
 
     context_t(FILE *file, block_allocator *allocator, btree *index,
-              compressor_set *compressors, std::mutex *io_mutex, compio::WalManager *wal,
+              compressor_set *compressors, std::mutex *io_mutex,
               compio_checksum_type checksum_type)
         : file(file),
           allocator(allocator),
           index(index),
           compressors(compressors),
           io_mutex(io_mutex),
-          wal(wal),
           checksum_type(checksum_type) {}
 };
 
@@ -328,7 +325,7 @@ public:
      * @param max_size Maximum number of blocks to keep in the LRU cache
      */
     storage_block_reader(FILE *file, block_allocator *allocator, btree *index,
-                         compressor_set *compressors, int max_size, std::mutex *io_mutex, compio::WalManager *wal,
+                         compressor_set *compressors, int max_size, std::mutex *io_mutex,
                          compio_checksum_type checksum_type, unsigned compression_threads = 1);
 
     storage_block_reader(const storage_block_reader &) = delete;
@@ -380,8 +377,8 @@ public:
 
     /**
      * @brief With several compression threads, write the dirty blocks out as a
-     *        group once they fill half of the cache, so that an eviction (which
-     *        writes one block) seldom has to compress
+     *        group once they fill a quarter of the cache. An eviction writes one
+     *        block, and takes the oldest quarter of the cache first
      */
     bool write_back_if_crowded();
     bool cache_empty() const { return cache.size() == 0; }

@@ -19,8 +19,22 @@ namespace compio {
 enum class WalRecordType : uint8_t {
     BLOCK = 1,              ///< Data block write
     INDEX_NODE = 2,         ///< B-tree index node modification
-    META = 5,               ///< Archive state an operation leaves behind (index root, container end, changed files table entries)
+    META = 5,               ///< Archive state after an operation; only in journals of earlier versions
+    CREATE = 6,             ///< A file was added to the archive
+    REMOVE = 7,             ///< A file was removed
+    WRITE = 8,              ///< Bytes written at a position of a file
+    INSERT = 9,             ///< Bytes inserted at a position of a file
+    ERASE = 10,             ///< A range erased from a file
     COMMIT = 255            ///< Transaction commit marker
+};
+
+/** @brief One journaled operation, replayed through the public API on open */
+struct WalOp {
+    WalRecordType type;
+    std::string name;           ///< File the operation applies to
+    uint64_t pos = 0;           ///< Position in the file
+    uint64_t size = 0;          ///< Length of the data or of the erased range
+    std::vector<uint8_t> data;  ///< Bytes of a WRITE or an INSERT
 };
 
 /**
@@ -87,6 +101,9 @@ private:
     // Set by a failed sync. Linux reports a lost write once and then forgets it, so a
     // retry could succeed over pages that never reached the disk: nothing is logged after.
     std::atomic<bool> failed_{false};
+    // An operation is missing from the journal: committing anything after it would replay
+    // a history with a hole. Only truncating the journal over a published state ends that.
+    std::atomic<bool> gap_{false};
     compio_wal_sync_mode sync_mode_ = COMPIO_WAL_SYNC_ALWAYS;
 
 public:
@@ -161,27 +178,18 @@ public:
     };
 
     /**
-     * @brief Writes vectored record to WAL (batching multiple buffers)
+     * @brief Logs one operation; a WRITE or INSERT too long for a record is split
      *
-     * More efficient than multiple log_write() calls - combines buffers
-     * without intermediate allocation.
-     *
-     * @param[in] type Record type
-     * @param[in] addr Archive file offset
-     * @param[in] buffers Vector of (data, size) pairs to write sequentially
-     * @return true if successfully logged, false on I/O error
-     *
-     * @par Example:
-     * @code
-     * std::vector<WalManager::iovec_buf> bufs = {
-     *     {data1, size1},
-     *     {data2, size2},
-     *     {data3, size3}
-     * };
-     * wal.log_write_vectored(WalRecordType::INDEX_NODE, addr, bufs);
-     * @endcode
+     * @param[in] data Bytes of a WRITE or INSERT, null for the other types
+     * @return false on failure; the journal then has a gap, see has_gap()
      */
-    bool log_write_vectored(WalRecordType type, uint64_t addr, const std::vector<iovec_buf>& buffers);
+    bool log_op(WalRecordType type, const std::string& name, uint64_t pos, uint64_t size, const void* data);
+
+    /** @brief Records that a change of the archive could not be journaled */
+    void mark_gap() { gap_ = true; }
+
+    /** @brief True until a checkpoint after a lost operation; nothing is committed meanwhile */
+    bool has_gap() const { return gap_; }
 
     /**
      * @brief Begins a new transaction (supports nesting)
@@ -295,8 +303,8 @@ public:
     /**
      * @brief Recovers from WAL after crash
      *
-     * Replays all committed transactions from WAL to the main archive file.
-     * Should be called once at archive open time if WAL exists.
+     * Writes the committed block images of an older journal into the archive and
+     * returns the committed operations. Should be called once at archive open time if WAL exists.
      *
      * @param[in] archive_file Opened archive file to replay WAL into
      * @param[in] epoch sequence_id of the newest valid archive header, or genesis_epoch
@@ -305,6 +313,9 @@ public:
      * @param[out] meta Payload of the last committed META record, if any. The
      *             WAL is then kept: the caller applies the payload and
      *             truncates it once the result is published.
+     * @param[out] ops Committed operations in order. The WAL is then kept, cut
+     *             to its committed part; the caller replays and publishes them.
+     *             A journal with operations is refused when this is null.
      * @return true if recovery successful or WAL empty, false on fatal error
      *
      * @note Uncommitted transactions are discarded
@@ -313,7 +324,8 @@ public:
      *
      * @see has_pending_recovery()
      */
-    bool recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t>* meta = nullptr);
+    bool recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t>* meta = nullptr,
+                 std::vector<WalOp>* ops = nullptr);
 
     /**
      * @brief Sets the epoch stamped on every record logged from now on

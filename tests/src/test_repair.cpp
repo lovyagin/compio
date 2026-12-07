@@ -228,7 +228,7 @@ static int drift_block_backrefs(const std::string &path, int64_t delta) {
         compio::storage_block b;
         if (!b.read_from(fw, off)) continue;
         b.src_key.pos = static_cast<uint64_t>(static_cast<int64_t>(b.src_key.pos) + delta);
-        b.write_to(fw, off, nullptr);
+        b.write_to(fw, off);
         ++drifted;
     }
     fclose(fw);
@@ -323,7 +323,7 @@ TEST_F(RepairTest, StorageBlockBackrefRoundTripAndChecksum) {
         b.src_key = key;
         FILE *f = fopen(blk_path.c_str(), "wb+");
         ASSERT_NE(f, nullptr);
-        b.write_to(f, addr, nullptr);
+        b.write_to(f, addr);
         fclose(f);
     }
 

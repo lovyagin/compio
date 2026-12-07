@@ -1,5 +1,4 @@
 #include "compio/file.hpp"
-#include "compio/wal.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
@@ -287,7 +286,7 @@ bool header::read_from(FILE *file, uint64_t addr) {
 }
 
 // The header is never journaled: its two slots already make the update atomic.
-bool header::write_to(FILE *file, uint64_t addr, compio::WalManager*) const {
+bool header::write_to(FILE *file, uint64_t addr) const {
     return write_checked(file, addr);
 }
 
@@ -416,7 +415,7 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
     return true;
 }
 
-bool index_node::write_to(FILE *file, uint64_t addr, compio::WalManager* wal_manager) const {
+bool index_node::write_to(FILE *file, uint64_t addr) const {
     DEBUG_PRINT("[W][index_node]addr=%" PRIu64 ";size=%" PRIu64 "\n", addr, (uint64_t)INDEX_NODE_SIZE(tree_degree));
     validate();
     
@@ -484,19 +483,6 @@ bool index_node::write_to(FILE *file, uint64_t addr, compio::WalManager* wal_man
     }
 
     push_u32(crc32c(buffer.data(), buffer.size()));
-
-    if (wal_manager) {
-        wal_manager->begin_transaction();
-        if (!wal_manager->log_write(WalRecordType::INDEX_NODE, addr, buffer.data(), buffer.size())) {
-            wal_manager->rollback_transaction();
-            if (!errno) errno = EIO;
-            return false;
-        }
-        if (!wal_manager->commit_transaction()) {
-            if (!errno) errno = EIO;
-            return false;
-        }
-    }
 
     clearerr(file);
     if (fseek64(file, addr, SEEK_SET) != 0) return false;
@@ -627,7 +613,7 @@ bool storage_block::read_from(FILE *file, uint64_t addr) {
     return true;
 }
 
-bool storage_block::write_to(FILE *file, uint64_t addr, compio::WalManager* wal_manager) const {
+bool storage_block::write_to(FILE *file, uint64_t addr) const {
     DEBUG_PRINT("[W][storage_block]addr=%" PRIu64 ";size=%" PRIu64 "\n", addr, STORAGE_BLOCK_METASIZE + size);
     assert(addr != 0);
     assert(size > 0);
@@ -658,22 +644,6 @@ bool storage_block::write_to(FILE *file, uint64_t addr, compio::WalManager* wal_
     push_u32(data_checksum);
 
     assert(meta_idx == STORAGE_BLOCK_METASIZE);
-
-    if (wal_manager) {
-        wal_manager->begin_transaction();
-        std::vector<compio::WalManager::iovec_buf> buffers;
-        buffers.push_back({meta_buffer, STORAGE_BLOCK_METASIZE});
-        if (size > 0 && data) buffers.push_back({data.get(), size});
-        if (!wal_manager->log_write_vectored(WalRecordType::BLOCK, addr, buffers)) {
-            wal_manager->rollback_transaction();
-            if (!errno) errno = EIO;
-            return false;
-        }
-        if (!wal_manager->commit_transaction()) {
-            if (!errno) errno = EIO;
-            return false;
-        }
-    }
 
     clearerr(file);
     if (fseek64(file, addr, SEEK_SET) != 0) return false;

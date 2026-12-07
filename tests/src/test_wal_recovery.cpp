@@ -5,6 +5,7 @@
 #include <thread>
 #include "compio.h"
 #include "compio/file.hpp"
+#include "compio/compio_file.hpp"
 #include "compio/wal.hpp"
 #include "test_util.hpp"
 
@@ -543,4 +544,227 @@ TEST_F(WalRecoveryTest, UnreadableHeadersDoNotConsumeTheJournal) {
     compio_build_default_config(&config);
     EXPECT_EQ(compio_open_archive(filename, "r+", &config), nullptr);
     EXPECT_TRUE(slurp(wal_filename) == journal);
+}
+
+namespace {
+
+// What a killed process leaves: the archive and its journal, taken while still open.
+std::string crash_copy(const std::string &src, const std::string &suffix) {
+    const std::string dst = src + suffix;
+    fs::copy_file(src, dst, fs::copy_options::overwrite_existing);
+    fs::copy_file(src + ".wal", dst + ".wal", fs::copy_options::overwrite_existing);
+    return dst;
+}
+
+void remove_archive(const std::string &path) {
+    fs::remove(path);
+    fs::remove(path + ".wal");
+}
+
+compio_config replay_config() {
+    compio_config cfg;
+    compio_build_default_config(&cfg);
+    cfg.block_size = 4096;
+    cfg.block_size__minimum = 1024;
+    cfg.block_size__maximum = 8192;
+    cfg.fragmentation_threshold = 100;
+    return cfg;
+}
+
+std::string pattern(size_t size, unsigned seed) {
+    std::string out(size, '\0');
+    for (size_t i = 0; i < size; ++i) out[i] = static_cast<char>((i * 31 + seed) % 251);
+    return out;
+}
+
+std::string full_read(compio_archive *archive, const char *name) {
+    compio_file *file = compio_open_file(name, archive);
+    if (!file) return "<no file>";
+    std::string out(compio_get_size(file), '\0');
+    if (!out.empty() && compio_read(&out[0], out.size(), file) != out.size()) out = "<short read>";
+    compio_close_file(file);
+    return out;
+}
+
+// Contents of one file of an archive opened the way a restarted program would.
+std::string recovered_file(const std::string &path, const char *name, compio_config cfg) {
+    compio_archive *archive = compio_open_archive(path.c_str(), "r+", &cfg);
+    if (!archive) return "<unopenable>";
+    const std::string out = full_read(archive, name);
+    compio_close_archive(archive);
+    return out;
+}
+
+bool write_at(compio_file *file, uint64_t pos, const std::string &text) {
+    return compio_seek(file, static_cast<int64_t>(pos), COMPIO_SEEK_SET) == 0 &&
+           compio_write(text.data(), text.size(), file) == text.size();
+}
+
+}  // namespace
+
+TEST_F(WalRecoveryTest, ReplaysWriteInsertEraseAndRemove) {
+    compio_config cfg = replay_config();
+    cfg.auto_batch_size = 0;
+    compio_archive *ar = compio_open_archive(filename, "w", &cfg);
+    ASSERT_NE(ar, nullptr);
+    std::string expected = pattern(20000, 1);
+    write_whole_file(ar, "kept", expected);
+    write_whole_file(ar, "doomed", pattern(9000, 2));
+    compio_flush(ar);
+
+    compio_file *kept = compio_open_file("kept", ar);
+    ASSERT_NE(kept, nullptr);
+    ASSERT_TRUE(write_at(kept, 100, "overwritten"));
+    expected.replace(100, 11, "overwritten");
+    const std::string inserted = pattern(10000, 3);
+    ASSERT_EQ(compio_seek(kept, 5000, COMPIO_SEEK_SET), 0);
+    ASSERT_EQ(compio_insert(inserted.data(), inserted.size(), kept), inserted.size());
+    expected.insert(5000, inserted);
+    ASSERT_EQ(compio_seek(kept, 12000, COMPIO_SEEK_SET), 0);
+    ASSERT_EQ(compio_erase(7000, kept), 7000u);
+    expected.erase(12000, 7000);
+    compio_close_file(kept);
+    ASSERT_EQ(compio_remove_file(ar, "doomed"), 0);
+    write_whole_file(ar, "fresh", "new file");
+    compio_close_file(compio_open_file("empty", ar));
+    write_whole_file(ar, "last", "commits the creation before it");
+
+    const std::string image = crash_copy(filename, ".image");
+    ASSERT_EQ(compio_close_archive(ar), COMPIO_SUCCESS);
+
+    ar = compio_open_archive(image.c_str(), "r+", &cfg);
+    ASSERT_NE(ar, nullptr);
+    EXPECT_TRUE(full_read(ar, "kept") == expected);
+    EXPECT_EQ(read_whole_file(ar, "fresh"), "new file");
+    EXPECT_EQ(compio_remove_file(ar, "empty"), 0);
+    EXPECT_EQ(compio_remove_file(ar, "doomed"), -1);
+    compio_close_archive(ar);
+    remove_archive(image);
+}
+
+TEST_F(WalRecoveryTest, ReplaysSparseWriteAndTwoHandles) {
+    const compio_config cfg = replay_config();
+    compio_config writer = cfg;
+    compio_archive *ar = compio_open_archive(filename, "w", &writer);
+    ASSERT_NE(ar, nullptr);
+    write_whole_file(ar, "a", "head");
+    compio_flush(ar);
+
+    compio_file *first = compio_open_file("a", ar);
+    compio_file *second = compio_open_file("a", ar);
+    ASSERT_TRUE(write_at(first, 30000, "far away"));
+    ASSERT_TRUE(write_at(second, 2, "ADTAIL"));
+    ASSERT_TRUE(write_at(first, 30004, "FAR"));
+    std::string expected = "heADTAIL" + std::string(30000 - 8, '\0') + "far FARy";
+    // Closing a handle ends its automatic batch, which commits what it holds.
+    compio_close_file(first);
+    compio_close_file(second);
+
+    const std::string image = crash_copy(filename, ".image");
+    ASSERT_EQ(compio_close_archive(ar), COMPIO_SUCCESS);
+    EXPECT_TRUE(recovered_file(image, "a", cfg) == expected);
+    remove_archive(image);
+}
+
+TEST_F(WalRecoveryTest, EvictionInsideBatchCommitsNothing) {
+    compio_config cfg = replay_config();
+    cfg.cache_size__blocks = 1;
+    compio_config writer = cfg;
+    compio_archive *ar = compio_open_archive(filename, "w", &writer);
+    ASSERT_NE(ar, nullptr);
+    const std::string before = pattern(20000, 4);
+    write_whole_file(ar, "a", before);
+    compio_flush(ar);
+
+    ASSERT_EQ(compio_begin_batch(ar), COMPIO_SUCCESS);
+    compio_file *f = compio_open_file("a", ar);
+    for (uint64_t pos = 0; pos < before.size(); pos += 4096) ASSERT_TRUE(write_at(f, pos, "batched"));
+    const std::string image = crash_copy(filename, ".image");
+    compio_close_file(f);
+    ASSERT_EQ(compio_end_batch(ar), COMPIO_SUCCESS);
+    ASSERT_EQ(compio_close_archive(ar), COMPIO_SUCCESS);
+    EXPECT_TRUE(recovered_file(image, "a", cfg) == before);
+    remove_archive(image);
+}
+
+TEST_F(WalRecoveryTest, AbortedTransactionIsNotReplayed) {
+    const compio_config cfg = replay_config();
+    compio_config writer = cfg;
+    compio_archive *ar = compio_open_archive(filename, "w", &writer);
+    ASSERT_NE(ar, nullptr);
+    write_whole_file(ar, "a", "original");
+    ASSERT_EQ(compio_begin_transaction(ar), COMPIO_SUCCESS);
+    write_whole_file(ar, "a", "aborted!");
+    ASSERT_EQ(compio_abort_transaction(ar), COMPIO_SUCCESS);
+    write_whole_file(ar, "b", "later");
+    const std::string image = crash_copy(filename, ".image");
+    ASSERT_EQ(compio_close_archive(ar), COMPIO_SUCCESS);
+    EXPECT_EQ(recovered_file(image, "a", cfg), "original");
+    EXPECT_EQ(recovered_file(image, "b", cfg), "later");
+    remove_archive(image);
+}
+
+TEST_F(WalRecoveryTest, RecoveryOfRecoveryKeepsBatchAtomic) {
+    compio_config cfg = replay_config();
+    cfg.auto_batch_size = 0;
+    compio_config writer = cfg;
+    compio_archive *ar = compio_open_archive(filename, "w", &writer);
+    ASSERT_NE(ar, nullptr);
+    write_whole_file(ar, "a", "published");
+    compio_flush(ar);
+    write_whole_file(ar, "a", "committed");
+
+    ASSERT_EQ(compio_begin_batch(ar), COMPIO_SUCCESS);
+    write_whole_file(ar, "a", "unfinished");
+    const std::string image = crash_copy(filename, ".image");
+    const std::string again = crash_copy(image, ".again");
+    ASSERT_EQ(compio_end_batch(ar), COMPIO_SUCCESS);
+    ASSERT_EQ(compio_close_archive(ar), COMPIO_SUCCESS);
+    EXPECT_EQ(recovered_file(image, "a", cfg), "committed");
+    EXPECT_EQ(recovered_file(again, "a", cfg), "committed");
+    remove_archive(image);
+    remove_archive(again);
+}
+
+TEST_F(WalRecoveryTest, ReplayAddsNothingToTheJournal) {
+    compio_config cfg;
+    compio_build_default_config(&cfg);
+    compio_archive *ar = compio_open_archive(filename, "w+", &cfg);
+    ASSERT_NE(ar, nullptr);
+    compio_file *a = compio_open_file("a", ar);
+    ASSERT_NE(a, nullptr);
+    compio_flush(ar);
+    ASSERT_EQ(compio_write("committed", 9, a), 9u);
+    // An operation that cannot be replayed fails the open and keeps the journal.
+    ar->wal->begin_transaction();
+    ASSERT_TRUE(ar->wal->log_op(compio::WalRecordType::ERASE, "missing", 0, 1, nullptr));
+    ASSERT_TRUE(ar->wal->commit_transaction());
+    const std::string image = crash_copy(filename, ".image");
+    compio_close_file(a);
+    compio_close_archive(ar);
+
+    const auto journal_size = std::filesystem::file_size(image + ".wal");
+    EXPECT_EQ(compio_open_archive(image.c_str(), "r+", &cfg), nullptr);
+    EXPECT_EQ(std::filesystem::file_size(image + ".wal"), journal_size);
+    remove_archive(image);
+}
+
+TEST_F(WalRecoveryTest, SmallWriteJournalsOnlyItsBytes) {
+    compio_config cfg = replay_config();
+    cfg.block_size = 65536;
+    cfg.block_size__minimum = 16384;
+    cfg.block_size__maximum = 131072;
+    cfg.auto_batch_size = 0;
+    compio_archive *ar = compio_open_archive(filename, "w", &cfg);
+    ASSERT_NE(ar, nullptr);
+    write_whole_file(ar, "a", pattern(1 << 20, 5));
+    compio_flush(ar);
+    const auto archive_size = fs::file_size(filename);
+
+    compio_file *f = compio_open_file("a", ar);
+    for (uint64_t i = 0; i < 100; ++i) ASSERT_TRUE(write_at(f, (i * 7919 * 13) % ((1 << 20) - 10), "0123456789"));
+    EXPECT_LT(fs::file_size(wal_filename), 100u * 160u);
+    EXPECT_EQ(fs::file_size(filename), archive_size);
+    compio_close_file(f);
+    ASSERT_EQ(compio_close_archive(ar), COMPIO_SUCCESS);
 }

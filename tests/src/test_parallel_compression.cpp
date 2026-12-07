@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,34 @@ INSTANTIATE_TEST_SUITE_P(Compressors, ParallelCompressionTest,
                          ::testing::Values(COMPIO_COMPRESS_LZ4, COMPIO_COMPRESS_ZSTD, COMPIO_COMPRESS_ZLIB,
                                            COMPIO_COMPRESS_BROTLI),
                          [](const auto &info) { return std::to_string(static_cast<int>(info.param)); });
+
+// An eviction takes the oldest quarter of the cache and compresses one block at a
+// time, so the group write-back has to run before that many blocks are modified.
+TEST(ParallelCompressionConfig, ModifiedBlocksAreWrittenOutByAQuarterOfTheCache) {
+    char fn[256];
+    generate_tmp_fn(fn, sizeof(fn));
+    compio_config config;
+    compio_build_default_config(&config);
+    config.block_size = 4096;
+    config.block_size__minimum = 1024;
+    config.block_size__maximum = 8192;
+    config.cache_size__blocks = 64;
+    config.compression_threads = 4;
+    compio_archive *archive = compio_open_archive(fn, "w+", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("f", archive);
+    ASSERT_NE(file, nullptr);
+
+    std::vector<uint8_t> noise(20 * 4096);
+    uint32_t x = 1;
+    for (auto &byte : noise) byte = static_cast<uint8_t>((x = x * 1103515245u + 12345u) >> 16);
+    ASSERT_EQ(compio_write(noise.data(), noise.size(), file), noise.size());
+    EXPECT_GT(std::filesystem::file_size(fn), noise.size() / 2);
+
+    compio_close_file(file);
+    compio_close_archive(archive);
+    std::remove(fn);
+}
 
 TEST(ParallelCompressionConfig, NegativeThreadCountIsRejected) {
     char fn[256];

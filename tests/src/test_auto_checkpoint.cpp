@@ -87,7 +87,8 @@ TEST_F(AutoCheckpointTest, ExplicitBatchDefersLimitCheckpoint) {
     compio_file* file = compio_open_file("data", archive);
     ASSERT_NE(file, nullptr);
 
-    const std::vector<uint8_t> data = random_bytes(2000);
+    // Longer than the stream buffer, so the record shows up in the file before the commit.
+    const std::vector<uint8_t> data = random_bytes(8192);
     const uint64_t sequence = published_sequence(archive);
     ASSERT_EQ(compio_begin_batch(archive), COMPIO_SUCCESS);
     ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
