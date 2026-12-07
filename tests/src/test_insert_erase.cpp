@@ -787,3 +787,68 @@ INSTANTIATE_TEST_SUITE_P(InsertEraseBlockConfigTests, InsertEraseBlockConfigTest
                         ::testing::Values(4, 8, 16, 32, 64, 128, 256));
 
 INSTANTIATE_TEST_SUITE_P(InsertEraseCacheTests, InsertEraseTest, ::testing::Values(16, 0));
+
+// Blocks that are shifted while cached and then evicted must leave the cache
+// under the key they were moved to, with no cache as well as with a small one.
+TEST(InsertEraseShiftTest, ShiftedBlocksSurviveEviction) {
+    for (int cache_blocks : {64, 0}) {
+        SCOPED_TRACE(cache_blocks);
+        compio_config cfg;
+        compio_build_default_config(&cfg);
+        cfg.block_size = 4096;
+        cfg.block_size__minimum = 1024;
+        cfg.block_size__maximum = 8192;
+        cfg.cache_size__blocks = cache_blocks;
+        char fn[256];
+        generate_tmp_fn(fn, sizeof(fn));
+
+        uint32_t state = 99;
+        auto next = [&state]() {
+            state = state * 1664525u + 1013904223u;
+            return state >> 8;
+        };
+        std::vector<uint8_t> model(2 << 20);
+        for (auto &byte : model) byte = static_cast<uint8_t>(next() % 61);
+
+        compio_archive *ar = compio_open_archive(fn, "w", &cfg);
+        ASSERT_NE(ar, nullptr);
+        compio_file *f = compio_open_file("data", ar);
+        ASSERT_NE(f, nullptr);
+        ASSERT_EQ(compio_write(model.data(), model.size(), f), model.size());
+
+        for (int i = 0; i < 200; i++) {
+            std::vector<uint8_t> piece(500 + next() % 3000, static_cast<uint8_t>(i));
+            compio_seek(f, 0, COMPIO_SEEK_SET);
+            ASSERT_EQ(compio_insert(piece.data(), piece.size(), f), piece.size());
+            model.insert(model.begin(), piece.begin(), piece.end());
+        }
+        for (int i = 0; i < 100; i++) {
+            const uint64_t size = 1 + next() % 6000;
+            const uint64_t pos = next() % (model.size() - size);
+            compio_seek(f, static_cast<int64_t>(pos), COMPIO_SEEK_SET);
+            ASSERT_EQ(compio_erase(size, f), size);
+            model.erase(model.begin() + static_cast<long>(pos), model.begin() + static_cast<long>(pos + size));
+        }
+
+        std::vector<uint8_t> back(model.size());
+        compio_seek(f, 0, COMPIO_SEEK_SET);
+        ASSERT_EQ(compio_get_size(f), model.size());
+        ASSERT_EQ(compio_read(back.data(), back.size(), f), back.size());
+        ASSERT_TRUE(back == model);
+        ASSERT_EQ(compio_close_file(f), 0);
+        ASSERT_EQ(compio_close_archive(ar), 0);
+
+        ar = compio_open_archive(fn, "r", &cfg);
+        ASSERT_NE(ar, nullptr);
+        f = compio_open_file("data", ar);
+        ASSERT_NE(f, nullptr);
+        ASSERT_EQ(compio_get_size(f), model.size());
+        std::fill(back.begin(), back.end(), 0);
+        ASSERT_EQ(compio_read(back.data(), back.size(), f), back.size());
+        EXPECT_TRUE(back == model);
+        compio_close_file(f);
+        compio_close_archive(ar);
+        remove(fn);
+        remove((std::string(fn) + ".wal").c_str());
+    }
+}

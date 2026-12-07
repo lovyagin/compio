@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <optional>
 #include <string>
@@ -759,4 +760,55 @@ TEST(BlockCacheCoherency, HandlesOfOneFileShareItsSize) {
     ASSERT_EQ(compio_erase(kBlock, a.file), kBlock);
     EXPECT_EQ(compio_get_size(other), 2 * kBlock);
     compio_close_file(other);
+}
+
+namespace {
+
+// Seconds spent on random 2 KiB inserts into a 16 MiB file.
+double insert_seconds(int cache_blocks) {
+    compio_config cfg;
+    compio_build_default_config(&cfg);
+    cfg.block_size = 4096;
+    cfg.block_size__minimum = 1024;
+    cfg.block_size__maximum = 8192;
+    cfg.cache_size__blocks = cache_blocks;
+    char fn[256];
+    generate_tmp_fn(fn, sizeof(fn));
+
+    uint32_t state = 7;
+    auto next = [&state]() {
+        state = state * 1664525u + 1013904223u;
+        return state >> 8;
+    };
+    std::vector<uint8_t> data(16 << 20);
+    for (auto &byte : data) byte = static_cast<uint8_t>(next() % 61);
+
+    compio_archive *ar = compio_open_archive(fn, "w", &cfg);
+    compio_file *f = compio_open_file("data", ar);
+    compio_write(data.data(), data.size(), f);
+    compio_flush(ar);
+
+    std::vector<uint8_t> piece(2048, 'x');
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 2000; i++) {
+        compio_seek(f, static_cast<int64_t>(next() % compio_get_size(f)), COMPIO_SEEK_SET);
+        compio_insert(piece.data(), piece.size(), f);
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+
+    compio_close_file(f);
+    compio_close_archive(ar);
+    remove(fn);
+    remove((std::string(fn) + ".wal").c_str());
+    return seconds;
+}
+
+} // namespace
+
+// An insert shifts every cached block after it. That must not cost more the
+// more of the file is cached.
+TEST(BlockCacheTest, InsertCostDoesNotGrowWithCachedBlocks) {
+    const double small_cache = insert_seconds(512);
+    const double whole_file = insert_seconds(8192);
+    EXPECT_LT(whole_file, 3 * small_cache) << "512 blocks: " << small_cache << " s, 8192 blocks: " << whole_file << " s";
 }
