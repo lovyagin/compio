@@ -88,6 +88,7 @@ class block {
     uint64_t _c_size;
     std::unique_ptr<uint8_t[]> _data;
     uint64_t _size;
+    uint64_t _capacity = 0; // of _data, so that appends do not copy the block every time
     bool _is_modified;
     bool _is_removed;
     bool _is_valid;

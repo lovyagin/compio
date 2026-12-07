@@ -96,6 +96,7 @@ block::block(context_t &context, const tree_key &key, uint64_t addr)
     } else {
         _data = std::move(b.data);
     }
+    _capacity = _size;
 }
 
 block::block(context_t &context, const tree_key &key, uint64_t size, bool unused)
@@ -105,6 +106,7 @@ block::block(context_t &context, const tree_key &key, uint64_t size, bool unused
       _c_size(0),
       _data(new uint8_t[size]),  // every caller fills the whole block
       _size(size),
+      _capacity(size),
       _is_modified(true),
       _is_removed(false),
       _is_valid(true) {
@@ -215,9 +217,13 @@ void block::shrink(uint64_t new_size) {
 void block::grow(uint64_t new_size) {
     assert(new_size > _size);
 
-    std::unique_ptr<uint8_t[]> new_data(new uint8_t[new_size]);
-    std::copy_n(_data.get(), _size, new_data.get());
-    _data = std::move(new_data);
+    if (new_size > _capacity) {
+        const uint64_t capacity = std::max(new_size, 2 * _capacity);
+        std::unique_ptr<uint8_t[]> new_data(new uint8_t[capacity]);
+        std::copy_n(_data.get(), _size, new_data.get());
+        _data = std::move(new_data);
+        _capacity = capacity;
+    }
 
     set_modified();
     _size = new_size;
