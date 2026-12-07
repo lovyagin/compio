@@ -1464,6 +1464,43 @@ TEST(WalSyncFailure, WalSyncFailureBreaksArchive) {
     remove((std::string(path) + ".wal").c_str());
 }
 
+// NORMAL promises nothing about a flush that did not finish, and the publication
+// discards the journal, so syncing it first would only cost time.
+TEST(WalSyncFailure, NormalFlushPublishesBeforeSyncingTheJournal) {
+    char path[256];
+    generate_tmp_fn(path, sizeof(path));
+    compio_config cfg;
+    compio_build_default_config(&cfg);
+    compio_archive *archive = compio_open_archive(path, "w", &cfg);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("a", archive);
+    ASSERT_NE(file, nullptr);
+    ASSERT_EQ(compio_write("base", 4, file), 4u);
+
+    const uint64_t sequence = readonly(archive->header, compio::header)->sequence_id;
+
+    fault = {};
+    fault.descriptor = descriptor_of(std::string(std::filesystem::absolute(path)) + ".wal");
+    ASSERT_GE(fault.descriptor, 0);
+    fault.publishing = true;
+    fault.kind = failure::sync;
+    compio_flush(archive);
+    // The only sync of the journal left is the one of the checkpoint, after the header.
+    EXPECT_TRUE(fault.triggered);
+    EXPECT_GT(readonly(archive->header, compio::header)->sequence_id, sequence);
+
+    fault = {};
+    compio_close_file(file);
+    compio_close_archive(archive);
+
+    archive = compio_open_archive(path, "r+", &cfg);
+    ASSERT_NE(archive, nullptr);
+    EXPECT_EQ(read_a(archive), "base");
+    EXPECT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    remove(path);
+    remove((std::string(path) + ".wal").c_str());
+}
+
 // A record that fails midway leaves a fragment; the journal must be cut back, or every
 // later commit lands behind bytes recovery cannot get past.
 TEST(WalSyncFailure, WriteReportsNothingWrittenWhenCommitFails) {

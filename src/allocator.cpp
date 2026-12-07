@@ -904,16 +904,6 @@ bool block_allocator::save_state(compio_archive *archive) {
     std::lock_guard<std::mutex> head_lock(archive->header_mutex);
     std::lock_guard<std::mutex> io_lock(archive->io_mutex);
     
-    // Check if WAL is available to sync the allocator state update
-    if (wal_) {
-        // To be fully safe, we should ideally write the serialized allocator state 
-        // through the WAL as a large raw write, or just rely on fsync.
-        // Since the allocator state can be large, we typically don't put it *inside* the WAL log.
-        // Instead we write it to the archive file and sync it.
-        // But we MUST ensure any previous WAL entries are flushed first.
-        if (!wal_->sync()) return false;
-    }
-    
     bool result = blocks_manager_.save_to_file(archive);
     
     if (result && wal_) {
