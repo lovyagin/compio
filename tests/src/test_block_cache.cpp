@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -168,13 +170,76 @@ TEST(TwoQueueCacheTest, ShiftedRangeForgetsRememberedKeys) {
     for (int i = 0; i < 9; i++) c.put(i, i);
     ASSERT_FALSE(c.exists(0));
 
-    // Keys 0..3 now name other entries; what was known about key 0 is void.
-    c.add_to_range(1000, 0, 3);
+    // Keys 0..8 now name other entries; what was known about key 0 is void.
+    c.add_to_range(1000, 0, 8);
     EXPECT_TRUE(c.exists(1001));
 
     c.put(0, 0);
     for (int i = 100; i < 108; i++) c.put(i, i);
     EXPECT_FALSE(c.exists(0)) << "key 0 was treated as a returning entry";
+}
+
+TEST(TwoQueueCacheTest, ShiftKeepsQueueOrder) {
+    plain_cache c(16);
+    for (int i = 0; i < 16; i++) c.put(i, i);
+    for (int i = 100; i < 116; i++) c.put(i, i);
+    for (int i = 8; i < 16; i++) c.put(i, i);
+    EXPECT_TRUE(c.get(8).has_value());
+    for (int i = 100; i < 104; i++) c.put(i, i);
+
+    // The state of MainQueueIsLeastRecentlyUsed with its main queue moved down
+    // by 8; the remembered keys 104..111 lie outside the range and stay.
+    c.add_to_range(-8, 8, 103);
+    for (int i = 0; i < 8; i++) ASSERT_TRUE(c.exists(i)) << i;
+
+    c.put(104, 104);
+    EXPECT_FALSE(c.exists(1));
+    c.put(105, 105);
+    EXPECT_FALSE(c.exists(2));
+    EXPECT_TRUE(c.exists(0));
+    EXPECT_TRUE(c.exists(3));
+    EXPECT_EQ(c.size(), 16u);
+}
+
+TEST(TwoQueueCacheTest, RemovalHookGetsShiftedKey) {
+    std::vector<int> left;
+    plain_cache c(8, {}, [&](const int &key, int &, plain_cache::handle h) {
+        if (!h) left.push_back(key);
+    });
+    for (int i = 0; i < 10; i++) c.put(i, i);
+    c.add_to_range(100, 5, 9);
+    for (int i = 200; i < 210; i++) c.put(i, i);
+
+    for (int key : {105, 106, 107, 108, 109}) {
+        EXPECT_NE(std::find(left.begin(), left.end(), key), left.end()) << key;
+    }
+    for (int key : {5, 6, 7, 8, 9}) {
+        EXPECT_EQ(std::find(left.begin(), left.end(), key), left.end()) << key;
+    }
+
+    left.clear();
+    c.clear();
+    std::sort(left.begin(), left.end());
+    EXPECT_EQ(left, (std::vector<int>{202, 203, 204, 205, 206, 207, 208, 209}));
+}
+
+TEST(TwoQueueCacheTest, KeyOfFollowsShift) {
+    std::vector<plain_cache::handle> placed;
+    plain_cache c(16, {}, [&](const int &, int &, plain_cache::handle h) {
+        if (h) placed.push_back(h);
+    });
+    for (int i = 0; i < 10; i++) c.put(i, i);
+    auto h = c.handle_of(5);
+    ASSERT_NE(h, nullptr);
+    EXPECT_EQ(placed[5], h);
+
+    c.add_to_range(100, 5, 9);
+    EXPECT_EQ(c.key_of(h), 105);
+    EXPECT_EQ(c.handle_of(105), h);
+    EXPECT_EQ(c.handle_of(5), nullptr);
+    EXPECT_EQ(c.live_key(h, 0), 105);
+    EXPECT_EQ(c.live_key(nullptr, 42), 42);
+    EXPECT_EQ(c.get(105), std::optional<int>(5));
 }
 
 TEST(SharedCacheBudgetTest, SingleShardCanUseWholeCache) {

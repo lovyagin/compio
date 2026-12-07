@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <random>
+#include <type_traits>
 #include <utility>
 
 namespace cache {
@@ -17,7 +18,8 @@ namespace cache {
 // pending additions, which key_of() adds up on the way to the root.
 //
 // An addition applies as key + addition. A shift must not move a key past one
-// outside the range, as in a file, where a tail moves into free space.
+// outside the range, as in a file, where a tail moves into free space. Keys
+// without such an addition can be stored too, but not shifted.
 template <typename key_t, typename value_t, typename comparator = std::less<key_t>>
 class shiftable_map {
     struct node {
@@ -29,6 +31,19 @@ class shiftable_map {
         node *right = nullptr;
         node *parent = nullptr;
     };
+
+    template <typename k, typename = void>
+    struct addable : std::false_type {};
+    template <typename k>
+    struct addable<k, std::void_t<decltype(std::declval<const k &>() + int64_t{})>> : std::true_type {};
+
+    static key_t shifted(const key_t &key, int64_t addition) {
+        if constexpr (addable<key_t>::value) {
+            return key + addition;
+        } else {
+            return key;
+        }
+    }
 
 public:
     // Stays valid until its entry is erased.
@@ -52,7 +67,7 @@ public:
         node *n = _root;
         int64_t owed = 0;
         while (n) {
-            const key_t here = n->key + owed;
+            const key_t here = shifted(n->key, owed);
             if (_less(key, here)) {
                 owed += n->pending;
                 n = n->left;
@@ -83,6 +98,7 @@ public:
     }
 
     void add_to_range(int64_t addition, const key_t &key_min, const key_t &key_max) {
+        static_assert(addable<key_t>::value, "keys of this type cannot be shifted");
         auto [lower, rest] = split(_root, key_min, false);
         auto [range, upper] = split(rest, key_max, true);
         if (range) {
@@ -96,7 +112,7 @@ public:
     key_t key_of(handle h) const {
         int64_t owed = 0;
         for (const node *p = h->parent; p; p = p->parent) owed += p->pending;
-        return h->key + owed;
+        return shifted(h->key, owed);
     }
 
     value_t &value_of(handle h) { return h->value; }
@@ -118,7 +134,7 @@ public:
 
 private:
     static void tag(node *n, int64_t addition) {
-        n->key = n->key + addition;
+        n->key = shifted(n->key, addition);
         n->pending += addition;
     }
 
@@ -176,7 +192,7 @@ private:
             owed += n->pending;
             n = next;
         }
-        return n->key + owed;
+        return shifted(n->key, owed);
     }
 #endif
 
@@ -184,7 +200,7 @@ private:
     static void visit_subtree(node *n, int64_t owed, F &visit) {
         while (n) {
             visit_subtree(n->left, owed + n->pending, visit);
-            const key_t key = n->key + owed;
+            const key_t key = shifted(n->key, owed);
             visit(key, n->value);
             owed += n->pending;
             n = n->right;

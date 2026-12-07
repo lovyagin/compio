@@ -496,11 +496,10 @@ void storage_block_reader::add_to_range(int64_t addition, const tree_key &key_mi
         }
     }
 
-    cache.for_each_in_range(key_min, key_max,
-        [addition](tree_key& new_key, std::shared_ptr<block>& b) {
-            b->shift_key(addition);
-            new_key = b->key();
-        });
+    for (const auto &b : cache.values()) {
+        if (key_min <= b->key() && b->key() <= key_max) b->shift_key(addition);
+    }
+    cache.add_to_range(addition, key_min, key_max);
 }
 
 void storage_block_reader::rename_block(const tree_key &old_key, const tree_key &new_key, std::shared_ptr<block> b) {

@@ -40,15 +40,18 @@ class sharded_lru_2q_cache {
     }
 
 public:
+    using handle = typename shard_t::handle;
+
     explicit sharded_lru_2q_cache(size_t max_size, shard_selector selector = shard_selector(),
-                                  typename shard_t::eviction_guard before_evict = {})
+                                  typename shard_t::eviction_guard before_evict = {},
+                                  typename shard_t::placement_hook on_place = {})
         : _nshards(pick_shards(max_size)),
           _max_size(max_size),
           _selector(selector),
           _last_use(std::make_unique<std::atomic<uint64_t>[]>(_nshards)) {
         _shards.reserve(_nshards);
         for (size_t i = 0; i < _nshards; ++i) {
-            _shards.push_back(std::make_unique<shard_t>(max_size, before_evict));
+            _shards.push_back(std::make_unique<shard_t>(max_size, before_evict, on_place));
             _last_use[i].store(0, std::memory_order_relaxed);
         }
     }
@@ -110,17 +113,20 @@ public:
         return static_cast<double>(hits) / accesses;
     }
 
-    // A re-keying functor (add_to_range/shift) only changes the position within
-    // a file, never the shard-selecting component, so entries stay in their
-    // shard. Fanning out over every shard is therefore always correct.
-    template <typename Func>
-    void for_each_in_range(const key_t &key_min, const key_t &key_max, Func &&func) {
-        for (auto &s : _shards) s->for_each_in_range(key_min, key_max, func);
+    // A shift only changes the position within a file, never the
+    // shard-selecting component, so entries stay in their shard.
+    void add_to_range(int64_t addition, const key_t &key_min, const key_t &key_max) {
+        for (auto &s : _shards) s->add_to_range(addition, key_min, key_max);
     }
 
-    template <typename addition_t>
-    void add_to_range(addition_t addition, const key_t &key_min, const key_t &key_max) {
-        for (auto &s : _shards) s->add_to_range(addition, key_min, key_max);
+    handle handle_of(const key_t &key) const { return shard(key).handle_of(key); }
+
+    // shard_hint is any key of the entry's shard, such as its key before a shift.
+    key_t key_of(const key_t &shard_hint, handle h) const { return shard(shard_hint).key_of(h); }
+
+    // See lru_2q_cache::live_key; the shard is chosen by fallback.
+    key_t live_key(const handle &h, const key_t &fallback) const {
+        return shard(fallback).live_key(h, fallback);
     }
 
 #ifndef NDEBUG
