@@ -263,12 +263,6 @@ bool WalManager::log_write(WalRecordType type, uint64_t addr, const void* data, 
     return write_record(type, addr, &buffer, 1);
 }
 
-bool WalManager::log_write_vectored(WalRecordType type, uint64_t addr, const std::vector<iovec_buf>& buffers) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!wal_file_) return false;
-    return write_record(type, addr, buffers.data(), buffers.size());
-}
-
 bool WalManager::log_op(WalRecordType type, const std::string& name, uint64_t pos, uint64_t size, const void* data) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (gap_) return false;

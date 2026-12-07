@@ -875,7 +875,7 @@ int compio_remove_file(compio_archive *archive, const char *name) {
     const uint64_t hash = file_table_item->file_id;
 
     const bool can_write = archive->mode_b & (mode_bit::w | mode_bit::a | mode_bit::plus);
-    WalTransactionGuard wal_tx_guard((archive->wal && can_write) ? archive->wal.get() : nullptr);
+    WalTransactionGuard wal_tx_guard((archive->wal && can_write && !archive->replaying) ? archive->wal.get() : nullptr);
 
     if (file_size > 0) {
         tree_key key_min = {hash, 0};
@@ -1842,7 +1842,7 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
                      (archive->mode_b & mode_bit::a) || 
                      (archive->mode_b & mode_bit::plus);
     
-    compio::WalManager* wal_ptr = (archive->wal && can_write) ? archive->wal.get() : nullptr;
+    compio::WalManager* wal_ptr = (archive->wal && can_write && !archive->replaying) ? archive->wal.get() : nullptr;
     WalTransactionGuard wal_tx_guard(wal_ptr);
 
     // actual range in file, where we need to write (write-range)
@@ -2469,7 +2469,7 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) {
                      (archive->mode_b & mode_bit::a) || 
                      (archive->mode_b & mode_bit::plus);
     
-    compio::WalManager* wal_ptr = (archive->wal && can_write) ? archive->wal.get() : nullptr;
+    compio::WalManager* wal_ptr = (archive->wal && can_write && !archive->replaying) ? archive->wal.get() : nullptr;
     WalTransactionGuard wal_tx_guard(wal_ptr);
     const uint64_t insert_start = file->cursor;
 
@@ -2706,7 +2706,7 @@ uint64_t compio_erase(uint64_t size, compio_file *file) {
                      (archive->mode_b & mode_bit::a) || 
                      (archive->mode_b & mode_bit::plus);
     
-    compio::WalManager* wal_ptr = (archive->wal && can_write) ? archive->wal.get() : nullptr;
+    compio::WalManager* wal_ptr = (archive->wal && can_write && !archive->replaying) ? archive->wal.get() : nullptr;
     WalTransactionGuard wal_tx_guard(wal_ptr);
 
     if (file->cursor > file->size) {

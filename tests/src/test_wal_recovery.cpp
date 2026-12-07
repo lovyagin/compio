@@ -5,6 +5,7 @@
 #include <thread>
 #include "compio.h"
 #include "compio/file.hpp"
+#include "compio/compio_file.hpp"
 #include "compio/wal.hpp"
 #include "test_util.hpp"
 
@@ -723,6 +724,29 @@ TEST_F(WalRecoveryTest, RecoveryOfRecoveryKeepsBatchAtomic) {
     EXPECT_EQ(recovered_file(again, "a", cfg), "committed");
     remove_archive(image);
     remove_archive(again);
+}
+
+TEST_F(WalRecoveryTest, ReplayAddsNothingToTheJournal) {
+    compio_config cfg;
+    compio_build_default_config(&cfg);
+    compio_archive *ar = compio_open_archive(filename, "w+", &cfg);
+    ASSERT_NE(ar, nullptr);
+    compio_file *a = compio_open_file("a", ar);
+    ASSERT_NE(a, nullptr);
+    compio_flush(ar);
+    ASSERT_EQ(compio_write("committed", 9, a), 9u);
+    // An operation that cannot be replayed fails the open and keeps the journal.
+    ar->wal->begin_transaction();
+    ASSERT_TRUE(ar->wal->log_op(compio::WalRecordType::ERASE, "missing", 0, 1, nullptr));
+    ASSERT_TRUE(ar->wal->commit_transaction());
+    const std::string image = crash_copy(filename, ".image");
+    compio_close_file(a);
+    compio_close_archive(ar);
+
+    const auto journal_size = std::filesystem::file_size(image + ".wal");
+    EXPECT_EQ(compio_open_archive(image.c_str(), "r+", &cfg), nullptr);
+    EXPECT_EQ(std::filesystem::file_size(image + ".wal"), journal_size);
+    remove_archive(image);
 }
 
 TEST_F(WalRecoveryTest, SmallWriteJournalsOnlyItsBytes) {

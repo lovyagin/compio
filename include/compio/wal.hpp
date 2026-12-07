@@ -178,29 +178,6 @@ public:
     };
 
     /**
-     * @brief Writes vectored record to WAL (batching multiple buffers)
-     *
-     * More efficient than multiple log_write() calls - combines buffers
-     * without intermediate allocation.
-     *
-     * @param[in] type Record type
-     * @param[in] addr Archive file offset
-     * @param[in] buffers Vector of (data, size) pairs to write sequentially
-     * @return true if successfully logged, false on I/O error
-     *
-     * @par Example:
-     * @code
-     * std::vector<WalManager::iovec_buf> bufs = {
-     *     {data1, size1},
-     *     {data2, size2},
-     *     {data3, size3}
-     * };
-     * wal.log_write_vectored(WalRecordType::INDEX_NODE, addr, bufs);
-     * @endcode
-     */
-    bool log_write_vectored(WalRecordType type, uint64_t addr, const std::vector<iovec_buf>& buffers);
-
-    /**
      * @brief Logs one operation; a WRITE or INSERT too long for a record is split
      *
      * @param[in] data Bytes of a WRITE or INSERT, null for the other types
