@@ -111,6 +111,8 @@ class block {
     }
     uint32_t _codec = storage_block::codec_stored;
 
+    void load(storage_block &stored);
+
 public:
     /**
      * @brief Construct a block by reading from file
@@ -124,6 +126,7 @@ public:
      * @param addr File address where the block is stored
      */
     block(context_t &context, const tree_key &key, uint64_t addr);
+    block(context_t &context, const tree_key &key, uint64_t addr, storage_block &stored);
 
     /**
      * @brief Construct a new empty block in memory
@@ -351,6 +354,22 @@ public:
      * @return Shared pointer to the block, or nullptr if the block is invalid
      */
     std::shared_ptr<block> read_block(uint64_t addr, tree_key key);
+
+    /**
+     * @brief Read a block together with the blocks stored right after it, in one read
+     *
+     * The blocks read along that are not cached yet go into the cache, while the index
+     * stays at the version the entries were taken from.
+     * @param next_keys keys of the blocks that follow, in index order
+     * @param next_vals their index entries
+     * @param count number of following blocks
+     * @param until_pos position in the file the blocks read along start before
+     * @param max_window most bytes to read
+     * @param index_version version of the index the entries were taken from
+     */
+    std::shared_ptr<block> read_block_ahead(tree_key key, tree_val val, const tree_key *next_keys,
+                                            const tree_val *next_vals, size_t count, uint64_t until_pos,
+                                            size_t max_window, uint64_t index_version);
 
     /**
      * @brief Create a new block in memory

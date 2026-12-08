@@ -550,18 +550,8 @@ void index_node::validate() const {
 #endif
 }
 
-bool storage_block::read_from(FILE *file, uint64_t addr) {
-    DEBUG_PRINT("[R][storage_block]addr=%" PRIu64 "\n", addr);
-    assert(addr != 0);
-    if (fseek64(file, addr, SEEK_SET)) {
-        DEBUG_PRINT("warning: fseek failed\n");
-        return false;
-    }
-
-    uint8_t first_read[first_read_size];
-    const size_t got = fread(first_read, 1, sizeof(first_read), file);
-    if (got < STORAGE_BLOCK_METASIZE) return false;
-    const uint8_t *meta_buffer = first_read;
+bool storage_block::read_meta(const uint8_t *meta_buffer, uint64_t addr) {
+    UNUSED(addr);
 
     size_t meta_idx = 0;
     auto read_u8 = [&]() { return meta_buffer[meta_idx++]; };
@@ -610,6 +600,26 @@ bool storage_block::read_from(FILE *file, uint64_t addr) {
     data_checksum = read_u32();
 
     assert(meta_idx == STORAGE_BLOCK_METASIZE);
+    return true;
+}
+
+uint64_t storage_block::stored_size(const uint8_t *meta) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(meta[5 + i]) << (i * 8);
+    return STORAGE_BLOCK_METASIZE + v;
+}
+
+bool storage_block::read_from(FILE *file, uint64_t addr) {
+    DEBUG_PRINT("[R][storage_block]addr=%" PRIu64 "\n", addr);
+    assert(addr != 0);
+    if (fseek64(file, addr, SEEK_SET)) {
+        DEBUG_PRINT("warning: fseek failed\n");
+        return false;
+    }
+
+    uint8_t first_read[first_read_size];
+    const size_t got = fread(first_read, 1, sizeof(first_read), file);
+    if (got < STORAGE_BLOCK_METASIZE || !read_meta(first_read, addr)) return false;
 
     data = std::unique_ptr<uint8_t[]>(new uint8_t[size]);
     const size_t have = std::min<size_t>(got - STORAGE_BLOCK_METASIZE, size);
@@ -618,6 +628,17 @@ bool storage_block::read_from(FILE *file, uint64_t addr) {
         return false;
     }
 
+    if (!verify_checksum()) {
+        WARNING_PRINT("warning: storage_block checksum verification failed at addr=%llu\n", (unsigned long long)addr);
+        return false;
+    }
+    return true;
+}
+
+bool storage_block::read_from(const uint8_t *bytes, uint64_t addr) {
+    if (!read_meta(bytes, addr)) return false;
+    data = std::unique_ptr<uint8_t[]>(new uint8_t[size]);
+    std::memcpy(data.get(), bytes + STORAGE_BLOCK_METASIZE, size);
     if (!verify_checksum()) {
         WARNING_PRINT("warning: storage_block checksum verification failed at addr=%llu\n", (unsigned long long)addr);
         return false;

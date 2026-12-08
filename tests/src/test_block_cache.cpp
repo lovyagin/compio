@@ -815,3 +815,58 @@ TEST(BlockCacheCoherency, HandlesOfOneFileShareItsSize) {
     EXPECT_EQ(compio_get_size(other), 2 * kBlock);
     compio_close_file(other);
 }
+
+// A sequential read reads the blocks ahead of it in one go; a modified block
+// that this evicts is written elsewhere, and the bytes it left in the window
+// must not come back as its content.
+TEST(BlockCacheCoherency, ReadAheadSkipsBlocksMovedWhileItRuns) {
+    constexpr size_t kBlocks = 96;
+    char name[256];
+    generate_tmp_fn(name, sizeof(name));
+    compio_config cfg;
+    compio_build_default_config(&cfg);
+    cfg.block_size = kBlock;
+    cfg.block_size__minimum = 512;
+    cfg.block_size__maximum = 4 * kBlock;
+    cfg.cache_size__blocks = 64;
+
+    std::string expected;
+    for (size_t i = 0; i < kBlocks; ++i) expected += std::string(kBlock, static_cast<char>('0' + i % 64));
+    {
+        compio_archive *archive = compio_open_archive(name, "w+", &cfg);
+        ASSERT_NE(archive, nullptr);
+        compio_file *file = compio_open_file("data", archive);
+        ASSERT_EQ(compio_write(expected.data(), expected.size(), file), expected.size());
+        compio_close_file(file);
+        compio_close_archive(archive);
+    }
+
+    compio_archive *archive = compio_open_archive(name, "r+", &cfg);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("data", archive);
+    // A transaction keeps blocks 3 and 4 modified in the cache, oldest there.
+    ASSERT_EQ(compio_begin_transaction(archive), COMPIO_SUCCESS);
+    const std::string patch(100, 'Z');
+    for (size_t at : {3 * kBlock + 10, 4 * kBlock + 10}) {
+        compio_seek(file, at, COMPIO_SEEK_SET);
+        ASSERT_EQ(compio_write(patch.data(), patch.size(), file), patch.size());
+        expected.replace(at, patch.size(), patch);
+    }
+    // Blocks read backwards, which reads nothing ahead, fill the cache, so
+    // the second block read ahead from block 1 evicts block 3.
+    for (size_t i = kBlocks - 1; i >= kBlocks - 60; --i) {
+        ASSERT_EQ(read_at(file, i * kBlock, 16), expected.substr(i * kBlock, 16));
+    }
+
+    compio_seek(file, 0, COMPIO_SEEK_SET);
+    std::string got;
+    std::string part(kBlock / 2, '\0');
+    while (compio_read(part.data(), part.size(), file) == part.size()) got += part;
+    EXPECT_TRUE(got == expected);
+    ASSERT_EQ(compio_commit_transaction(archive), COMPIO_SUCCESS);
+
+    compio_close_file(file);
+    compio_close_archive(archive);
+    remove(name);
+    remove((std::string(name) + ".wal").c_str());
+}

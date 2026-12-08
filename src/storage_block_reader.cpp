@@ -1,6 +1,7 @@
 #define __STDC_FORMAT_MACROS
 #include "compio/storage_block_reader.hpp"
 #include "compio/file.hpp"
+#include "compio/utils.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -48,15 +49,31 @@ block::block(context_t &context, const tree_key &key, uint64_t addr)
             return;
         }
     }
+    load(b);
+}
 
+block::block(context_t &context, const tree_key &key, uint64_t addr, storage_block &stored)
+    : context(context),
+      _key(key),
+      _addr(addr),
+      _c_size(0),
+      _data(nullptr),
+      _size(0),
+      _is_modified(false),
+      _is_removed(false),
+      _is_valid(true) {
+    load(stored);
+}
+
+void block::load(storage_block &b) {
     // Only the hash (file identity) is checked: pos legitimately drifts when
     // add_to_range/shift moves keys without rewriting on-disk blocks, so a pos
     // mismatch is expected. A hash mismatch means the index points at a block
     // of a different file: genuine corruption, reject it.
-    if (b.src_key.hash != key.hash) {
+    if (b.src_key.hash != _key.hash) {
         WARNING_PRINT("warning: storage block at addr %" PRIu64 " hash mismatch: "
                       "index {%" PRIu64 ",%" PRIu64 "} != block {%" PRIu64 ",%" PRIu64 "}\n",
-                      addr, key.hash, key.pos, b.src_key.hash, b.src_key.pos);
+                      _addr, _key.hash, _key.pos, b.src_key.hash, b.src_key.pos);
         _is_valid = false;
         return;
     }
@@ -70,21 +87,21 @@ block::block(context_t &context, const tree_key &key, uint64_t addr)
         const compio_compressor *compressor = context.compressors->find(b.codec);
         if (!compressor) {
             WARNING_PRINT("warning: no compressor registered for codec %u of the block at addr %" PRIu64 "\n",
-                          b.codec, addr);
+                          b.codec, _addr);
             _is_valid = false;
             return;
         }
         _data.reset(new uint8_t[_size]);
         int ret = compressor->decompress(compressor, _data.get(), &_size, b.data.get(), b.size);
         if (ret != 0 || _size != b.original_size) {
-            WARNING_PRINT("warning: block at addr %" PRIu64 " does not decompress to %" PRIu64 " bytes\n", addr,
+            WARNING_PRINT("warning: block at addr %" PRIu64 " does not decompress to %" PRIu64 " bytes\n", _addr,
                           b.original_size);
             errno = EIO;
             _is_valid = false;
             return;
         }
         if (storage_block::compute_data_checksum(b.checksum_type, _data.get(), _size) != b.data_checksum) {
-            WARNING_PRINT("warning: decompressed data of the block at addr %" PRIu64 " fails its checksum\n", addr);
+            WARNING_PRINT("warning: decompressed data of the block at addr %" PRIu64 " fails its checksum\n", _addr);
             errno = EIO;
             _is_valid = false;
             return;
@@ -324,6 +341,84 @@ std::shared_ptr<block> storage_block_reader::read_block(uint64_t addr, tree_key 
         return nullptr;
     }
     cache.put(key, b);
+    return b;
+}
+
+std::shared_ptr<block> storage_block_reader::read_block_ahead(tree_key key, tree_val val, const tree_key *next_keys,
+                                                            const tree_val *next_vals, size_t count,
+                                                            uint64_t until_pos, size_t max_window,
+                                                            uint64_t index_version) {
+    const uint64_t addr = val.addr;
+    if (auto cached = cache.get(key)) return *cached;
+    // A block that was never stored has no place in the file to read along from.
+    if (addr == 0) return read_block(addr, key);
+    // The blocks that follow this one in the file. The index gives their original sizes,
+    // which bound the stored ones, so a block further away than that is not adjacent.
+    // More blocks would push out the ones read ahead before they are read.
+    count = std::min(count, max_blocks / 2);
+    uint64_t window = STORAGE_BLOCK_METASIZE + val.size;
+    uint64_t prev = addr;
+    uint64_t prev_bound = window;
+    size_t ahead = 0;
+    for (; ahead < count; ++ahead) {
+        const tree_key &k = next_keys[ahead];
+        const tree_val &v = next_vals[ahead];
+        if (k.hash != key.hash || k.pos >= until_pos || v.addr <= prev || v.addr - prev > prev_bound) break;
+        const uint64_t end = v.addr - addr + STORAGE_BLOCK_METASIZE + v.size;
+        if (end > max_window) break;
+        window = end;
+        prev = v.addr;
+        prev_bound = STORAGE_BLOCK_METASIZE + v.size;
+    }
+    if (ahead == 0) return read_block(addr, key);
+
+    bool temporary = false;
+    if (context.temp_index_refcount.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lock(context.temp_index_mutex);
+        temporary = !context.temporary_index.empty();
+    }
+    // A temporary address would have to be looked up for every block of the window.
+    if (temporary) return read_block(addr, key);
+
+    thread_local std::vector<uint8_t> bytes;
+    bytes.resize(window);
+    size_t got;
+    {
+        std::unique_lock<std::mutex> lock;
+        if (context.io_mutex) lock = std::unique_lock<std::mutex>(*context.io_mutex);
+        if (fseek64(context.file, static_cast<int64_t>(addr), SEEK_SET)) return read_block(addr, key);
+        got = fread(bytes.data(), 1, window, context.file);
+    }
+
+    auto stored_at = [&](uint64_t at) -> const uint8_t * {
+        if (at - addr + STORAGE_BLOCK_METASIZE > got) return nullptr;
+        const uint8_t *p = bytes.data() + (at - addr);
+        // A damaged size can wrap around below the header size.
+        const uint64_t stored = storage_block::stored_size(p);
+        return stored >= STORAGE_BLOCK_METASIZE && stored <= got - (at - addr) ? p : nullptr;
+    };
+
+    const uint8_t *first = stored_at(addr);
+    if (!first) return read_block(addr, key);
+    storage_block stored;
+    if (!stored.read_from(first, addr)) return nullptr;
+    auto b = std::make_shared<block>(context, key, addr, stored);
+    if (!b->is_valid()) return nullptr;
+    cache.put(key, b);
+
+    for (size_t i = 0; i < ahead; ++i) {
+        const uint8_t *p = stored_at(next_vals[i].addr);
+        if (!p) break;
+        if (cache.exists(next_keys[i])) continue;
+        storage_block next;
+        if (!next.read_from(p, next_vals[i].addr)) break;
+        auto nb = std::make_shared<block>(context, next_keys[i], next_vals[i].addr, next);
+        if (!nb->is_valid()) break;
+        // A write-back since the entries were taken (an eviction, even one by this loop)
+        // may have moved a block that the window still holds in its old place.
+        if (context.index->version() != index_version) break;
+        cache.put_new(next_keys[i], nb);
+    }
     return b;
 }
 

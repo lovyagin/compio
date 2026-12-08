@@ -268,6 +268,12 @@ struct storage_block : public infile_object {
     bool read_from(FILE *file, uint64_t addr) override;
     bool write_to(FILE *file, uint64_t addr) const override;
 
+    /** @brief Read the block from bytes that hold all of it, as stored_size gives it */
+    bool read_from(const uint8_t *bytes, uint64_t addr);
+
+    /** @brief Bytes the block takes in the file, from its first STORAGE_BLOCK_METASIZE bytes */
+    static uint64_t stored_size(const uint8_t *meta);
+
     /**
      * @brief Calculate and store SHA-256 checksum of the data
      */
@@ -284,6 +290,9 @@ struct storage_block : public infile_object {
 
     /** @brief Checksum of the uncompressed bytes */
     static uint32_t compute_data_checksum(compio_checksum_type type, const uint8_t *plain, uint64_t plain_size);
+
+private:
+    bool read_meta(const uint8_t *meta_buffer, uint64_t addr);
 };
 
 /**

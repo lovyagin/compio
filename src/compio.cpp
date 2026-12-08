@@ -1769,6 +1769,9 @@ static void validate_tree(btree *index, compio_file *file, bool allow_empty = fa
 
 namespace {
 
+// Enough blocks per read for sequential reading to cost few calls, few enough not to flood the cache.
+constexpr size_t read_ahead_window = 128 * 1024;
+
 struct TemporaryIndexGuard {
     storage_block_reader &reader;
 
@@ -2220,6 +2223,12 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) {
     const uint64_t read_start = file->cursor;
     const uint64_t read_end = read_start + size;
 
+    // Blocks the read needs come in one call when stored together; a stream of
+    // reads that each start where the last one ended also takes the blocks after.
+    file->sequential_reads = read_start == file->last_read_end ? file->sequential_reads + 1 : 0;
+    file->last_read_end = read_end;
+    const uint64_t read_ahead_until = file->sequential_reads >= 2 ? UINT64_MAX : read_end;
+
     auto p_ptr = reinterpret_cast<uint8_t *>(ptr);
     uint64_t ptr_bytes_read = 0;
 
@@ -2360,7 +2369,10 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) {
         const auto& key = node.keys[block_idx];
         const auto& val = node.values[block_idx];
 
-        const std::shared_ptr<const block> b = block_reader->read_block(val.addr, key);
+        const size_t next = static_cast<size_t>(block_idx) + 1;
+        const std::shared_ptr<const block> b =
+            block_reader->read_block_ahead(key, val, node.keys.data() + next, node.values.data() + next,
+                                           node.keys.size() - next, read_ahead_until, read_ahead_window, version);
         if (!b) {
             if (used_cached_node) {
                  // Stale cache? Retry.
