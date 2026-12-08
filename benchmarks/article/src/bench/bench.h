@@ -386,7 +386,7 @@ typedef struct bench_archive_state {
      * [0, 1]. Zero for engines without a block cache or with no accesses.
      */
     double cache_hit_ratio;
-    double elapsed_seconds;       /**< Seconds since creation/reset, sampled after get_state completes. */
+    double elapsed_seconds;       /**< Seconds since creation/reset, sampled after the engine's final flush. */
 } bench_archive_state;
 
 /**
@@ -399,8 +399,8 @@ typedef struct bench_archive_state {
  *
  * For compio this function flushes pending writes first so that archive_bytes
  * and disk_bytes describe the on-disk state. The timer is sampled after that
- * flush, so the cost is included in the measured batch when get_state() is
- * used as the final sample.
+ * flush and before the metric scan, so the flush is included in the measured
+ * batch when get_state() is used as the final sample and the scan is not.
  *
  * The compressed/metadata split is best effort:
  *   - stdio: compressed = file size, metadata = 0.

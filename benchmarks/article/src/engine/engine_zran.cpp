@@ -328,4 +328,5 @@ const bench_engine_ops bench_zran_ops = {
     zran_op,
     zran_rewind,
     zran_get_state,
+    nullptr,
 };

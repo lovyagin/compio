@@ -407,4 +407,5 @@ const bench_engine_ops bench_seekable_zstd_ops = {
     seekable_zstd_op,
     seekable_zstd_rewind,
     seekable_zstd_get_state,
+    nullptr,
 };

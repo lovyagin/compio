@@ -53,6 +53,13 @@ struct bench_engine_ops {
 
     /** Fill engine-specific state fields. */
     int (*get_state)(void *engine_state, bench_engine_state *state);
+
+    /**
+     * Optional. Finish the measured work (e.g. a final flush) so that the
+     * timer can be sampled before get_state() collects metrics. When null,
+     * the timer is sampled after get_state().
+     */
+    int (*sync)(void *engine_state);
 };
 
 /** Common archive handle. Defined here so engine wrappers can use it. */
