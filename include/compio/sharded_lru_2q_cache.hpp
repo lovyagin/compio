@@ -64,6 +64,14 @@ public:
         enforce_budget();
     }
 
+    bool put_new(const key_t &key, const value_t &value) {
+        const size_t index = shard_index(key);
+        touch(index);
+        const bool inserted = _shards[index]->put_new(key, value);
+        if (inserted) enforce_budget();
+        return inserted;
+    }
+
     std::optional<value_t> get(const key_t &key) {
         const size_t index = shard_index(key);
         touch(index);

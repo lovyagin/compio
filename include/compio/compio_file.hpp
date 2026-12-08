@@ -94,6 +94,9 @@ struct compio_file {
     // Cached index node from the B-tree; may be a leaf or an internal node.
     smart_infile_object<compio::index_node> cached_leaf;
     uint64_t cached_leaf_version = 0;
+    // Where the last read ended, and how many reads in a row started there: those read ahead.
+    uint64_t last_read_end = UINT64_MAX;
+    uint64_t sequential_reads = 0;
     
     // Auto-batching state for sequential operations
     int auto_batch_count;           // Current count of operations in auto-batch

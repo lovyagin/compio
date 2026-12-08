@@ -64,7 +64,20 @@ public:
             // An entry seen once keeps its place: the queue is FIFO.
             return;
         }
+        admit(key, h, value);
+    }
 
+    // Leaves an entry that is already there as it is.
+    bool put_new(const key_t &key, const value_t &value) {
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
+        auto [h, inserted] = _items.insert(key, item_info{{}, false, {}});
+        if (inserted) admit(key, h, value);
+        return inserted;
+    }
+
+private:
+    void admit(const key_t &key, handle h, const value_t &value) {
+        item_info &info = _items.value_of(h);
         info.value = value;
         auto ghost = _ghost_map.find(key);
         const bool returning = ghost != _ghost_map.end();
@@ -85,6 +98,8 @@ public:
         }
         _approx_size.store(_items.size(), std::memory_order_relaxed);
     }
+
+public:
 
     // The guard runs under the cache lock before removal. A rejected entry
     // stays resident; the budget becomes soft when every candidate is rejected.
