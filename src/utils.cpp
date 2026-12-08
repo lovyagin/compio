@@ -282,7 +282,7 @@ COMPIO_VPCLMUL_TARGET static inline __m512i crc32c_fold(__m512i x, __m512i k, __
 // moves 256 bytes per step where the crc32 lanes move 24, and hands the crc32
 // instruction the last 16 bytes of state.
 COMPIO_VPCLMUL_TARGET static uint64_t crc32c_vpclmul(uint64_t c, const uint8_t *&p, size_t &size) {
-    __m512i x0 = _mm512_xor_si512(_mm512_loadu_si512(p), _mm512_castsi128_si512(_mm_cvtsi32_si128(static_cast<int>(c))));
+    __m512i x0 = _mm512_xor_si512(_mm512_loadu_si512(p), _mm512_zextsi128_si512(_mm_cvtsi32_si128(static_cast<int>(c))));
     __m512i x1 = _mm512_loadu_si512(p + 64);
     __m512i x2 = _mm512_loadu_si512(p + 128);
     __m512i x3 = _mm512_loadu_si512(p + 192);
