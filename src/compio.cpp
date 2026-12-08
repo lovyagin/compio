@@ -86,6 +86,12 @@ int compio_get_compression_type(const char *fp, compio_compression_type *t) {
 static bool flush_header_double_buffered(compio_archive *archive);
 static bool flush_impl(compio_archive *archive, bool *stale_space_over_threshold = nullptr);
 
+// Exclusive access to the archive, counted as a change for compio_flush.
+struct change_lock {
+    std::unique_lock<std::shared_mutex> lock;
+    explicit change_lock(compio_archive *archive) : lock(archive->mutex) { ++archive->changes; }
+};
+
 static uint64_t read_le(const uint8_t *p, unsigned bytes) {
     uint64_t value = 0;
     for (unsigned i = 0; i < bytes; ++i) value |= static_cast<uint64_t>(p[i]) << (8 * i);
@@ -748,7 +754,7 @@ compio_file *compio_open_file(const char *name, compio_archive *archive) {
         errno = EINVAL;
         return NULL;
     }
-    std::unique_lock<std::shared_mutex> lock(archive->mutex);
+    change_lock lock(archive);
     const size_t name_len = strlen(name);
     if (name_len == 0) {
         errno = EINVAL;
@@ -852,7 +858,7 @@ int compio_remove_file(compio_archive *archive, const char *name) {
         errno = EINVAL;
         return -1;
     }
-    std::unique_lock<std::shared_mutex> lock(archive->mutex);
+    change_lock lock(archive);
     if (archive->is_broken() || journal_has_gap(archive)) {
         errno = EIO;
         return -1;
@@ -979,7 +985,7 @@ int compio_get_fragmentation_stats(compio_archive *archive, compio_fragmentation
 // Forward declarations
 static void end_auto_batch_if_active(compio_file *file);
 static bool flush_header_double_buffered(compio_archive *archive);
-static bool flush_archive_impl(compio_archive *archive);
+static bool flush_archive_impl(compio_archive *archive, bool skip_unchanged = false);
 static void begin_batch_impl(compio_archive *archive);
 
 // A compaction leaves the physical file longer than the container. The tail is
@@ -1117,10 +1123,23 @@ static bool publish(compio_archive *archive) {
     if (!flush_impl(archive, &compact)) return false;
     if ((!compact && !archive->allocator->compaction_unfinished()) || archive->is_readonly() || !archive->index || !archive->file ||
         publication_deferred(archive)) {
+        if (!publication_deferred(archive)) archive->published_changes = archive->changes;
         return true;
     }
     drop_file_caches(archive);
-    return archive->allocator->force_defragmentation(archive->config.defrag_step_bytes) && flush_impl(archive);
+    if (!archive->allocator->force_defragmentation(archive->config.defrag_step_bytes) || !flush_impl(archive)) return false;
+    archive->published_changes = archive->changes;
+    return true;
+}
+
+// The last publication holds every change: no exclusive section ran since,
+// nothing it started is still open, and no freed space waits for a publication
+// to be released or compacted.
+static bool unchanged_since_publication(compio_archive *archive) {
+    return archive->changes == archive->published_changes && !archive->is_broken() && !publication_deferred(archive) &&
+           archive->auto_batching_files.empty() &&
+           (!archive->allocator || archive->allocator->settled()) &&
+           (!archive->block_reader || (!archive->block_reader->has_dirty_blocks() && !archive->block_reader->has_write_error()));
 }
 
 // The journal can only be truncated by a checkpoint over a published header, so
@@ -1225,7 +1244,7 @@ int compio_begin_batch(compio_archive *archive) {
         return COMPIO_ERROR;
     }
 
-    std::unique_lock<std::shared_mutex> lock(archive->mutex);
+    change_lock lock(archive);
     // An explicit batch must be outermost, so that its end publishes the header.
     if (!end_auto_batches(archive)) {
         if (errno == 0) errno = EIO;
@@ -1269,7 +1288,7 @@ int compio_end_batch(compio_archive *archive) {
         return COMPIO_ERROR;
     }
 
-    std::unique_lock<std::shared_mutex> lock(archive->mutex);
+    change_lock lock(archive);
     // The outermost level of a transaction is closed by its commit or abort.
     if (archive->in_transaction && archive->wal && archive->wal->get_batch_depth() <= 1) {
         errno = EINVAL;
@@ -1359,7 +1378,7 @@ static int check_transaction_archive(compio_archive *archive) {
 
 int compio_begin_transaction(compio_archive *archive) {
     if (check_transaction_archive(archive) != COMPIO_SUCCESS) return COMPIO_ERROR;
-    std::unique_lock<std::shared_mutex> lock(archive->mutex);
+    change_lock lock(archive);
     if (publication_deferred(archive)) {
         errno = EBUSY;
         return COMPIO_ERROR;
@@ -1377,7 +1396,7 @@ int compio_begin_transaction(compio_archive *archive) {
 
 int compio_commit_transaction(compio_archive *archive) {
     if (check_transaction_archive(archive) != COMPIO_SUCCESS) return COMPIO_ERROR;
-    std::unique_lock<std::shared_mutex> lock(archive->mutex);
+    change_lock lock(archive);
     if (!archive->in_transaction) {
         errno = EINVAL;
         return COMPIO_ERROR;
@@ -1397,7 +1416,7 @@ int compio_commit_transaction(compio_archive *archive) {
 
 int compio_abort_transaction(compio_archive *archive) {
     if (check_transaction_archive(archive) != COMPIO_SUCCESS) return COMPIO_ERROR;
-    std::unique_lock<std::shared_mutex> lock(archive->mutex);
+    change_lock lock(archive);
     if (!archive->in_transaction) {
         errno = EINVAL;
         return COMPIO_ERROR;
@@ -1416,7 +1435,7 @@ int compio_defragment(compio_archive *archive) {
         WARNING_PRINT("warning: passed nullptr into compio_defragment\n");
         return COMPIO_ERROR;
     }
-    std::unique_lock<std::shared_mutex> lock(archive->mutex);
+    change_lock lock(archive);
 
     if (archive->is_readonly()) {
         WARNING_PRINT("warning: compio_defragment called on read-only archive\n");
@@ -1452,7 +1471,7 @@ int compio_set_compressor(compio_archive *archive, const compio_compressor *comp
         errno = EINVAL;
         return COMPIO_ERROR;
     }
-    std::unique_lock<std::shared_mutex> lock(archive->mutex);
+    change_lock lock(archive);
     if (archive->is_readonly()) {
         errno = EROFS;
         return COMPIO_ERROR;
@@ -1468,7 +1487,7 @@ int compio_register_compressor(compio_archive *archive, const compio_compressor 
         errno = EINVAL;
         return COMPIO_ERROR;
     }
-    std::unique_lock<std::shared_mutex> lock(archive->mutex);
+    change_lock lock(archive);
     return archive->compressors.add(*compressor) ? COMPIO_SUCCESS : COMPIO_ERROR;
 }
 
@@ -1478,7 +1497,7 @@ int compio_recompress(compio_archive *archive, uint64_t *rewritten) {
         errno = EINVAL;
         return COMPIO_ERROR;
     }
-    std::unique_lock<std::shared_mutex> lock(archive->mutex);
+    change_lock lock(archive);
     if (archive->is_readonly()) {
         errno = EROFS;
         return COMPIO_ERROR;
@@ -1587,7 +1606,7 @@ int compio_close_file(compio_file *file) {
         WARNING_PRINT("warning: passed nullptr into compio_close_file\n");
         return -1;
     }
-    std::unique_lock<std::shared_mutex> lock(file->archive->mutex);
+    change_lock lock(file->archive);
 
     // End any active auto-batch before closing
     end_auto_batch_if_active(file);
@@ -1607,7 +1626,7 @@ int compio_close_archive(compio_archive *archive) {
     // A transaction left open is abandoned, as a crash would.
     bool aborted = true;
     if (archive->in_transaction) {
-        std::unique_lock<std::shared_mutex> lock(archive->mutex);
+        change_lock lock(archive);
         aborted = reload_published_state(archive);
         archive->in_transaction = false;
     }
@@ -2180,7 +2199,7 @@ uint64_t compio_write(const void *ptr, uint64_t size, compio_file *file) {
         errno = EINVAL;
         return 0;
     }
-    std::unique_lock<std::shared_mutex> lock(file->archive->mutex);
+    change_lock lock(file->archive);
     if (file->archive->is_broken() || journal_has_gap(file->archive)) {
         errno = EIO;
         return 0;
@@ -2434,7 +2453,7 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) {
         return 0;
     }
     DEBUG_PRINT("\ncompio_insert(cursor=%" PRIu64 ", size=%" PRIu64 ")\n", file->cursor, size);
-    std::unique_lock<std::shared_mutex> lock(file->archive->mutex);
+    change_lock lock(file->archive);
     if (file->archive->is_broken() || journal_has_gap(file->archive)) {
         errno = EIO;
         return 0;
@@ -2683,7 +2702,7 @@ uint64_t compio_erase(uint64_t size, compio_file *file) {
     }
     DEBUG_PRINT("\ncompio_erase(cursor=%" PRIu64 ", size=%" PRIu64 ")\n", file->cursor, size);
 
-    std::unique_lock<std::shared_mutex> lock(file->archive->mutex);
+    change_lock lock(file->archive);
     if (file->archive->is_broken() || journal_has_gap(file->archive)) {
         errno = EIO;
         return 0;
@@ -3090,8 +3109,9 @@ static bool flush_impl(compio_archive *archive, bool *stale_space_over_threshold
     return durable;
 }
 
-static bool flush_archive_impl(compio_archive *archive) {
+static bool flush_archive_impl(compio_archive *archive, bool skip_unchanged) {
     std::unique_lock<std::shared_mutex> lock(archive->mutex);
+    if (skip_unchanged && unchanged_since_publication(archive)) return true;
 
     // Finish automatic batches; explicit batches keep deferring publication.
     if (!end_auto_batches(archive)) return false;
@@ -3099,7 +3119,7 @@ static bool flush_archive_impl(compio_archive *archive) {
 }
 
 void compio_flush(compio_archive *archive) {
-    if (archive) flush_archive_impl(archive);
+    if (archive) flush_archive_impl(archive, true);
 }
 
 int compio_repair(const char *path, const char *output_dir) {

@@ -407,6 +407,10 @@ public:
     bool flush_cache();
 
     bool has_write_error() const { return write_error.load() != 0 || flush_failed.load(); }
+    bool has_dirty_blocks() {
+        std::lock_guard<std::mutex> lock(context.dirty_mutex);
+        return !context.dirty.empty();
+    }
 
     /**
      * @brief With several compression threads, write the dirty blocks out as a

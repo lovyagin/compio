@@ -618,6 +618,13 @@ uint8_t block_allocator::get_fragmentation() const {
     return blocks_manager_.get_cached_fragmentation();
 }
 
+bool block_allocator::settled() const {
+    if (!archive_) return true;
+    std::shared_lock<std::shared_mutex> lock(archive_->allocator_mutex);
+    return mutations_ == saved_mutations_ && blocks_manager_.deferred_.empty() && blocks_manager_.saved_deferred_.empty() &&
+           !compaction_unfinished_ && blocks_manager_.get_cached_fragmentation() <= archive_->config.fragmentation_threshold;
+}
+
 free_blocks_manager::fragmentation_stats block_allocator::get_fragmentation_stats() const {
     if (!archive_) return {};
     std::shared_lock<std::shared_mutex> lock(archive_->allocator_mutex);
@@ -630,6 +637,7 @@ uint64_t block_allocator::allocate(uint64_t size) {
     }
 
     std::unique_lock<std::shared_mutex> lock(archive_->allocator_mutex);
+    ++mutations_;
 
     try {
         // Convert allocation strategy from config to internal enum
@@ -691,6 +699,7 @@ void block_allocator::deallocate(uint64_t offset, uint64_t size, bool perform_ma
     bool run_maintenance = false;
     {
         std::unique_lock<std::shared_mutex> lock(archive_->allocator_mutex);
+        ++mutations_;
 
         // The caller may hold header_mutex, so use the cached size pointer.
         const uint64_t *file_size_ptr = blocks_manager_.get_file_size_ptr();
@@ -905,6 +914,7 @@ bool block_allocator::save_state(compio_archive *archive) {
     std::lock_guard<std::mutex> io_lock(archive->io_mutex);
     
     bool result = blocks_manager_.save_to_file(archive);
+    if (result) saved_mutations_ = mutations_;
     
     if (result && wal_) {
         // After writing allocator state to disk, we must ensure it hits physical storage
@@ -931,6 +941,8 @@ void block_allocator::commit_state() {
     if (blocks_manager_.saved_state_offset_ != archive_->published_allocator_state_offset ||
         blocks_manager_.saved_state_size_ != archive_->published_allocator_state_size) return;
 
+    // The released space is free in memory only: the next publication saves it.
+    if (!blocks_manager_.saved_deferred_.empty()) ++mutations_;
     for (const auto &[offset, size] : blocks_manager_.saved_deferred_) {
         uint64_t merged_offset = offset;
         uint64_t merged_size = size;
@@ -951,11 +963,13 @@ void block_allocator::commit_state() {
 
 uint64_t block_allocator::allocate_below(uint64_t size, uint64_t limit) {
     std::unique_lock<std::shared_mutex> lock(archive_->allocator_mutex);
+    ++mutations_;
     return blocks_manager_.allocate_below(size, limit);
 }
 
 bool block_allocator::trim_tail() {
     std::unique_lock<std::shared_mutex> lock(archive_->allocator_mutex);
+    ++mutations_;
     auto &regions = blocks_manager_.by_offset_;
     if (regions.empty()) return false;
     auto last = std::prev(regions.end());
@@ -1051,6 +1065,7 @@ bool block_allocator::rebuild_from_index() {
 
     std::unique_lock<std::shared_mutex> alloc_lock(archive_->allocator_mutex);
     blocks_manager_ = std::move(rebuilt);
+    ++mutations_;
     return true;
 }
 
