@@ -18,6 +18,10 @@ using namespace compio;
 
 static const uint8_t index_node_signature = 68; // 67: nodes without a checksum
 
+// The stream is unbuffered, so every fread is a system call: an object's first
+// read takes this much, a page, and only a larger object needs a second one.
+static const size_t first_read_size = 4096;
+
 static void put_le(std::vector<uint8_t> &out, uint64_t value, size_t bytes) {
     for (size_t i = 0; i < bytes; ++i) out.push_back(static_cast<uint8_t>(value >> (8 * i)));
 }
@@ -326,9 +330,10 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
         return false;
     }
 
-    // Optimization: Read header (6 bytes)
-    uint8_t header_buf[6];
-    if (fread(header_buf, 1, 6, file) != 6) return false;
+    std::vector<uint8_t> raw(std::min(INDEX_NODE_SIZE(static_cast<size_t>(tree_degree)), first_read_size));
+    const size_t got = fread(raw.data(), 1, raw.size(), file);
+    if (got < 6) return false;
+    const uint8_t *header_buf = raw.data();
 
     uint8_t signature = header_buf[0];
     if (signature != index_node_signature) {
@@ -357,13 +362,18 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
 
     const size_t body_size = sizeof(tree_key) * num_keys + sizeof(tree_val) * num_keys +
                              (is_leaf ? 0 : (sizeof(uint64_t) + sizeof(int64_t)) * (num_keys + 1));
-    std::vector<uint8_t> body(body_size);
-    if (body_size > 0 && fread(body.data(), 1, body_size, file) != body_size) return false;
-    uint8_t crc_buf[4];
-    if (fread(crc_buf, 1, sizeof(crc_buf), file) != sizeof(crc_buf)) return false;
+    const size_t node_size = 6 + body_size + 4;
+    if (got < node_size) {
+        if (got < raw.size()) return false;
+        raw.resize(node_size);
+        if (fread(raw.data() + got, 1, node_size - got, file) != node_size - got) return false;
+        header_buf = raw.data();
+    }
+    const uint8_t *body_data = raw.data() + 6;
+    const uint8_t *crc_buf = body_data + body_size;
     const uint32_t stored_crc = static_cast<uint32_t>(crc_buf[0]) | (static_cast<uint32_t>(crc_buf[1]) << 8) |
                                 (static_cast<uint32_t>(crc_buf[2]) << 16) | (static_cast<uint32_t>(crc_buf[3]) << 24);
-    if (stored_crc != crc32c_continue(crc32c(header_buf, sizeof(header_buf)), body.data(), body.size())) {
+    if (stored_crc != crc32c_continue(crc32c(header_buf, 6), body_data, body_size)) {
         WARNING_PRINT("warning: index_node checksum mismatch at addr=%" PRIu64 "\n", addr);
         return false;
     }
@@ -376,7 +386,7 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
     }
 
     bool is_be = is_big_endian();
-    const uint8_t *cursor = body.data();
+    const uint8_t *cursor = body_data;
     auto take = [&](void *dst, size_t bytes) {
         std::memcpy(dst, cursor, bytes);
         cursor += bytes;
@@ -548,10 +558,10 @@ bool storage_block::read_from(FILE *file, uint64_t addr) {
         return false;
     }
 
-    uint8_t meta_buffer[STORAGE_BLOCK_METASIZE];
-    if (lendian_fread(meta_buffer, 1, sizeof(meta_buffer), file) != sizeof(meta_buffer)) {
-        return false;
-    }
+    uint8_t first_read[first_read_size];
+    const size_t got = fread(first_read, 1, sizeof(first_read), file);
+    if (got < STORAGE_BLOCK_METASIZE) return false;
+    const uint8_t *meta_buffer = first_read;
 
     size_t meta_idx = 0;
     auto read_u8 = [&]() { return meta_buffer[meta_idx++]; };
@@ -602,7 +612,9 @@ bool storage_block::read_from(FILE *file, uint64_t addr) {
     assert(meta_idx == STORAGE_BLOCK_METASIZE);
 
     data = std::unique_ptr<uint8_t[]>(new uint8_t[size]);
-    if (lendian_fread(data.get(), 1, size, file) != size) {
+    const size_t have = std::min<size_t>(got - STORAGE_BLOCK_METASIZE, size);
+    std::memcpy(data.get(), first_read + STORAGE_BLOCK_METASIZE, have);
+    if (have < size && fread(data.get() + have, 1, size - have, file) != size - have) {
         return false;
     }
 
