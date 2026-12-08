@@ -1,13 +1,74 @@
 #include <brotli/decode.h>
 #include <brotli/encode.h>
 #include <errno.h>
+#include <limits.h>
 #include <lz4.h>
 #include <stdint.h>
 #include <string.h>
 #include <zlib.h>
 #include <zstd.h>
 
+#include <memory>
+
 #include "compio.h"
+
+namespace {
+
+// A codec's state costs more to set up than a small block costs to code, so
+// each thread keeps one for the codecs that would build it on every call.
+struct deflate_stream {
+    z_stream stream{};
+    int level = 0;
+    bool ready = false;
+    ~deflate_stream() {
+        if (ready) deflateEnd(&stream);
+    }
+    z_stream *at_level(int wanted) {
+        if (ready && level != wanted) {
+            deflateEnd(&stream);
+            ready = false;
+        }
+        if (!ready) {
+            stream = z_stream{};
+            if (deflateInit(&stream, wanted) != Z_OK) return nullptr;
+            ready = true;
+            level = wanted;
+        } else if (deflateReset(&stream) != Z_OK) {
+            return nullptr;
+        }
+        return &stream;
+    }
+};
+
+struct inflate_stream {
+    z_stream stream{};
+    bool ready = false;
+    ~inflate_stream() {
+        if (ready) inflateEnd(&stream);
+    }
+    z_stream *reset() {
+        if (!ready) {
+            stream = z_stream{};
+            if (inflateInit(&stream) != Z_OK) return nullptr;
+            ready = true;
+        } else if (inflateReset(&stream) != Z_OK) {
+            return nullptr;
+        }
+        return &stream;
+    }
+};
+
+ZSTD_CCtx *zstd_cctx() {
+    thread_local std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> ctx(ZSTD_createCCtx(), ZSTD_freeCCtx);
+    return ctx.get();
+}
+
+ZSTD_DCtx *zstd_dctx() {
+    thread_local std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> ctx(ZSTD_createDCtx(), ZSTD_freeDCtx);
+    return ctx.get();
+}
+
+}  // namespace
 
 int dummy_compress(const struct compio_compressor*, void *dst, uint64_t *dst_size, const void *src, uint64_t src_size) {
     if (*dst_size < src_size) {
@@ -33,6 +94,23 @@ void compio_build_dummy_compressor(compio_compressor *result) {
 }
 
 int zlib_compress(const struct compio_compressor* comp, void *dst, uint64_t *dst_size, const void *src, uint64_t src_size) {
+    if (src_size <= UINT_MAX && *dst_size <= UINT_MAX) {
+        thread_local deflate_stream deflater;
+        if (z_stream *s = deflater.at_level(comp->level)) {
+            s->next_in = (Bytef *)src;
+            s->avail_in = (uInt)src_size;
+            s->next_out = (Bytef *)dst;
+            s->avail_out = (uInt)*dst_size;
+            const int ret = deflate(s, Z_FINISH);
+            if (ret == Z_STREAM_END) {
+                *dst_size = s->total_out;
+                return 0;
+            }
+            errno = ret == Z_OK || ret == Z_BUF_ERROR ? ENOBUFS : EIO;
+            return -1;
+        }
+    }
+
     uLongf compressed_size = (uLongf)*dst_size;
 
     int ret = compress2((Bytef *)dst, &compressed_size, (const Bytef *)src, (uLong)src_size,
@@ -51,6 +129,24 @@ int zlib_compress(const struct compio_compressor* comp, void *dst, uint64_t *dst
 }
 
 int zlib_decompress(const struct compio_compressor*, void *dst, uint64_t *dst_size, const void *src, uint64_t src_size) {
+    if (src_size <= UINT_MAX && *dst_size <= UINT_MAX) {
+        thread_local inflate_stream inflater;
+        if (z_stream *s = inflater.reset()) {
+            s->next_in = (Bytef *)src;
+            s->avail_in = (uInt)src_size;
+            s->next_out = (Bytef *)dst;
+            s->avail_out = (uInt)*dst_size;
+            const int ret = inflate(s, Z_FINISH);
+            if (ret == Z_STREAM_END) {
+                *dst_size = s->total_out;
+                return 0;
+            }
+            // As uncompress: no room left is ENOBUFS, input that ends early is corrupt.
+            errno = (ret == Z_BUF_ERROR || ret == Z_OK) && s->avail_out == 0 ? ENOBUFS : EIO;
+            return -1;
+        }
+    }
+
     uLongf decompressed_size = (uLongf)*dst_size;
 
     int ret = uncompress((Bytef *)dst, &decompressed_size, (const Bytef *)src, (uLong)src_size);
@@ -178,7 +274,9 @@ void compio_build_lz4_compressor(compio_compressor *result) {
  * @return 0 on success, -1 on error (sets errno to ENOBUFS if buffer too small)
  */
 int zstd_compress(const struct compio_compressor* comp, void *dst, uint64_t *dst_size, const void *src, uint64_t src_size) {
-    size_t compressed_size = ZSTD_compress(dst, *dst_size, src, src_size, comp->level);
+    ZSTD_CCtx *ctx = zstd_cctx();
+    size_t compressed_size = ctx ? ZSTD_compressCCtx(ctx, dst, *dst_size, src, src_size, comp->level)
+                                 : ZSTD_compress(dst, *dst_size, src, src_size, comp->level);
 
     if (ZSTD_isError(compressed_size)) {
         errno = ENOBUFS;
@@ -199,7 +297,9 @@ int zstd_compress(const struct compio_compressor* comp, void *dst, uint64_t *dst
  * @return 0 on success, -1 on error (sets errno to EIO on decompression failure)
  */
 int zstd_decompress(const struct compio_compressor*, void *dst, uint64_t *dst_size, const void *src, uint64_t src_size) {
-    size_t decompressed_size = ZSTD_decompress(dst, *dst_size, src, src_size);
+    ZSTD_DCtx *ctx = zstd_dctx();
+    size_t decompressed_size = ctx ? ZSTD_decompressDCtx(ctx, dst, *dst_size, src, src_size)
+                                   : ZSTD_decompress(dst, *dst_size, src, src_size);
 
     if (ZSTD_isError(decompressed_size)) {
         errno = EIO;
