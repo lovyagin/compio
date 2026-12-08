@@ -268,6 +268,9 @@ struct storage_block : public infile_object {
     bool read_from(FILE *file, uint64_t addr) override;
     bool write_to(FILE *file, uint64_t addr) const override;
 
+    /** @brief Compute the checksum and write the block as stored, STORAGE_BLOCK_METASIZE + size bytes, to out */
+    void pack_to(uint8_t *out);
+
     /** @brief Read the block from bytes that hold all of it, as stored_size gives it */
     bool read_from(const uint8_t *bytes, uint64_t addr);
 

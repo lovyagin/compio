@@ -1226,12 +1226,8 @@ TEST_P(BlockWriteTest, SeekFailurePreservesOldBlockAndRetries) {
     check_write_failure(failure::seek);
 }
 
-TEST_P(BlockWriteTest, MetadataWriteFailurePreservesOldBlockAndRetries) {
+TEST_P(BlockWriteTest, TornWriteFailurePreservesOldBlockAndRetries) {
     check_write_failure(failure::short_write);
-}
-
-TEST_P(BlockWriteTest, PayloadWriteFailurePreservesOldBlockAndRetries) {
-    check_write_failure(failure::short_write, 2);
 }
 
 TEST_P(BlockWriteTest, BatchReportsBlockWriteFailure) {
@@ -1243,7 +1239,7 @@ TEST_P(BlockWriteTest, BatchReportsBlockWriteFailure) {
 }
 
 TEST_P(BlockWriteTest, CloseReportsBlockWriteFailureWithoutPublishing) {
-    arm(failure::short_write, 2);
+    arm(failure::short_write);
     EXPECT_EQ(compio_close_archive(archive), COMPIO_ERROR);
     archive = nullptr;
     EXPECT_TRUE(fault.triggered);
@@ -1359,7 +1355,7 @@ TEST_P(BlockWriteTest, UnpublishedReplacementSurvivesFailedRewrite) {
     ASSERT_TRUE(block->write_back());
     replacement = original;
     memcpy(block->data(), replacement.data(), replacement.size());
-    check_write_failure(failure::short_write, 2);
+    check_write_failure(failure::short_write);
 }
 
 TEST_P(BlockWriteTest, FlushFailurePreservesOldBlockAndRetries) {
@@ -1420,6 +1416,105 @@ std::string read_a(compio_archive *archive) {
 }
 
 }  // namespace
+
+namespace {
+
+struct BlockRunArchive {
+    static constexpr size_t blocks = 8;
+    static constexpr size_t block_bytes = 4096;
+    char path[256];
+    compio_config config{};
+    compio_archive *archive = nullptr;
+    compio_file *file = nullptr;
+
+    BlockRunArchive() {
+        generate_tmp_fn(path, sizeof(path));
+        compio_build_default_config(&config);
+        compio_build_dummy_compressor(&config.compressor);
+        config.enable_wal = false;
+        config.auto_batch_size = 0;
+        config.block_size = block_bytes;
+        config.block_size__minimum = block_bytes / 2;
+        config.block_size__maximum = 2 * block_bytes;
+        config.cache_size__blocks = 64;
+        config.fragmentation_threshold = 100;
+        archive = compio_open_archive(path, "w+", &config);
+        if (archive) file = compio_open_file("data", archive);
+    }
+
+    ~BlockRunArchive() {
+        fault = {};
+        if (file) compio_close_file(file);
+        if (archive) compio_close_archive(archive);
+        remove(path);
+    }
+
+    bool write(char fill) {
+        const std::string data(blocks * block_bytes, fill);
+        return compio_seek(file, 0, COMPIO_SEEK_SET) == 0 && compio_write(data.data(), data.size(), file) == data.size();
+    }
+
+    std::vector<uint64_t> addresses() const {
+        std::vector<uint64_t> out;
+        for (size_t i = 0; i < blocks; ++i) {
+            auto value = archive->index->get({file->hash, i * block_bytes});
+            out.push_back(value ? value->addr : 0);
+        }
+        return out;
+    }
+
+    void count_writes() {
+        fault = {};
+        fault.stream = archive->file;
+        fault.target = -1;
+        fault.next_seek = true;
+        fault.kind = failure::short_write;
+        fault.short_write_call = INT32_MAX;
+    }
+};
+
+} // namespace
+
+TEST(BlockRun, AdjacentBlocksGoOutInOneWrite) {
+    BlockRunArchive a;
+    ASSERT_NE(a.file, nullptr);
+    ASSERT_TRUE(a.write('a'));
+    a.count_writes();
+    compio_flush(a.archive);
+    EXPECT_FALSE(fault.triggered);
+    // Index nodes and the header take a few writes of their own.
+    EXPECT_LT(fault.writes, static_cast<int>(BlockRunArchive::blocks));
+}
+
+TEST(BlockRun, TornRunKeepsEveryBlockAtItsOldPlace) {
+    BlockRunArchive a;
+    ASSERT_NE(a.file, nullptr);
+    ASSERT_TRUE(a.write('a'));
+    compio_flush(a.archive);
+    const auto before = a.addresses();
+    ASSERT_EQ(std::count(before.begin(), before.end(), 0u), 0);
+    ASSERT_TRUE(a.write('b'));
+
+    a.count_writes();
+    fault.short_write_call = 1;
+    compio_flush(a.archive);
+    ASSERT_TRUE(fault.triggered);
+    EXPECT_EQ(a.addresses(), before);
+
+    fault = {};
+    compio_flush(a.archive);
+    EXPECT_FALSE(a.archive->block_reader->has_write_error());
+    ASSERT_EQ(compio_close_file(a.file), COMPIO_SUCCESS);
+    a.file = nullptr;
+    ASSERT_EQ(compio_close_archive(a.archive), COMPIO_SUCCESS);
+    a.archive = compio_open_archive(a.path, "r", &a.config);
+    ASSERT_NE(a.archive, nullptr);
+    a.file = compio_open_file("data", a.archive);
+    ASSERT_NE(a.file, nullptr);
+    std::string read(BlockRunArchive::blocks * BlockRunArchive::block_bytes, '\0');
+    ASSERT_EQ(compio_read(read.data(), read.size(), a.file), read.size());
+    EXPECT_EQ(read, std::string(read.size(), 'b'));
+}
 
 TEST(WalSyncFailure, WalSyncFailureBreaksArchive) {
     char path[256];
