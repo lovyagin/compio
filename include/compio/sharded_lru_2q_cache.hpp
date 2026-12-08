@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -115,12 +114,15 @@ public:
         return static_cast<double>(hits) / accesses;
     }
 
-    // The range lies in one shard: a shift moves positions within one file,
-    // and the file picks the shard. Visiting every shard would cost a lock and
-    // a tree walk each on every insert and erase.
+    // A shift moves positions within one file, and the file picks the shard:
+    // visiting every shard would cost a lock and a tree walk each on every
+    // insert and erase. A range across files still reaches every shard.
     void add_to_range(int64_t addition, const key_t &key_min, const key_t &key_max) {
-        assert(shard_index(key_min) == shard_index(key_max));
-        shard(key_min).add_to_range(addition, key_min, key_max);
+        if (shard_index(key_min) == shard_index(key_max)) {
+            shard(key_min).add_to_range(addition, key_min, key_max);
+            return;
+        }
+        for (auto &s : _shards) s->add_to_range(addition, key_min, key_max);
     }
 
     // See lru_2q_cache::live_key; the shard is chosen by fallback.

@@ -236,6 +236,8 @@ void block::remove() {
 }
 
 void block::set_key(const tree_key &new_key) {
+    // A cached block's key lives in the cache, which would overwrite this one.
+    assert(!_handle);
     if (key() != new_key) {
         set_modified();
         _key = new_key;
@@ -247,6 +249,7 @@ tree_key block::key() const { return context.cache ? context.cache->live_key(_ha
 // The hash never changes and is read without the cache lock to pick the shard,
 // so only the position is written here.
 void block::placed(const tree_key &key, block_cache::handle h) {
+    assert(key.hash == _key.hash);
     _key.pos = key.pos;
     _handle = h;
 }
@@ -536,8 +539,7 @@ void storage_block_reader::remove_block(std::shared_ptr<block> b) {
     b->remove();
     const tree_key key = b->key();
     if (cache.exists(key)) {
-        // when cache_size=0, storage_block_reader returns blocks from read/create, but don't save
-        // them in cache, so we should check it
+        // A block the cache has already evicted is removed only from the index.
         cache.remove(key);
     }
     {

@@ -2620,12 +2620,6 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) {
         archive->index->add_to_range(size, cursor_key, file_end_key);
         block_reader->add_to_range(size, cursor_key, file_end_key);
 
-        if (right_b && right_b->key() == cursor_key) {
-            tree_key new_key = cursor_key;
-            new_key.pos += size;
-            right_b->set_key(new_key);
-        }
-
         auto p_ptr = reinterpret_cast<const uint8_t *>(ptr);
         uint64_t total_bytes_left = size;
         uint64_t current_cursor = file->cursor;

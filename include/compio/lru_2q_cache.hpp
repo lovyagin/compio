@@ -51,7 +51,8 @@ public:
 
     void put(const key_t &key, const value_t &value) {
         std::lock_guard<std::recursive_mutex> lock(_mutex);
-        auto [h, inserted] = _items.insert(key, item_info{value, false, {}});
+        // The value goes in only after the lookup: a hit would copy it twice.
+        auto [h, inserted] = _items.insert(key, item_info{{}, false, {}});
         item_info &info = _items.value_of(h);
         if (!inserted) {
             placed(key, info.value, nullptr);
@@ -64,6 +65,7 @@ public:
             return;
         }
 
+        info.value = value;
         auto ghost = _ghost_map.find(key);
         const bool returning = ghost != _ghost_map.end();
         info.in_main_queue = returning;

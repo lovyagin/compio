@@ -285,6 +285,18 @@ TEST(SharedCacheBudgetTest, ShiftLeavesFileInSameShardAlone) {
     EXPECT_EQ(c.size(), 16u);
 }
 
+TEST(SharedCacheBudgetTest, ShiftAcrossFilesReachesEveryShard) {
+    cache::sharded_lru_2q_cache<file_pos, int, std::less<>, by_file> c(128);
+    for (int item = 0; item < 8; item++) {
+        c.put({1, item}, item);
+        c.put({2, item}, 100 + item);
+    }
+    c.add_to_range(100, {1, 4}, {2, 7});
+    for (int item = 0; item < 4; item++) EXPECT_EQ(c.get({1, item}), std::optional<int>(item)) << item;
+    for (int item = 4; item < 8; item++) EXPECT_EQ(c.get({1, item + 100}), std::optional<int>(item)) << item;
+    for (int item = 0; item < 8; item++) EXPECT_EQ(c.get({2, item + 100}), std::optional<int>(100 + item)) << item;
+}
+
 TEST(SharedCacheBudgetTest, SingleShardCanUseWholeCache) {
     test_cache c(128);
     for (int i = 0; i < 128; i++) put_and_touch(c, 7, i);
