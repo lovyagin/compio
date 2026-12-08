@@ -14,6 +14,8 @@
 #include <optional>
 #include <vector>
 
+#include "shiftable_map.hpp"
+
 namespace cache {
 
 // 2Q replacement (Johnson and Shasha, VLDB 1994), full version.
@@ -30,50 +32,66 @@ namespace cache {
 // room, so a cache that is not full keeps everything.
 template <typename key_t, typename value_t, typename comparator = std::less<key_t>>
 class lru_2q_cache {
-public:
-    using eviction_guard = std::function<bool(const value_t &)>;
+    struct item_info;
+    using items_t = shiftable_map<key_t, item_info, comparator>;
 
-    lru_2q_cache(size_t max_size, eviction_guard before_evict = {})
+public:
+    using handle = typename items_t::handle;
+    using eviction_guard = std::function<bool(const value_t &)>;
+    // Runs under the cache lock with the entry's node when an entry comes in,
+    // and with nullptr and its final key when it leaves (removal, eviction,
+    // replacement, clear), so that the value can follow its key.
+    using placement_hook = std::function<void(const key_t &, value_t &, handle)>;
+
+    lru_2q_cache(size_t max_size, eviction_guard before_evict = {}, placement_hook on_place = {})
         : _max_size(max_size), _hit_count(0), _total_count(0),
-          _before_evict(std::move(before_evict)) {}
+          _before_evict(std::move(before_evict)), _on_place(std::move(on_place)) {}
+
+    ~lru_2q_cache() { clear(); }
 
     void put(const key_t &key, const value_t &value) {
-        std::lock_guard<std::mutex> lock(_mutex);
-        auto it = _items_map.find(key);
-        if (it != _items_map.end()) {
-            // Key already exists: update value
-            it->second.value = value;
-            if (it->second.in_main_queue) {
-                // Move to front of main_queue
-                _main_queue.splice(_main_queue.begin(), _main_queue, it->second.queue_iter);
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
+        // The value goes in only after the lookup: a hit would copy it twice.
+        auto [h, inserted] = _items.insert(key, item_info{{}, false, {}});
+        item_info &info = _items.value_of(h);
+        if (!inserted) {
+            placed(key, info.value, nullptr);
+            info.value = value;
+            placed(key, info.value, h);
+            if (info.in_main_queue) {
+                _main_queue.splice(_main_queue.begin(), _main_queue, info.queue_iter);
             }
-            // If in in_queue, leave it in place (FIFO order preserved)
+            // An entry seen once keeps its place: the queue is FIFO.
             return;
         }
 
+        info.value = value;
         auto ghost = _ghost_map.find(key);
-        if (ghost != _ghost_map.end()) {
+        const bool returning = ghost != _ghost_map.end();
+        info.in_main_queue = returning;
+        if (returning) {
             _ghost_queue.erase(ghost->second);
             _ghost_map.erase(ghost);
-            _main_queue.push_front(key);
-            _items_map[key] = {value, true, _main_queue.begin()};
+            _main_queue.push_front(h);
+            info.queue_iter = _main_queue.begin();
         } else {
-            _in_queue.push_back(key);
-            _items_map[key] = {value, false, --_in_queue.end()};
+            _in_queue.push_back(h);
+            info.queue_iter = std::prev(_in_queue.end());
         }
+        placed(key, info.value, h);
 
-        while (_items_map.size() > _max_size) {
+        while (_items.size() > _max_size) {
             if (!evict_one_locked()) break;
         }
-        _approx_size.store(_items_map.size(), std::memory_order_relaxed);
+        _approx_size.store(_items.size(), std::memory_order_relaxed);
     }
 
     // The guard runs under the cache lock before removal. A rejected entry
     // stays resident; the budget becomes soft when every candidate is rejected.
     bool evict_one() {
-        std::lock_guard<std::mutex> lock(_mutex);
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
         const bool evicted = evict_one_locked();
-        _approx_size.store(_items_map.size(), std::memory_order_relaxed);
+        _approx_size.store(_items.size(), std::memory_order_relaxed);
         return evicted;
     }
 
@@ -81,94 +99,79 @@ public:
     size_t approx_size() const { return _approx_size.load(std::memory_order_relaxed); }
 
     std::optional<value_t> get(const key_t &key) {
-        std::lock_guard<std::mutex> lock(_mutex);
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
         ++_total_count;
-        auto it = _items_map.find(key);
-        if (it == _items_map.end()) {
+        handle h = _items.find(key);
+        if (!h) {
             return std::nullopt;
         }
 
         ++_hit_count;
-
-        if (it->second.in_main_queue) {
-            _main_queue.splice(_main_queue.begin(), _main_queue, it->second.queue_iter);
+        item_info &info = _items.value_of(h);
+        if (info.in_main_queue) {
+            _main_queue.splice(_main_queue.begin(), _main_queue, info.queue_iter);
         }
-
-        return it->second.value;
+        return info.value;
     }
 
     bool exists(const key_t &key) const {
-        std::lock_guard<std::mutex> lock(_mutex);
-        return _items_map.find(key) != _items_map.end();
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
+        return _items.find(key) != nullptr;
     }
 
     void remove(const key_t &key) {
-        std::lock_guard<std::mutex> lock(_mutex);
-        auto it = _items_map.find(key);
-        if (it == _items_map.end()) {
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
+        handle h = _items.find(key);
+        if (!h) {
             throw std::range_error("There is no such key in cache");
         }
-        if (it->second.in_main_queue) {
-            _main_queue.erase(it->second.queue_iter);
-        } else {
-            _in_queue.erase(it->second.queue_iter);
-        }
-        _items_map.erase(it);
-        _approx_size.store(_items_map.size(), std::memory_order_relaxed);
+        drop(h);
+        _approx_size.store(_items.size(), std::memory_order_relaxed);
     }
 
     void clear() {
-        std::lock_guard<std::mutex> lock(_mutex);
-        _items_map.clear();
-        _in_queue.clear();
-        _main_queue.clear();
-        _ghost_map.clear();
-        _ghost_queue.clear();
-        _approx_size.store(0, std::memory_order_relaxed);
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
+        clear_locked();
     }
 
     // Values in the order extract_all() returns them; the cache keeps them.
     std::vector<value_t> values() const {
-        std::lock_guard<std::mutex> lock(_mutex);
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
         return values_locked();
     }
 
     std::vector<value_t> extract_all() {
-        std::lock_guard<std::mutex> lock(_mutex);
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
         std::vector<value_t> result = values_locked();
-        _items_map.clear();
-        _in_queue.clear();
-        _main_queue.clear();
-        _ghost_map.clear();
-        _ghost_queue.clear();
-        _approx_size.store(0, std::memory_order_relaxed);
+        clear_locked();
         return result;
     }
 
     size_t size() const {
-        std::lock_guard<std::mutex> lock(_mutex);
-        return _items_map.size();
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
+        return _items.size();
     }
 
     double get_hit_probability() const {
-        std::lock_guard<std::mutex> lock(_mutex);
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
         if (_total_count == 0) return 0.0;
         return static_cast<double>(_hit_count) / _total_count;
     }
 
     // Raw counters (used to aggregate hit-rate across sharded caches).
     size_t hit_count() const {
-        std::lock_guard<std::mutex> lock(_mutex);
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
         return _hit_count;
     }
     size_t access_count() const {
-        std::lock_guard<std::mutex> lock(_mutex);
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
         return _total_count;
     }
 
-    template <typename Func>
-    void for_each_in_range(const key_t& key_min, const key_t& key_max, Func&& func) {
-        std::lock_guard<std::mutex> lock(_mutex);
+    // Moves the keys in [key_min, key_max] without visiting the entries. The
+    // range must not pass a key outside it.
+    void add_to_range(int64_t addition, const key_t &key_min, const key_t &key_max) {
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
 
         // The keys in the range are about to mean something else, so what is
         // remembered about them no longer applies.
@@ -176,74 +179,76 @@ public:
             _ghost_queue.erase(ghost->second);
             ghost = _ghost_map.erase(ghost);
         }
-
-        auto it_start = _items_map.lower_bound(key_min);
-        auto it_end = _items_map.upper_bound(key_max);
-
-        if (it_start == it_end) {
-            return;
-        }
-
-        // Copy entries into a temporary vector
-        std::vector<std::pair<key_t, ItemInfo>> to_update;
-        for (auto it = it_start; it != it_end; ++it) {
-            to_update.push_back(*it);
-        }
-
-        // Erase the range from the map
-        _items_map.erase(it_start, it_end);
-
-        // Process each entry
-        for (auto &[key, info] : to_update) {
-            // Call the functor: it receives the new key (by reference) and the value
-            func(key, info.value);
-            // Update the list node's key
-            *info.queue_iter = key;
-            // Insert into map with the new key
-            _items_map[key] = info;
-        }
+        _items.add_to_range(addition, key_min, key_max);
     }
 
-    template <typename addition_t>
-    void add_to_range(addition_t addition, const key_t &key_min, const key_t &key_max) {
-        for_each_in_range(key_min, key_max, [addition](key_t& key, value_t&) {
-            key = key + addition;
-        });
+    // The key of the entry at h, or fallback when h is nullptr. Both are read
+    // under the cache lock, which is where the placement hook changes them.
+    key_t live_key(const handle &h, const key_t &fallback) const {
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
+        return h ? _items.key_of(h) : fallback;
     }
 
 #ifndef NDEBUG
     /// Debug helper: return a copy of all keys currently in the cache (for debug printing).
     std::vector<key_t> debug_keys() const {
-        std::lock_guard<std::mutex> lock(_mutex);
+        std::lock_guard<std::recursive_mutex> lock(_mutex);
         std::vector<key_t> keys;
-        keys.reserve(_items_map.size());
-        for (const auto &key : _in_queue) {
-            keys.push_back(key);
+        keys.reserve(_items.size());
+        for (handle h : _in_queue) {
+            keys.push_back(_items.key_of(h));
         }
-        for (const auto &key : _main_queue) {
-            keys.push_back(key);
+        for (handle h : _main_queue) {
+            keys.push_back(_items.key_of(h));
         }
         return keys;
     }
 #endif
 
 private:
-    struct ItemInfo {
+    struct item_info {
         value_t value;
         bool in_main_queue;
-        typename std::list<key_t>::iterator queue_iter;
+        typename std::list<handle>::iterator queue_iter;
     };
+
+    void placed(const key_t &key, value_t &value, handle h) {
+        if (_on_place) _on_place(key, value, h);
+    }
+
+    // The final key is read before the node goes: after that nothing holds
+    // the additions still owed to it.
+    key_t drop(handle h) {
+        item_info &info = _items.value_of(h);
+        const key_t key = _items.key_of(h);
+        placed(key, info.value, nullptr);
+        (info.in_main_queue ? _main_queue : _in_queue).erase(info.queue_iter);
+        _items.erase(h);
+        return key;
+    }
+
+    void clear_locked() {
+        if (_on_place) {
+            _items.for_each([this](const key_t &key, item_info &info) { _on_place(key, info.value, nullptr); });
+        }
+        _items.clear();
+        _in_queue.clear();
+        _main_queue.clear();
+        _ghost_map.clear();
+        _ghost_queue.clear();
+        _approx_size.store(0, std::memory_order_relaxed);
+    }
 
     // First the entries seen once (oldest first), then the main queue (most
     // recently used first).
     std::vector<value_t> values_locked() const {
         std::vector<value_t> result;
-        result.reserve(_items_map.size());
-        for (const auto &key : _in_queue) {
-            result.push_back(_items_map.find(key)->second.value);
+        result.reserve(_items.size());
+        for (handle h : _in_queue) {
+            result.push_back(_items.value_of(h).value);
         }
-        for (const auto &key : _main_queue) {
-            result.push_back(_items_map.find(key)->second.value);
+        for (handle h : _main_queue) {
+            result.push_back(_items.value_of(h).value);
         }
         return result;
     }
@@ -251,25 +256,19 @@ private:
     // The cache may be one shard of a shared budget, so its own share is not
     // known in advance: the quarter is taken of what it holds at the moment.
     bool evict_one_locked() {
-        const bool from_in_queue = _main_queue.empty() || _in_queue.size() * 4 > _items_map.size();
+        const bool from_in_queue = _main_queue.empty() || _in_queue.size() * 4 > _items.size();
         auto evict_in = [&]() {
-            for (auto it = _in_queue.begin(); it != _in_queue.end(); ++it) {
-                auto item = _items_map.find(*it);
-                if (_before_evict && !_before_evict(item->second.value)) continue;
-                auto key = *it;
-                _in_queue.erase(it);
-                _items_map.erase(item);
-                remember(key);
+            for (handle h : _in_queue) {
+                if (_before_evict && !_before_evict(_items.value_of(h).value)) continue;
+                remember(drop(h));
                 return true;
             }
             return false;
         };
         auto evict_main = [&]() {
             for (auto it = _main_queue.rbegin(); it != _main_queue.rend(); ++it) {
-                auto item = _items_map.find(*it);
-                if (_before_evict && !_before_evict(item->second.value)) continue;
-                _main_queue.erase(std::next(it).base());
-                _items_map.erase(item);
+                if (_before_evict && !_before_evict(_items.value_of(*it).value)) continue;
+                drop(*it);
                 return true;
             }
             return false;
@@ -278,7 +277,7 @@ private:
     }
 
     void remember(const key_t &key) {
-        const size_t limit = std::min(_max_size / 2, std::max<size_t>(_items_map.size() / 2, kMinGhostKeys));
+        const size_t limit = std::min(_max_size / 2, std::max<size_t>(_items.size() / 2, kMinGhostKeys));
         if (limit == 0) {
             return;
         }
@@ -292,10 +291,10 @@ private:
 
     static constexpr size_t kMinGhostKeys = 16;
 
-    std::map<key_t, ItemInfo, comparator> _items_map;
-    std::list<key_t> _in_queue;    // A1in: FIFO, values held
-    std::list<key_t> _main_queue;  // Am: LRU, values held
-    std::list<key_t> _ghost_queue; // A1out: FIFO, keys only
+    items_t _items;
+    std::list<handle> _in_queue;    // A1in: FIFO, values held
+    std::list<handle> _main_queue;  // Am: LRU, values held
+    std::list<key_t> _ghost_queue;  // A1out: FIFO, keys only
     std::map<key_t, typename std::list<key_t>::iterator, comparator> _ghost_map;
 
     size_t _max_size;
@@ -303,7 +302,8 @@ private:
     size_t _total_count;
     std::atomic<size_t> _approx_size{0};
     eviction_guard _before_evict;
-    mutable std::mutex _mutex;
+    placement_hook _on_place;
+    mutable std::recursive_mutex _mutex;
 };
 
 } // namespace cache

@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -168,13 +171,130 @@ TEST(TwoQueueCacheTest, ShiftedRangeForgetsRememberedKeys) {
     for (int i = 0; i < 9; i++) c.put(i, i);
     ASSERT_FALSE(c.exists(0));
 
-    // Keys 0..3 now name other entries; what was known about key 0 is void.
-    c.add_to_range(1000, 0, 3);
+    // Keys 0..8 now name other entries; what was known about key 0 is void.
+    c.add_to_range(1000, 0, 8);
     EXPECT_TRUE(c.exists(1001));
 
     c.put(0, 0);
     for (int i = 100; i < 108; i++) c.put(i, i);
     EXPECT_FALSE(c.exists(0)) << "key 0 was treated as a returning entry";
+}
+
+TEST(TwoQueueCacheTest, ShiftKeepsQueueOrder) {
+    plain_cache c(16);
+    for (int i = 0; i < 16; i++) c.put(i, i);
+    for (int i = 100; i < 116; i++) c.put(i, i);
+    for (int i = 8; i < 16; i++) c.put(i, i);
+    EXPECT_TRUE(c.get(8).has_value());
+    for (int i = 100; i < 104; i++) c.put(i, i);
+
+    // The state of MainQueueIsLeastRecentlyUsed with its main queue moved down
+    // by 8; the remembered keys 104..111 lie outside the range and stay.
+    c.add_to_range(-8, 8, 103);
+    for (int i = 0; i < 8; i++) ASSERT_TRUE(c.exists(i)) << i;
+
+    c.put(104, 104);
+    EXPECT_FALSE(c.exists(1));
+    c.put(105, 105);
+    EXPECT_FALSE(c.exists(2));
+    EXPECT_TRUE(c.exists(0));
+    EXPECT_TRUE(c.exists(3));
+    EXPECT_EQ(c.size(), 16u);
+}
+
+TEST(TwoQueueCacheTest, RemovalHookGetsShiftedKey) {
+    std::vector<int> left;
+    plain_cache c(8, {}, [&](const int &key, int &, plain_cache::handle h) {
+        if (!h) left.push_back(key);
+    });
+    for (int i = 0; i < 10; i++) c.put(i, i);
+    c.add_to_range(100, 5, 9);
+    for (int i = 200; i < 210; i++) c.put(i, i);
+
+    for (int key : {105, 106, 107, 108, 109}) {
+        EXPECT_NE(std::find(left.begin(), left.end(), key), left.end()) << key;
+    }
+    for (int key : {5, 6, 7, 8, 9}) {
+        EXPECT_EQ(std::find(left.begin(), left.end(), key), left.end()) << key;
+    }
+
+    left.clear();
+    c.clear();
+    std::sort(left.begin(), left.end());
+    EXPECT_EQ(left, (std::vector<int>{202, 203, 204, 205, 206, 207, 208, 209}));
+}
+
+TEST(TwoQueueCacheTest, KeyOfFollowsShift) {
+    std::vector<plain_cache::handle> placed;
+    plain_cache c(16, {}, [&](const int &, int &, plain_cache::handle h) {
+        if (h) placed.push_back(h);
+    });
+    for (int i = 0; i < 10; i++) c.put(i, i);
+    ASSERT_EQ(placed.size(), 10u);
+    const auto h = placed[5];
+    EXPECT_EQ(c.live_key(h, 0), 5);
+
+    c.add_to_range(100, 5, 9);
+    EXPECT_EQ(c.live_key(h, 0), 105);
+    EXPECT_EQ(c.live_key(nullptr, 42), 42);
+    EXPECT_EQ(c.get(105), std::optional<int>(5));
+    EXPECT_FALSE(c.exists(5));
+}
+
+// A key as the block cache has it: the file picks the shard, a shift moves the
+// position.
+struct file_pos {
+    int file;
+    int64_t pos;
+    bool operator<(const file_pos &o) const { return file != o.file ? file < o.file : pos < o.pos; }
+    file_pos operator+(int64_t addition) const { return {file, pos + addition}; }
+};
+struct by_file {
+    size_t operator()(const file_pos &key) const { return static_cast<size_t>(key.file); }
+};
+
+TEST(SharedCacheBudgetTest, ShiftMovesOnlyItsShard) {
+    cache::sharded_lru_2q_cache<file_pos, int, std::less<>, by_file> c(128);
+    for (int item = 0; item < 8; item++) {
+        c.put({1, item}, item);
+        c.put({2, item}, item);
+    }
+    c.add_to_range(100, {1, 4}, {1, 7});
+    for (int item = 0; item < 4; item++) EXPECT_TRUE(c.exists({1, item})) << item;
+    for (int item = 4; item < 8; item++) {
+        EXPECT_FALSE(c.exists({1, item})) << item;
+        EXPECT_EQ(c.get({1, item + 100}), std::optional<int>(item));
+    }
+    for (int item = 0; item < 8; item++) EXPECT_TRUE(c.exists({2, item})) << item;
+}
+
+// Files whose hashes collide share a shard, so a shift there has another
+// file's keys above it.
+TEST(SharedCacheBudgetTest, ShiftLeavesFileInSameShardAlone) {
+    cache::sharded_lru_2q_cache<file_pos, int, std::less<>, by_file> c(128);
+    const int neighbour = 1 + 64;
+    for (int item = 0; item < 8; item++) {
+        c.put({1, item}, item);
+        c.put({neighbour, item}, 100 + item);
+    }
+    c.add_to_range(100, {1, 4}, {1, 7});
+    c.add_to_range(-2, {1, 104}, {1, 107});
+    for (int item = 0; item < 4; item++) EXPECT_EQ(c.get({1, item}), std::optional<int>(item)) << item;
+    for (int item = 4; item < 8; item++) EXPECT_EQ(c.get({1, item + 98}), std::optional<int>(item)) << item;
+    for (int item = 0; item < 8; item++) EXPECT_EQ(c.get({neighbour, item}), std::optional<int>(100 + item)) << item;
+    EXPECT_EQ(c.size(), 16u);
+}
+
+TEST(SharedCacheBudgetTest, ShiftAcrossFilesReachesEveryShard) {
+    cache::sharded_lru_2q_cache<file_pos, int, std::less<>, by_file> c(128);
+    for (int item = 0; item < 8; item++) {
+        c.put({1, item}, item);
+        c.put({2, item}, 100 + item);
+    }
+    c.add_to_range(100, {1, 4}, {2, 7});
+    for (int item = 0; item < 4; item++) EXPECT_EQ(c.get({1, item}), std::optional<int>(item)) << item;
+    for (int item = 4; item < 8; item++) EXPECT_EQ(c.get({1, item + 100}), std::optional<int>(item)) << item;
+    for (int item = 0; item < 8; item++) EXPECT_EQ(c.get({2, item + 100}), std::optional<int>(100 + item)) << item;
 }
 
 TEST(SharedCacheBudgetTest, SingleShardCanUseWholeCache) {

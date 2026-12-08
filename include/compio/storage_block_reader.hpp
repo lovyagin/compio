@@ -26,6 +26,15 @@ namespace compio {
 
 class block;
 
+// The block cache is sharded by file identity (tree_key::hash) so concurrent
+// reads of different files hit independent shards instead of serializing on
+// one cache mutex. Position shifts keep the same hash, so entries never
+// migrate shards.
+struct shard_by_hash {
+    size_t operator()(const tree_key &k) const { return static_cast<size_t>(k.hash); }
+};
+using block_cache = cache::sharded_lru_2q_cache<tree_key, std::shared_ptr<block>, tree_key_comparator, shard_by_hash>;
+
 struct context_t {
     FILE *file;
     block_allocator *allocator;
@@ -33,6 +42,9 @@ struct context_t {
     compressor_set *compressors;
     std::mutex *io_mutex;
     compio_checksum_type checksum_type;
+    // Cached blocks read their position from it: a shift moves the keys there
+    // without visiting the blocks.
+    const block_cache *cache = nullptr;
     // Range operations can hold addresses that become stale during cache eviction.
     // Successful write-back records replacements until the operation finishes.
     std::map<tree_key, uint64_t> temporary_index;
@@ -80,7 +92,10 @@ struct context_t {
  */
 class block {
     context_t &context;
+    // While the block is cached its key lives in the cache node at _handle;
+    // _key keeps the hash and receives the position when the block leaves.
     tree_key _key;
+    block_cache::handle _handle = nullptr;
     uint64_t _addr;
     uint64_t _c_size;
     std::unique_ptr<uint8_t[]> _data;
@@ -152,8 +167,10 @@ public:
     /**
      * @brief The compression half of write_back(): no shared state is touched,
      * so blocks may be packed on several threads at once
+     *
+     * @param key The block's key, taken by the caller before packing
      */
-    void pack(storage_block &packed) const;
+    void pack(storage_block &packed, const tree_key &key) const;
 
     /**
      * @brief The rest of write_back(): place a block made by pack() and index it
@@ -218,21 +235,11 @@ public:
     void remove();
 
     /**
-     * @brief Shift the block's key by the specified amount
-     *
-     * Adjusts the block's key by adding the specified value. This is used
-     * when inserting or deleting data that affects the position of subsequent
-     * blocks. The block is marked as modified.
-     *
-     * @param addition The amount to add to the key (can be positive or negative, but not zero)
-     */
-    void shift_key(int64_t addition);
-
-    /**
      * @brief Set a new key for the block
      *
      * Changes the block's key to the specified value. If the new key is different
-     * from the current key, the block is marked as modified.
+     * from the current key, the block is marked as modified. A cached block is
+     * renamed through storage_block_reader::rename_block instead.
      *
      * @param new_key The new key to assign to this block
      */
@@ -241,9 +248,15 @@ public:
     /**
      * @brief Get the block's key
      *
-     * @return Const reference to the tree key identifying this block
+     * @return The tree key identifying this block, with every shift applied
      */
-    const tree_key &key() const;
+    tree_key key() const;
+
+    /**
+     * @brief Called by the cache under its lock: h is the block's node when it
+     * enters the cache, nullptr when it leaves with key as its final key
+     */
+    void placed(const tree_key &key, block_cache::handle h);
 
     /**
      * @brief Get the uncompressed size of the block
@@ -291,17 +304,9 @@ public:
  * - Range operations for key shifting
  */
 class storage_block_reader {
-    // Shard the block cache by file identity (tree_key::hash) so concurrent
-    // reads of different files hit independent shards instead of serializing on
-    // one cache mutex. Position shifts keep the same hash, so entries never
-    // migrate shards.
-    struct shard_by_hash {
-        size_t operator()(const tree_key &k) const { return static_cast<size_t>(k.hash); }
-    };
     // Declared before the cache: blocks unregister from it when destroyed.
     context_t context;
-    cache::sharded_lru_2q_cache<tree_key, std::shared_ptr<block>, tree_key_comparator, shard_by_hash>
-        cache;
+    block_cache cache;
     std::atomic<int> write_error{0};
     std::atomic<bool> flush_failed{false};
     // Compresses the blocks of one write-back on several threads.
@@ -430,8 +435,7 @@ public:
      * Updates all block keys within the specified range by adding the
      * specified offset. This operation affects:
      * - Temporary index entries
-     * - Cached blocks (updates their internal keys)
-     * - Cache internal structure
+     * - Cached blocks, whose keys the cache moves in O(log n)
      *
      * This is typically used when inserting or deleting data that affects
      * the position of subsequent blocks.
