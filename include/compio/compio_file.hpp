@@ -66,6 +66,11 @@ struct compio_archive {
     // Files whose table entry changed since the header was published: the only
     // entries a journal state record has to carry.
     std::unordered_set<std::string> table_dirty;
+    // Counts the exclusive sections, any of which may change the archive. A flush
+    // finds nothing to write while it equals the count of the last publication;
+    // a fresh open differs, so its first flush publishes whatever it found.
+    uint64_t changes = 1;
+    uint64_t published_changes = 0;
     // Between compio_begin_transaction and its commit or abort: no header is published.
     bool in_transaction = false;
     // The journal is being re-executed on open: nothing is logged or published until it is done.

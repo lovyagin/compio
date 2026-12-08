@@ -322,6 +322,9 @@ public:
     /** True while a budgeted compaction has more to move at the next publication. */
     bool compaction_unfinished() const { return compaction_unfinished_; }
 
+    /** True when a publication would release and compact nothing: no freed space waits for one. */
+    bool settled() const;
+
     /**
      * @brief Save allocator state to archive
      * @param archive Target archive
@@ -360,6 +363,8 @@ private:
     free_blocks_manager blocks_manager_; /**< Free blocks manager */
     uint8_t last_fragmentation_;         /**< Last measured fragmentation */
     bool compaction_unfinished_ = false; /**< A budgeted compaction stopped before it was done */
+    uint64_t mutations_ = 0;             /**< Changes to the free space, counted */
+    uint64_t saved_mutations_ = 0;       /**< mutations_ when the state was last saved */
     uint64_t deallocate_count_ = 0;      /**< Counter to throttle maintenance checks */
     std::atomic<int> maintenance_suspended_{0};      /**< Maintenance suspension counter */
     uint64_t fs_block_size_ = 0;         /**< Filesystem block size, read on first use */
