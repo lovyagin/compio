@@ -217,6 +217,15 @@ static bool compio_scan_payload(compio_state *state, uint64_t *payload_bytes,
     return ok;
 }
 
+static int compio_sync(void *engine_state) {
+    compio_state *state = static_cast<compio_state *>(engine_state);
+    if (state == nullptr || state->archive == nullptr) {
+        return BENCH_INVALID_ARGUMENT;
+    }
+    compio_flush(state->archive);
+    return BENCH_OK;
+}
+
 static int compio_get_state(void *engine_state, bench_engine_state *out) {
     compio_state *state = static_cast<compio_state *>(engine_state);
     if (state == nullptr || state->archive == nullptr || state->file == nullptr ||
@@ -417,4 +426,5 @@ const bench_engine_ops bench_compio_ops = {
     compio_op,
     compio_rewind,
     compio_get_state,
+    compio_sync,
 };

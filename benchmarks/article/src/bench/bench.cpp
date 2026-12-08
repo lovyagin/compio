@@ -243,15 +243,26 @@ int bench_archive_get_state(bench_archive *archive, bench_archive_state *state) 
     std::memset(state, 0, sizeof(*state));
 
     /*
-     * Sample the timer after get_state(). For write batches this includes the
-     * engine's final flush, which is part of the measured work.
+     * The engine's final flush is part of the measured work; metric scans are
+     * not. Engines with sync() flush there and the timer is sampled before
+     * get_state(); for the others it is sampled after get_state().
      */
+    int rc = BENCH_OK;
+    if (archive->ops->sync != nullptr) {
+        rc = archive->ops->sync(archive->engine_state);
+        if (rc != BENCH_OK) {
+            return rc;
+        }
+    }
+    auto now = std::chrono::steady_clock::now();
     bench_engine_state engine_state{};
-    int rc = archive->ops->get_state(archive->engine_state, &engine_state);
+    rc = archive->ops->get_state(archive->engine_state, &engine_state);
     if (rc != BENCH_OK) {
         return rc;
     }
-    const auto now = std::chrono::steady_clock::now();
+    if (archive->ops->sync == nullptr) {
+        now = std::chrono::steady_clock::now();
+    }
 
     state->io_read_bytes = archive->io_read_bytes;
     state->io_written_bytes = archive->io_written_bytes;

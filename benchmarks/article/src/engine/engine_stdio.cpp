@@ -391,4 +391,5 @@ const bench_engine_ops bench_stdio_ops = {
     stdio_op,
     stdio_rewind,
     stdio_get_state,
+    nullptr,
 };
