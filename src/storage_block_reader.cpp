@@ -9,7 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <cinttypes>
-#include <algorithm>
+#include <memory>
 #include <vector>
 
 #include "compio/debug_print.hpp"
@@ -512,13 +512,13 @@ public:
         if (addr == UINT64_MAX) return false;
         const uint64_t disk_size = STORAGE_BLOCK_METASIZE + packed.size;
         bool ok = true;
-        if (!pending.empty() && (addr != start + bytes.size() || bytes.size() + disk_size > max_run_bytes)) {
+        if (!pending.empty() && (addr != start + used || used + disk_size > max_run_bytes)) {
             ok = finish();
         }
         if (pending.empty()) start = addr;
-        const size_t at = bytes.size();
-        bytes.resize(at + disk_size);
-        packed.pack_to(bytes.data() + at);
+        reserve(used + disk_size);
+        packed.pack_to(bytes.get() + used);
+        used += disk_size;
         pending.push_back({b, addr, packed.size, packed.codec});
         return ok;
     }
@@ -544,7 +544,7 @@ public:
             }
         }
         pending.clear();
-        bytes.clear();
+        used = 0;
         if (error) errno = error;
         return error == 0;
     }
@@ -563,15 +563,27 @@ private:
         FILE *file = context.file;
         clearerr(file);
         if (fseek64(file, start, SEEK_SET) != 0) return false;
-        if (fwrite(bytes.data(), 1, bytes.size(), file) != bytes.size() || ferror(file)) {
+        if (fwrite(bytes.get(), 1, used, file) != used || ferror(file)) {
             if (!errno) errno = EIO;
             return false;
         }
         return fflush(file) == 0;
     }
 
+    // Grown without zero fill: pack_to writes every byte.
+    void reserve(size_t size) {
+        if (size <= capacity) return;
+        const size_t grown = std::max(size, std::min(2 * capacity, max_run_bytes));
+        std::unique_ptr<uint8_t[]> next(new uint8_t[grown]);
+        if (used) std::memcpy(next.get(), bytes.get(), used);
+        bytes = std::move(next);
+        capacity = grown;
+    }
+
     context_t &context;
-    std::vector<uint8_t> bytes;
+    std::unique_ptr<uint8_t[]> bytes;
+    size_t capacity = 0;
+    size_t used = 0;
     std::vector<placed> pending;
     uint64_t start = 0;
 };
