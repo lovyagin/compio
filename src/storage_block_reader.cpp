@@ -9,7 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <cinttypes>
-#include <algorithm>
+#include <memory>
 #include <vector>
 
 #include "compio/debug_print.hpp"
@@ -164,17 +164,18 @@ void block::pack(storage_block &b, const tree_key &key) const {
     }
 }
 
-bool block::store(storage_block &b) {
+uint64_t block::place(const storage_block &b) {
 #ifdef COMPIO_BENCHMARK_COMPRESSION_BYTES
     if (b.codec != storage_block::codec_stored) bm_n_compressed_bytes += _size;
 #endif
-    const tree_key key = this->key();
-    const uint64_t disk_size = STORAGE_BLOCK_METASIZE + b.size;
-    const uint64_t new_addr = context.allocator->allocate(disk_size);
-    if (new_addr == UINT64_MAX) {
-        if (!errno) errno = ENOSPC;
-        return false;
-    }
+    const uint64_t addr = context.allocator->allocate(STORAGE_BLOCK_METASIZE + b.size);
+    if (addr == UINT64_MAX && !errno) errno = ENOSPC;
+    return addr;
+}
+
+bool block::store(storage_block &b) {
+    const uint64_t new_addr = place(b);
+    if (new_addr == UINT64_MAX) return false;
 
     bool written;
     if (context.io_mutex) {
@@ -183,13 +184,23 @@ bool block::store(storage_block &b) {
     } else {
         written = b.write_to(context.file, new_addr);
     }
+    if (!written) {
+        const int error = errno ? errno : EIO;
+        context.allocator->deallocate(new_addr, STORAGE_BLOCK_METASIZE + b.size, false);
+        errno = error;
+        return false;
+    }
+    return index_at(new_addr, b.size, b.codec);
+}
 
-    const bool updated = written && (tl_maintenance_mode
+bool block::index_at(uint64_t new_addr, uint64_t c_size, uint32_t codec) {
+    const tree_key key = this->key();
+    const bool updated = tl_maintenance_mode
         ? context.index->_update_impl(key, {new_addr, _size})
-        : context.index->update(key, {new_addr, _size}));
+        : context.index->update(key, {new_addr, _size});
     if (!updated) {
         const int error = errno ? errno : EIO;
-        context.allocator->deallocate(new_addr, disk_size, false);
+        context.allocator->deallocate(new_addr, STORAGE_BLOCK_METASIZE + c_size, false);
         errno = error;
         return false;
     }
@@ -207,8 +218,8 @@ bool block::store(storage_block &b) {
     }
 
     _addr = new_addr;
-    _c_size = b.size;
-    _codec = b.codec;
+    _c_size = c_size;
+    _codec = codec;
     _is_modified = false;
     context.clear_dirty(this);
     return true;
@@ -488,6 +499,97 @@ bool storage_block_reader::clear_cache() {
     return true;
 }
 
+namespace {
+
+// Blocks placed one after another go out in one write: the stream is unbuffered,
+// so writing them one by one costs a seek and a write system call per block.
+class run_writer {
+public:
+    explicit run_writer(context_t &context) : context(context) {}
+
+    bool add(block *b, storage_block &packed) {
+        const uint64_t addr = b->place(packed);
+        if (addr == UINT64_MAX) return false;
+        const uint64_t disk_size = STORAGE_BLOCK_METASIZE + packed.size;
+        bool ok = true;
+        if (!pending.empty() && (addr != start + used || used + disk_size > max_run_bytes)) {
+            ok = finish();
+        }
+        if (pending.empty()) start = addr;
+        reserve(used + disk_size);
+        packed.pack_to(bytes.get() + used);
+        used += disk_size;
+        pending.push_back({b, addr, packed.size, packed.codec});
+        return ok;
+    }
+
+    bool finish() {
+        if (pending.empty()) return true;
+        bool written;
+        if (context.io_mutex) {
+            std::lock_guard<std::mutex> lock(*context.io_mutex);
+            written = write_run();
+        } else {
+            written = write_run();
+        }
+        int error = 0;
+        if (!written) {
+            error = errno ? errno : EIO;
+            for (const placed &p : pending) {
+                context.allocator->deallocate(p.addr, STORAGE_BLOCK_METASIZE + p.c_size, false);
+            }
+        } else {
+            for (const placed &p : pending) {
+                if (!p.b->index_at(p.addr, p.c_size, p.codec) && !error) error = errno ? errno : EIO;
+            }
+        }
+        pending.clear();
+        used = 0;
+        if (error) errno = error;
+        return error == 0;
+    }
+
+private:
+    static constexpr size_t max_run_bytes = 1 << 20;
+
+    struct placed {
+        block *b;
+        uint64_t addr;
+        uint64_t c_size;
+        uint32_t codec;
+    };
+
+    bool write_run() {
+        FILE *file = context.file;
+        clearerr(file);
+        if (fseek64(file, start, SEEK_SET) != 0) return false;
+        if (fwrite(bytes.get(), 1, used, file) != used || ferror(file)) {
+            if (!errno) errno = EIO;
+            return false;
+        }
+        return fflush(file) == 0;
+    }
+
+    // Grown without zero fill: pack_to writes every byte.
+    void reserve(size_t size) {
+        if (size <= capacity) return;
+        const size_t grown = std::max(size, std::min(2 * capacity, max_run_bytes));
+        std::unique_ptr<uint8_t[]> next(new uint8_t[grown]);
+        if (used) std::memcpy(next.get(), bytes.get(), used);
+        bytes = std::move(next);
+        capacity = grown;
+    }
+
+    context_t &context;
+    std::unique_ptr<uint8_t[]> bytes;
+    size_t capacity = 0;
+    size_t used = 0;
+    std::vector<placed> pending;
+    uint64_t start = 0;
+};
+
+} // namespace
+
 bool storage_block_reader::flush_cache() {
     int error = write_error.exchange(0);
     std::vector<block *> dirty;
@@ -507,32 +609,34 @@ bool storage_block_reader::flush_cache() {
     const uint32_t codec = context.compressors->active()->compression_type;
     const bool parallel = packers.threads() > 1 && codec != COMPIO_COMPRESS_DUMMY && codec < COMPIO_COMPRESS_CUSTOM;
     const size_t group = parallel ? 8 * static_cast<size_t>(packers.threads()) : 1;
+    run_writer run(context);
+    auto store = [&](block *b, storage_block &packed) {
+        bool ok;
+        if (!b->is_valid()) {
+            errno = EIO;
+            ok = false;
+        } else {
+            ok = !b->needs_write_back() || run.add(b, packed);
+        }
+        if (!ok && !error) error = errno ? errno : EIO;
+    };
     std::vector<storage_block> packed;
     for (size_t first = 0; first < blocks.size(); first += group) {
         const size_t count = std::min(group, blocks.size() - first);
-        if (count == 1 || !parallel) {
-            block *b = blocks[first].b;
-            if (!b->write_back() && !error) error = errno ? errno : EIO;
-            continue;
-        }
         packed.clear();
         packed.resize(count);
-        packers.run(count, [&](size_t i) {
-            const write_back_item &item = blocks[first + i];
-            if (item.b->needs_write_back()) item.b->pack(packed[i], item.key);
-        });
-        for (size_t i = 0; i < count; ++i) {
-            block *b = blocks[first + i].b;
-            bool ok;
-            if (!b->is_valid()) {
-                errno = EIO;
-                ok = false;
-            } else {
-                ok = !b->needs_write_back() || b->store(packed[i]);
-            }
-            if (!ok && !error) error = errno ? errno : EIO;
+        if (count == 1 || !parallel) {
+            const write_back_item &item = blocks[first];
+            if (item.b->needs_write_back()) item.b->pack(packed[0], item.key);
+        } else {
+            packers.run(count, [&](size_t i) {
+                const write_back_item &item = blocks[first + i];
+                if (item.b->needs_write_back()) item.b->pack(packed[i], item.key);
+            });
         }
+        for (size_t i = 0; i < count; ++i) store(blocks[first + i].b, packed[i]);
     }
+    if (!run.finish() && !error) error = errno ? errno : EIO;
     flush_failed.store(error != 0);
     if (error) {
         errno = error;

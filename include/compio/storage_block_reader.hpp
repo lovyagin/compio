@@ -180,6 +180,15 @@ public:
      */
     bool store(storage_block &packed);
 
+    /** @brief Allocate file space for a block made by pack(); UINT64_MAX on failure */
+    uint64_t place(const storage_block &packed);
+
+    /**
+     * @brief Index the block at an address from place() once its bytes are written;
+     * on failure the address is released
+     */
+    bool index_at(uint64_t addr, uint64_t c_size, uint32_t codec);
+
     /**
      * @brief Get read-only access to block data
      *

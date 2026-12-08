@@ -646,25 +646,20 @@ bool storage_block::read_from(const uint8_t *bytes, uint64_t addr) {
     return true;
 }
 
-bool storage_block::write_to(FILE *file, uint64_t addr) const {
-    DEBUG_PRINT("[W][storage_block]addr=%" PRIu64 ";size=%" PRIu64 "\n", addr, STORAGE_BLOCK_METASIZE + size);
-    assert(addr != 0);
+void storage_block::pack_to(uint8_t *out) {
     assert(size > 0);
     assert(original_size > 0);
     assert(is_compressed() || size == original_size);
 
-    // Calculate checksum before writing (non-const, so we cast)
-    const_cast<storage_block*>(this)->calculate_checksum();
+    calculate_checksum();
 
-    uint8_t meta_buffer[STORAGE_BLOCK_METASIZE];
     size_t meta_idx = 0;
-
-    auto push_u8 = [&](uint8_t v) { meta_buffer[meta_idx++] = v; };
+    auto push_u8 = [&](uint8_t v) { out[meta_idx++] = v; };
     auto push_u32 = [&](uint32_t v) {
-        for(int i=0; i<4; ++i) meta_buffer[meta_idx++] = static_cast<uint8_t>(v >> (i*8));
+        for(int i=0; i<4; ++i) out[meta_idx++] = static_cast<uint8_t>(v >> (i*8));
     };
     auto push_u64 = [&](uint64_t v) {
-        for(int i=0; i<8; ++i) meta_buffer[meta_idx++] = static_cast<uint8_t>(v >> (i*8));
+        for(int i=0; i<8; ++i) out[meta_idx++] = static_cast<uint8_t>(v >> (i*8));
     };
 
     push_u8(checksum_type == COMPIO_CHECKSUM_CRC32C ? storage_block::signature_crc32c : storage_block::signature);
@@ -677,11 +672,21 @@ bool storage_block::write_to(FILE *file, uint64_t addr) const {
     push_u32(data_checksum);
 
     assert(meta_idx == STORAGE_BLOCK_METASIZE);
+    if (data) std::memcpy(out + STORAGE_BLOCK_METASIZE, data.get(), size);
+}
+
+bool storage_block::write_to(FILE *file, uint64_t addr) const {
+    DEBUG_PRINT("[W][storage_block]addr=%" PRIu64 ";size=%" PRIu64 "\n", addr, STORAGE_BLOCK_METASIZE + size);
+    assert(addr != 0);
+
+    // The stream is unbuffered: every fwrite is a system call.
+    std::vector<uint8_t> bytes(STORAGE_BLOCK_METASIZE + size);
+    // The checksum is computed here, so the bytes are built on a mutable block.
+    const_cast<storage_block *>(this)->pack_to(bytes.data());
 
     clearerr(file);
     if (fseek64(file, addr, SEEK_SET) != 0) return false;
-    if (fwrite(meta_buffer, 1, STORAGE_BLOCK_METASIZE, file) != STORAGE_BLOCK_METASIZE ||
-        (size > 0 && data && fwrite(data.get(), 1, size, file) != size) || ferror(file)) {
+    if (fwrite(bytes.data(), 1, bytes.size(), file) != bytes.size() || ferror(file)) {
         if (!errno) errno = EIO;
         return false;
     }
