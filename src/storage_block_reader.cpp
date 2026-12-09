@@ -355,6 +355,11 @@ std::shared_ptr<block> storage_block_reader::read_block(uint64_t addr, tree_key 
     return b;
 }
 
+bool storage_block_reader::decodes_in_parallel() const {
+    const uint32_t active = context.compressors->active()->compression_type;
+    return coders.threads() > 1 && active != COMPIO_COMPRESS_DUMMY && active < COMPIO_COMPRESS_CUSTOM;
+}
+
 // Time to decompress a block, in bytes of LZ4 output: LZ4 decompresses several
 // times faster than zstd, and zstd faster than zlib and brotli.
 static uint64_t decode_cost(uint32_t codec, uint64_t size) {
@@ -366,8 +371,10 @@ static uint64_t decode_cost(uint32_t codec, uint64_t size) {
     }
 }
 
-// Below this a window decompresses faster on one thread than waking the workers takes.
+// Below this a window decompresses faster on one thread than waking the workers
+// takes, and a block below the second costs less to decompress than to hand over.
 static constexpr uint64_t min_parallel_decode_cost = 128 * 1024;
+static constexpr uint64_t min_parallel_block_cost = 8 * 1024;
 
 std::shared_ptr<block> storage_block_reader::read_block_ahead(tree_key key, tree_val val, const tree_key *next_keys,
                                                             const tree_val *next_vals, size_t count,
@@ -383,8 +390,7 @@ std::shared_ptr<block> storage_block_reader::read_block_ahead(tree_key key, tree
     count = std::min(count, max_blocks / 2);
     // Each worker gets a share of the window to decompress. The blocks of a file
     // are mostly stored with the codec now in use, so that one decides.
-    const uint32_t active = context.compressors->active()->compression_type;
-    if (active != COMPIO_COMPRESS_DUMMY && active < COMPIO_COMPRESS_CUSTOM) max_window *= std::min(coders.threads(), 8u);
+    if (decodes_in_parallel()) max_window *= std::min(coders.threads(), 8u);
     uint64_t window = STORAGE_BLOCK_METASIZE + val.size;
     uint64_t prev = addr;
     uint64_t prev_bound = window;
@@ -461,7 +467,7 @@ std::shared_ptr<block> storage_block_reader::read_block_ahead(tree_key key, tree
         auto b = std::make_shared<block>(context, item.key, item.addr, stored);
         if (b->is_valid()) item.b = std::move(b);
     };
-    if (built_in && cost >= min_parallel_decode_cost) {
+    if (built_in && cost >= std::max(min_parallel_decode_cost, items.size() * min_parallel_block_cost)) {
         coders.try_run(items.size(), decode);
     } else {
         for (size_t i = 0; i < items.size(); ++i) decode(i);

@@ -365,6 +365,9 @@ public:
      */
     std::shared_ptr<block> read_block(uint64_t addr, tree_key key);
 
+    /** @brief Whether a read-ahead window is decompressed on several threads */
+    bool decodes_in_parallel() const;
+
     /**
      * @brief Read a block together with the blocks stored right after it, in one read
      *

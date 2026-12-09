@@ -154,6 +154,44 @@ TEST_P(ParallelCompressionTest, DamagedBlockInsideTheWindowStopsTheRead) {
     compio_close_archive(archive);
 }
 
+// A window that reaches past the leaf takes its entries from the index; a block
+// that another handle rewrites ahead of the reader comes back with its new data.
+TEST_P(ParallelCompressionTest, ReadSeesBlocksRewrittenAheadOfIt) {
+    const auto data = mixed(2 << 20, 5);
+    config.b_tree_degree = 3;
+    config.cache_size__blocks = 256;
+    config.compression_threads = 4;
+    compio_archive *archive = compio_open_archive(fn, "w+", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *writer = compio_open_file("f", archive);
+    ASSERT_NE(writer, nullptr);
+    ASSERT_EQ(compio_write(data.data(), data.size(), writer), data.size());
+    compio_flush(archive);
+    compio_file *reader = compio_open_file("f", archive);
+    ASSERT_NE(reader, nullptr);
+
+    auto expected = data;
+    std::vector<uint8_t> back(data.size());
+    size_t got = 0;
+    unsigned seed = 100;
+    while (got < back.size()) {
+        const size_t n = std::min<size_t>(8192, back.size() - got);
+        ASSERT_EQ(compio_read(back.data() + got, n, reader), n);
+        got += n;
+        if (got % 65536 == 0 && got + 200000 < data.size()) {
+            const auto patch = mixed(4096, seed++);
+            const size_t at = got + 150000;
+            ASSERT_EQ(compio_seek(writer, static_cast<int64_t>(at), COMPIO_SEEK_SET), 0);
+            ASSERT_EQ(compio_write(patch.data(), patch.size(), writer), patch.size());
+            std::copy(patch.begin(), patch.end(), expected.begin() + static_cast<std::ptrdiff_t>(at));
+        }
+    }
+    EXPECT_TRUE(back == expected);
+    compio_close_file(reader);
+    compio_close_file(writer);
+    ASSERT_EQ(compio_close_archive(archive), 0);
+}
+
 INSTANTIATE_TEST_SUITE_P(Compressors, ParallelCompressionTest,
                          ::testing::Values(COMPIO_COMPRESS_LZ4, COMPIO_COMPRESS_ZSTD, COMPIO_COMPRESS_ZLIB,
                                            COMPIO_COMPRESS_BROTLI),
