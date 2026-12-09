@@ -277,6 +277,9 @@ struct storage_block : public infile_object {
     /** @brief Bytes the block takes in the file, from its first STORAGE_BLOCK_METASIZE bytes */
     static uint64_t stored_size(const uint8_t *meta);
 
+    /** @brief Codec of the block, from its first STORAGE_BLOCK_METASIZE bytes */
+    static uint32_t stored_codec(const uint8_t *meta);
+
     /**
      * @brief Calculate and store SHA-256 checksum of the data
      */

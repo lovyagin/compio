@@ -1,12 +1,18 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "compio.h"
+#include "compio/compio_file.hpp"
+#include "compio/detail/work_pool.hpp"
+#include "compio/file.hpp"
+#include "compio/utils.hpp"
 #include "test_util.hpp"
 
 namespace {
@@ -71,6 +77,82 @@ TEST_P(ParallelCompressionTest, ParallelWritesReadSequentially) {
     compio_close_archive(archive);
 }
 
+// A sequential read decompresses the blocks it reads ahead on several threads.
+TEST_P(ParallelCompressionTest, SerialWritesReadInParallel) {
+    const auto data = mixed(3 << 20, 3);
+    config.compression_threads = 1;
+    compio_archive *archive = compio_open_archive(fn, "w+", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("f", archive);
+    ASSERT_NE(file, nullptr);
+    ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
+    compio_close_file(file);
+    ASSERT_EQ(compio_close_archive(archive), 0);
+
+    config.compression_threads = 4;
+    archive = compio_open_archive(fn, "r", &config);
+    ASSERT_NE(archive, nullptr);
+    file = compio_open_file("f", archive);
+    ASSERT_NE(file, nullptr);
+    std::vector<uint8_t> back(data.size());
+    for (size_t pos = 0; pos < back.size(); pos += 5000) {
+        const size_t n = std::min<size_t>(5000, back.size() - pos);
+        ASSERT_EQ(compio_read(back.data() + pos, n, file), n);
+    }
+    EXPECT_TRUE(back == data);
+    compio_close_file(file);
+    compio_close_archive(archive);
+}
+
+// A damaged block in the middle of a read-ahead window ends the read there: the
+// blocks before it come back intact and nothing of it or after it does.
+TEST_P(ParallelCompressionTest, DamagedBlockInsideTheWindowStopsTheRead) {
+    const auto data = mixed(1 << 20, 4);
+    config.compression_threads = 1;
+    compio_archive *archive = compio_open_archive(fn, "w+", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("f", archive);
+    ASSERT_NE(file, nullptr);
+    ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
+    compio_close_file(file);
+    ASSERT_EQ(compio_close_archive(archive), 0);
+
+    archive = compio_open_archive(fn, "r", &config);
+    ASSERT_NE(archive, nullptr);
+    file = compio_open_file("f", archive);
+    ASSERT_NE(file, nullptr);
+    const auto range = archive->index->get_range({file->hash, 0}, {file->hash, UINT64_MAX});
+    ASSERT_TRUE(range && range->size() > 12);
+    const uint64_t damaged_pos = (*range)[10].first.pos;
+    const uint64_t damaged_addr = (*range)[10].second.addr + STORAGE_BLOCK_METASIZE + 1;
+    compio_close_file(file);
+    ASSERT_EQ(compio_close_archive(archive), 0);
+
+    FILE *f = fopen(fn, "rb+");
+    ASSERT_NE(f, nullptr);
+    uint8_t byte = 0;
+    ASSERT_EQ(compio::fseek64(f, static_cast<int64_t>(damaged_addr), SEEK_SET), 0);
+    ASSERT_EQ(fread(&byte, 1, 1, f), 1u);
+    byte ^= 0xFF;
+    ASSERT_EQ(compio::fseek64(f, static_cast<int64_t>(damaged_addr), SEEK_SET), 0);
+    ASSERT_EQ(fwrite(&byte, 1, 1, f), 1u);
+    fclose(f);
+
+    config.compression_threads = 4;
+    archive = compio_open_archive(fn, "r", &config);
+    ASSERT_NE(archive, nullptr);
+    file = compio_open_file("f", archive);
+    ASSERT_NE(file, nullptr);
+    std::vector<uint8_t> back(data.size());
+    size_t got = 0;
+    for (size_t n; got < back.size() && (n = compio_read(back.data() + got, 4096, file)) > 0;) got += n;
+    EXPECT_LE(got, damaged_pos);
+    EXPECT_GT(got, 0u);
+    EXPECT_TRUE(std::equal(back.begin(), back.begin() + static_cast<std::ptrdiff_t>(got), data.begin()));
+    compio_close_file(file);
+    compio_close_archive(archive);
+}
+
 INSTANTIATE_TEST_SUITE_P(Compressors, ParallelCompressionTest,
                          ::testing::Values(COMPIO_COMPRESS_LZ4, COMPIO_COMPRESS_ZSTD, COMPIO_COMPRESS_ZLIB,
                                            COMPIO_COMPRESS_BROTLI),
@@ -102,6 +184,27 @@ TEST(ParallelCompressionConfig, ModifiedBlocksAreWrittenOutByAQuarterOfTheCache)
     compio_close_file(file);
     compio_close_archive(archive);
     std::remove(fn);
+}
+
+// A loop that finds the workers taken by another runs whole on its own thread.
+TEST(WorkPool, TryRunOnBusyPoolRunsOnTheCallingThread) {
+    compio::detail::work_pool pool(4);
+    std::atomic<bool> release{false};
+    std::atomic<bool> started{false};
+    std::thread holder([&] {
+        pool.run(2, [&](size_t) {
+            started = true;
+            while (!release) std::this_thread::yield();
+        });
+    });
+    while (!started) std::this_thread::yield();
+
+    const std::thread::id self = std::this_thread::get_id();
+    std::vector<std::thread::id> ran(16);
+    pool.try_run(ran.size(), [&](size_t i) { ran[i] = std::this_thread::get_id(); });
+    release = true;
+    holder.join();
+    for (const auto &id : ran) EXPECT_EQ(id, self);
 }
 
 TEST(ParallelCompressionConfig, NegativeThreadCountIsRejected) {

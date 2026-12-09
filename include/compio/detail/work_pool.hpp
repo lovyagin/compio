@@ -1,11 +1,13 @@
 #ifndef COMPIO_DETAIL_WORK_POOL_HPP_
 #define COMPIO_DETAIL_WORK_POOL_HPP_
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -38,40 +40,79 @@ public:
             return;
         }
         std::lock_guard<std::mutex> serial(run_mutex_);
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (workers_.empty()) {
-                for (unsigned i = 1; i < threads_; ++i) workers_.emplace_back([this] { work(); });
-            }
-            body_ = &body;
-            count_ = count;
-            next_.store(0);
-            busy_ = static_cast<unsigned>(workers_.size());
-            ++generation_;
+        dispatch(count, body);
+    }
+
+    // As run, but a loop that finds the workers busy runs on the calling thread
+    // instead of waiting for them.
+    void try_run(size_t count, const std::function<void(size_t)> &body) {
+        std::unique_lock<std::mutex> serial(run_mutex_, std::defer_lock);
+        if (threads_ == 1 || count < 2 || !serial.try_lock()) {
+            for (size_t i = 0; i < count; ++i) body(i);
+            return;
         }
-        start_.notify_all();
-        take(body, count);
-        std::unique_lock<std::mutex> lock(mutex_);
-        done_.wait(lock, [this] { return busy_ == 0; });
-        body_ = nullptr;
+        dispatch(count, body);
     }
 
 private:
+    // One loop. It ends when its iterations are done, not when every worker has
+    // looked in: a worker that wakes later finds no iteration left, and the
+    // shared pointer it holds keeps the loop alive until it leaves.
+    struct loop {
+        const std::function<void(size_t)> *body;
+        size_t count;
+        std::atomic<size_t> next{0};
+        std::atomic<size_t> done{0};
+    };
+
     const unsigned threads_;
     std::vector<std::thread> workers_;
     std::mutex run_mutex_;
     std::mutex mutex_;
     std::condition_variable start_;
     std::condition_variable done_;
-    const std::function<void(size_t)> *body_ = nullptr;
-    size_t count_ = 0;
-    std::atomic<size_t> next_{0};
-    unsigned busy_ = 0;
+    std::shared_ptr<loop> current_;
     uint64_t generation_ = 0;
     bool stop_ = false;
 
-    void take(const std::function<void(size_t)> &body, size_t count) {
-        for (size_t i = next_.fetch_add(1); i < count; i = next_.fetch_add(1)) body(i);
+    void dispatch(size_t count, const std::function<void(size_t)> &body) {
+        auto l = std::make_shared<loop>();
+        l->body = &body;
+        l->count = count;
+        // The calling thread takes a share too, so a short loop wakes fewer workers.
+        const size_t wake = std::min<size_t>(threads_ - 1, count - 1);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (workers_.empty()) {
+                for (unsigned i = 1; i < threads_; ++i) workers_.emplace_back([this] { work(); });
+            }
+            current_ = l;
+            ++generation_;
+        }
+        if (wake == workers_.size()) {
+            start_.notify_all();
+        } else {
+            for (size_t i = 0; i < wake; ++i) start_.notify_one();
+        }
+        take(*l);
+        if (l->done.load(std::memory_order_acquire) != count) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            done_.wait(lock, [&] { return l->done.load(std::memory_order_acquire) == count; });
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (current_ == l) current_.reset();
+    }
+
+    void take(loop &l) {
+        size_t finished = 0;
+        for (size_t i = l.next.fetch_add(1); i < l.count; i = l.next.fetch_add(1)) {
+            (*l.body)(i);
+            ++finished;
+        }
+        if (finished && l.done.fetch_add(finished, std::memory_order_acq_rel) + finished == l.count) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            done_.notify_all();
+        }
     }
 
     void work() {
@@ -81,12 +122,11 @@ private:
             start_.wait(lock, [&] { return stop_ || generation_ != seen; });
             if (stop_) return;
             seen = generation_;
-            const auto *body = body_;
-            const size_t count = count_;
+            std::shared_ptr<loop> l = current_;
             lock.unlock();
-            take(*body, count);
+            if (l) take(*l);
+            l.reset();
             lock.lock();
-            if (--busy_ == 0) done_.notify_one();
         }
     }
 };

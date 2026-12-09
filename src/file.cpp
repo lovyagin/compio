@@ -609,6 +609,12 @@ uint64_t storage_block::stored_size(const uint8_t *meta) {
     return STORAGE_BLOCK_METASIZE + v;
 }
 
+uint32_t storage_block::stored_codec(const uint8_t *meta) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) v |= static_cast<uint32_t>(meta[1 + i]) << (i * 8);
+    return v;
+}
+
 bool storage_block::read_from(FILE *file, uint64_t addr) {
     DEBUG_PRINT("[R][storage_block]addr=%" PRIu64 "\n", addr);
     assert(addr != 0);

@@ -321,8 +321,9 @@ class storage_block_reader {
     block_cache cache;
     std::atomic<int> write_error{0};
     std::atomic<bool> flush_failed{false};
-    // Compresses the blocks of one write-back on several threads.
-    detail::work_pool packers;
+    // Compresses the blocks of one write-back, and decompresses the blocks of one
+    // read-ahead window, on several threads.
+    detail::work_pool coders;
     const size_t max_blocks;
 
     bool prepare_eviction(const std::shared_ptr<block> &b);
