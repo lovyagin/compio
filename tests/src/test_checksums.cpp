@@ -113,7 +113,7 @@ TEST(Crc32cTest, MatchesBitwiseAcrossLanesAndAlignment) {
     std::mt19937 rng(7);
     std::vector<uint8_t> buf(3 * 8192 * 2 + 64);
     for (auto &b : buf) b = static_cast<uint8_t>(rng());
-    for (size_t size : std::initializer_list<size_t>{0, 1, 7, 8, 255, 767, 768, 769, 16384 + 16, 24575, 24576, 24577, 3 * 8192 * 2 + 3}) {
+    for (size_t size : std::initializer_list<size_t>{0, 1, 7, 8, 255, 256, 257, 319, 320, 383, 511, 512, 767, 768, 769, 4096, 4159, 16384 + 16, 24575, 24576, 24577, 3 * 8192 * 2 + 3}) {
         for (size_t offset = 0; offset < 8; ++offset) {
             if (offset + size > buf.size()) continue;
             EXPECT_EQ(compio::crc32c(buf.data() + offset, size), crc32c_bitwise(buf.data() + offset, size))
