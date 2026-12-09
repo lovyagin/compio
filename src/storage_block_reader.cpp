@@ -23,8 +23,8 @@ long long bm_n_blocks = 0;
 #endif
 
 #ifdef COMPIO_BENCHMARK_COMPRESSION_BYTES
-long long bm_n_compressed_bytes = 0;
-long long bm_n_decompressed_bytes = 0;
+std::atomic<long long> bm_n_compressed_bytes{0};
+std::atomic<long long> bm_n_decompressed_bytes{0};
 #endif
 
 block::block(context_t &context, const tree_key &key, uint64_t addr)
@@ -296,7 +296,7 @@ storage_block_reader::storage_block_reader(FILE *file, block_allocator *allocato
       cache(max_size, shard_by_hash{},
             [this](const std::shared_ptr<block> &b) { return prepare_eviction(b); },
             [](const tree_key &key, std::shared_ptr<block> &b, block_cache::handle h) { b->placed(key, h); }),
-      packers(compression_threads),
+      coders(compression_threads),
       max_blocks(max_size > 0 ? static_cast<size_t>(max_size) : 0) {
     context.cache = &cache;
 }
@@ -355,6 +355,28 @@ std::shared_ptr<block> storage_block_reader::read_block(uint64_t addr, tree_key 
     return b;
 }
 
+bool storage_block_reader::decodes_in_parallel() const {
+    const uint32_t active = context.compressors->active()->compression_type;
+    return coders.threads() > 1 && active != COMPIO_COMPRESS_DUMMY && active < COMPIO_COMPRESS_CUSTOM;
+}
+
+// Time to decompress a block, in bytes of LZ4 output: LZ4 decompresses several
+// times faster than zstd, and zstd faster than zlib and brotli.
+static uint64_t decode_cost(uint32_t codec, uint64_t size) {
+    switch (codec) {
+    case storage_block::codec_stored:
+    case COMPIO_COMPRESS_DUMMY: return 0;
+    case COMPIO_COMPRESS_LZ4: return size;
+    case COMPIO_COMPRESS_ZSTD: return 4 * size;
+    default: return 8 * size;
+    }
+}
+
+// Below this a window decompresses faster on one thread than waking the workers
+// takes, and a block below the second costs less to decompress than to hand over.
+static constexpr uint64_t min_parallel_decode_cost = 128 * 1024;
+static constexpr uint64_t min_parallel_block_cost = 8 * 1024;
+
 std::shared_ptr<block> storage_block_reader::read_block_ahead(tree_key key, tree_val val, const tree_key *next_keys,
                                                             const tree_val *next_vals, size_t count,
                                                             uint64_t until_pos, size_t max_window,
@@ -367,6 +389,9 @@ std::shared_ptr<block> storage_block_reader::read_block_ahead(tree_key key, tree
     // which bound the stored ones, so a block further away than that is not adjacent.
     // More blocks would push out the ones read ahead before they are read.
     count = std::min(count, max_blocks / 2);
+    // Each worker gets a share of the window to decompress. The blocks of a file
+    // are mostly stored with the codec now in use, so that one decides.
+    if (decodes_in_parallel()) max_window *= std::min(coders.threads(), 8u);
     uint64_t window = STORAGE_BLOCK_METASIZE + val.size;
     uint64_t prev = addr;
     uint64_t prev_bound = window;
@@ -411,24 +436,57 @@ std::shared_ptr<block> storage_block_reader::read_block_ahead(tree_key key, tree
 
     const uint8_t *first = stored_at(addr);
     if (!first) return read_block(addr, key);
-    storage_block stored;
-    if (!stored.read_from(first, addr)) return nullptr;
-    auto b = std::make_shared<block>(context, key, addr, stored);
-    if (!b->is_valid()) return nullptr;
-    cache.put(key, b);
 
+    // The window is parsed here and its blocks decompressed together: on the workers
+    // when there is more work than waking them costs and all blocks have built-in
+    // codecs, as an external codec is called from one thread.
+    struct window_block {
+        tree_key key;
+        uint64_t addr;
+        const uint8_t *bytes;
+        std::shared_ptr<block> b;
+    };
+    std::vector<window_block> items;
+    items.reserve(ahead + 1);
+    items.push_back({key, addr, first, nullptr});
+    const uint32_t first_codec = storage_block::stored_codec(first);
+    uint64_t cost = decode_cost(first_codec, val.size);
+    bool built_in = first_codec < COMPIO_COMPRESS_CUSTOM;
     for (size_t i = 0; i < ahead; ++i) {
         const uint8_t *p = stored_at(next_vals[i].addr);
         if (!p) break;
         if (cache.exists(next_keys[i])) continue;
-        storage_block next;
-        if (!next.read_from(p, next_vals[i].addr)) break;
-        auto nb = std::make_shared<block>(context, next_keys[i], next_vals[i].addr, next);
-        if (!nb->is_valid()) break;
+        items.push_back({next_keys[i], next_vals[i].addr, p, nullptr});
+        const uint32_t codec = storage_block::stored_codec(p);
+        cost += decode_cost(codec, next_vals[i].size);
+        built_in = built_in && codec < COMPIO_COMPRESS_CUSTOM;
+    }
+    auto decode = [&](size_t i) {
+        window_block &item = items[i];
+        storage_block stored;
+        if (!stored.read_from(item.bytes, item.addr)) return;
+        auto b = std::make_shared<block>(context, item.key, item.addr, stored);
+        if (b->is_valid()) item.b = std::move(b);
+    };
+    if (built_in && cost >= std::max(min_parallel_decode_cost, items.size() * min_parallel_block_cost)) {
+        coders.try_run(items.size(), decode);
+    } else {
+        for (size_t i = 0; i < items.size(); ++i) decode(i);
+    }
+
+    const std::shared_ptr<block> b = items[0].b;
+    if (!b) {
+        errno = EIO;
+        return nullptr;
+    }
+    cache.put(key, b);
+    for (size_t i = 1; i < items.size(); ++i) {
+        if (!items[i].b) break;
         // A write-back since the entries were taken (an eviction, even one by this loop)
         // may have moved a block that the window still holds in its old place.
         if (context.index->version() != index_version) break;
-        cache.put_new(next_keys[i], nb);
+        if (cache.exists(items[i].key)) continue;
+        cache.put_new(items[i].key, items[i].b);
     }
     return b;
 }
@@ -607,10 +665,14 @@ bool storage_block_reader::flush_cache() {
     // external compressor is called from one thread: it need not be reentrant.
     // The dummy codec only copies, which costs less than waking the workers.
     const uint32_t codec = context.compressors->active()->compression_type;
-    const bool parallel = packers.threads() > 1 && codec != COMPIO_COMPRESS_DUMMY && codec < COMPIO_COMPRESS_CUSTOM;
-    const size_t group = parallel ? 8 * static_cast<size_t>(packers.threads()) : 1;
+    const bool parallel = coders.threads() > 1 && codec != COMPIO_COMPRESS_DUMMY && codec < COMPIO_COMPRESS_CUSTOM;
     run_writer run(context);
-    auto store = [&](block *b, storage_block &packed) {
+    auto pack = [&](size_t index, storage_block &packed) {
+        const write_back_item &item = blocks[index];
+        if (item.b->needs_write_back()) item.b->pack(packed, item.key);
+    };
+    auto store = [&](size_t index, storage_block &packed) {
+        block *b = blocks[index].b;
         bool ok;
         if (!b->is_valid()) {
             errno = EIO;
@@ -620,21 +682,31 @@ bool storage_block_reader::flush_cache() {
         }
         if (!ok && !error) error = errno ? errno : EIO;
     };
-    std::vector<storage_block> packed;
-    for (size_t first = 0; first < blocks.size(); first += group) {
-        const size_t count = std::min(group, blocks.size() - first);
-        packed.clear();
-        packed.resize(count);
-        if (count == 1 || !parallel) {
-            const write_back_item &item = blocks[first];
-            if (item.b->needs_write_back()) item.b->pack(packed[0], item.key);
-        } else {
-            packers.run(count, [&](size_t i) {
-                const write_back_item &item = blocks[first + i];
-                if (item.b->needs_write_back()) item.b->pack(packed[i], item.key);
-            });
+    if (!parallel) {
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            storage_block packed;
+            pack(i, packed);
+            store(i, packed);
         }
-        for (size_t i = 0; i < count; ++i) store(blocks[first + i].b, packed[i]);
+    } else {
+        // While the calling thread places and writes one group, the workers compress
+        // the next: packing touches only its own blocks, storing only blocks packed.
+        const size_t group = 8 * static_cast<size_t>(coders.threads());
+        auto group_size = [&](size_t first) { return std::min(group, blocks.size() - first); };
+        std::vector<storage_block> packed(blocks.empty() ? 0 : group_size(0));
+        std::vector<storage_block> next;
+        coders.run(packed.size(), [&](size_t i) { pack(i, packed[i]); });
+        for (size_t first = 0; first < blocks.size(); first += group) {
+            const size_t count = packed.size();
+            const size_t after = first + count;
+            auto store_group = [&] {
+                for (size_t i = 0; i < count; ++i) store(first + i, packed[i]);
+            };
+            next.clear();
+            next.resize(after < blocks.size() ? group_size(after) : 0);
+            coders.run_beside(next.size(), [&](size_t i) { pack(after + i, next[i]); }, store_group);
+            std::swap(packed, next);
+        }
     }
     if (!run.finish() && !error) error = errno ? errno : EIO;
     flush_failed.store(error != 0);
@@ -646,7 +718,7 @@ bool storage_block_reader::flush_cache() {
 }
 
 bool storage_block_reader::write_back_if_crowded() {
-    if (packers.threads() < 2 || max_blocks < 2 || has_write_error()) return true;
+    if (coders.threads() < 2 || max_blocks < 2 || has_write_error()) return true;
     {
         std::lock_guard<std::mutex> lock(context.dirty_mutex);
         if (context.dirty.size() < max_blocks / 4) return true;

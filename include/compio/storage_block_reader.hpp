@@ -321,8 +321,9 @@ class storage_block_reader {
     block_cache cache;
     std::atomic<int> write_error{0};
     std::atomic<bool> flush_failed{false};
-    // Compresses the blocks of one write-back on several threads.
-    detail::work_pool packers;
+    // Compresses the blocks of one write-back, and decompresses the blocks of one
+    // read-ahead window, on several threads.
+    detail::work_pool coders;
     const size_t max_blocks;
 
     bool prepare_eviction(const std::shared_ptr<block> &b);
@@ -363,6 +364,9 @@ public:
      * @return Shared pointer to the block, or nullptr if the block is invalid
      */
     std::shared_ptr<block> read_block(uint64_t addr, tree_key key);
+
+    /** @brief Whether a read-ahead window is decompressed on several threads */
+    bool decodes_in_parallel() const;
 
     /**
      * @brief Read a block together with the blocks stored right after it, in one read
@@ -517,9 +521,9 @@ extern long long bm_n_blocks;
 
 #ifdef COMPIO_BENCHMARK_COMPRESSION_BYTES
 /** Number of compressed bytes (used in benchmarking) */
-extern long long bm_n_compressed_bytes;
+extern std::atomic<long long> bm_n_compressed_bytes;
 /** Number of decompressed bytes (used in benchmarking) */
-extern long long bm_n_decompressed_bytes;
+extern std::atomic<long long> bm_n_decompressed_bytes;
 #endif
 
 } // namespace compio

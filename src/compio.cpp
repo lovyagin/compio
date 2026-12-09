@@ -1790,6 +1790,7 @@ namespace {
 
 // Enough blocks per read for sequential reading to cost few calls, few enough not to flood the cache.
 constexpr size_t read_ahead_window = 128 * 1024;
+constexpr size_t read_ahead_far_blocks = 64;
 
 struct TemporaryIndexGuard {
     storage_block_reader &reader;
@@ -2389,9 +2390,35 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) {
         const auto& val = node.values[block_idx];
 
         const size_t next = static_cast<size_t>(block_idx) + 1;
-        const std::shared_ptr<const block> b =
-            block_reader->read_block_ahead(key, val, node.keys.data() + next, node.values.data() + next,
-                                           node.keys.size() - next, read_ahead_until, read_ahead_window, version);
+        const tree_key *next_keys = node.keys.data() + next;
+        const tree_val *next_vals = node.values.data() + next;
+        size_t next_count = node.keys.size() - next;
+        // A leaf holds a few dozen entries at most, too few to keep the workers busy
+        // with small blocks: a window decoded in parallel takes its entries from the
+        // index, past the end of the leaf.
+        thread_local std::vector<tree_key> far_keys;
+        thread_local std::vector<tree_val> far_vals;
+        const uint64_t leaf_end = next_count ? next_keys[next_count - 1].pos : key.pos;
+        if (next_count < read_ahead_far_blocks && read_ahead_until > leaf_end && block_reader->decodes_in_parallel() &&
+            !block_reader->cache_contains(key)) {
+            const uint64_t from = key.pos + val.size;
+            const uint64_t to = std::min(read_ahead_until, from + read_ahead_far_blocks * std::max<uint64_t>(val.size, 1));
+            auto far = archive->index->get_range({file->hash, from}, {file->hash, to});
+            if (far && far->size() > next_count && archive->index->version() == version) {
+                far_keys.clear();
+                far_vals.clear();
+                for (const auto &[k, v] : *far) {
+                    if (far_keys.size() == read_ahead_far_blocks) break;
+                    far_keys.push_back(k);
+                    far_vals.push_back(v);
+                }
+                next_keys = far_keys.data();
+                next_vals = far_vals.data();
+                next_count = far_keys.size();
+            }
+        }
+        const std::shared_ptr<const block> b = block_reader->read_block_ahead(
+            key, val, next_keys, next_vals, next_count, read_ahead_until, read_ahead_window, version);
         if (!b) {
             if (used_cached_node) {
                  // Stale cache? Retry.
