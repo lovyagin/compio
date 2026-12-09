@@ -369,6 +369,14 @@ public:
     bool decodes_in_parallel() const;
 
     /**
+     * @brief Whether a block stored at next_addr can follow, in one read, the block at
+     * prev_addr whose original size is prev_size: the stored size is bounded by it
+     */
+    static bool stored_next_to(uint64_t prev_addr, uint64_t prev_size, uint64_t next_addr) {
+        return next_addr > prev_addr && next_addr - prev_addr <= STORAGE_BLOCK_METASIZE + prev_size;
+    }
+
+    /**
      * @brief Read a block together with the blocks stored right after it, in one read
      *
      * The blocks read along that are not cached yet go into the cache, while the index

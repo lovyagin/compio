@@ -394,17 +394,17 @@ std::shared_ptr<block> storage_block_reader::read_block_ahead(tree_key key, tree
     if (decodes_in_parallel()) max_window *= std::min(coders.threads(), 8u);
     uint64_t window = STORAGE_BLOCK_METASIZE + val.size;
     uint64_t prev = addr;
-    uint64_t prev_bound = window;
+    uint64_t prev_size = val.size;
     size_t ahead = 0;
     for (; ahead < count; ++ahead) {
         const tree_key &k = next_keys[ahead];
         const tree_val &v = next_vals[ahead];
-        if (k.hash != key.hash || k.pos >= until_pos || v.addr <= prev || v.addr - prev > prev_bound) break;
+        if (k.hash != key.hash || k.pos >= until_pos || !stored_next_to(prev, prev_size, v.addr)) break;
         const uint64_t end = v.addr - addr + STORAGE_BLOCK_METASIZE + v.size;
         if (end > max_window) break;
         window = end;
         prev = v.addr;
-        prev_bound = STORAGE_BLOCK_METASIZE + v.size;
+        prev_size = v.size;
     }
     if (ahead == 0) return read_block(addr, key);
 
