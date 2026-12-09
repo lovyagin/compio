@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -190,6 +191,41 @@ TEST_P(ParallelCompressionTest, ReadSeesBlocksRewrittenAheadOfIt) {
     EXPECT_TRUE(back == expected);
     compio_close_file(reader);
     compio_close_file(writer);
+    ASSERT_EQ(compio_close_archive(archive), 0);
+}
+
+// A read that ends inside the last block of a leaf has nothing to read ahead:
+// the index must not be asked for the empty range past it.
+TEST_P(ParallelCompressionTest, RandomReadsInsideTheLastBlockOfALeafStayQuiet) {
+    const auto data = mixed(1 << 20, 6);
+    config.b_tree_degree = 3;
+    config.cache_size__blocks = 16;
+    config.compression_threads = 4;
+    compio_archive *archive = compio_open_archive(fn, "w+", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("f", archive);
+    ASSERT_NE(file, nullptr);
+    ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
+    compio_close_file(file);
+    ASSERT_EQ(compio_close_archive(archive), 0);
+
+    archive = compio_open_archive(fn, "r", &config);
+    ASSERT_NE(archive, nullptr);
+    file = compio_open_file("f", archive);
+    ASSERT_NE(file, nullptr);
+    testing::internal::CaptureStderr();
+    std::vector<uint8_t> back(100);
+    unsigned seed = 7;
+    for (int i = 0; i < 2000; ++i) {
+        seed = seed * 1103515245u + 12345u;
+        const size_t at = (seed >> 8) % (data.size() - back.size());
+        ASSERT_EQ(compio_seek(file, static_cast<int64_t>(at), COMPIO_SEEK_SET), 0);
+        ASSERT_EQ(compio_read(back.data(), back.size(), file), back.size());
+        ASSERT_TRUE(std::equal(back.begin(), back.end(), data.begin() + static_cast<std::ptrdiff_t>(at)));
+    }
+    const std::string err = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(err.find("invalid range bounds"), std::string::npos) << err.substr(0, 300);
+    compio_close_file(file);
     ASSERT_EQ(compio_close_archive(archive), 0);
 }
 

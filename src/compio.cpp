@@ -2403,7 +2403,7 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) {
             !block_reader->cache_contains(key)) {
             const uint64_t from = key.pos + val.size;
             const uint64_t to = std::min(read_ahead_until, from + read_ahead_far_blocks * std::max<uint64_t>(val.size, 1));
-            auto far = archive->index->get_range({file->hash, from}, {file->hash, to});
+            auto far = to > from ? archive->index->get_range({file->hash, from}, {file->hash, to}) : std::nullopt;
             if (far && far->size() > next_count && archive->index->version() == version) {
                 far_keys.clear();
                 far_vals.clear();
