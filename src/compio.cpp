@@ -2399,12 +2399,37 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) {
         thread_local std::vector<tree_key> far_keys;
         thread_local std::vector<tree_val> far_vals;
         const uint64_t leaf_end = next_count ? next_keys[next_count - 1].pos : key.pos;
-        if (next_count < read_ahead_far_blocks && read_ahead_until > leaf_end && block_reader->decodes_in_parallel() &&
-            !block_reader->cache_contains(key)) {
+        // Only a window that would take every block to the end of the leaf can go
+        // further: when the blocks are scattered over the file the lookup is wasted.
+        uint64_t last_addr = val.addr;
+        uint64_t last_size = val.size;
+        auto stored_to_leaf_end = [&] {
+            for (size_t i = 0; i < next_count; ++i) {
+                if (next_keys[i].hash != file->hash ||
+                    !storage_block_reader::stored_next_to(last_addr, last_size, next_vals[i].addr)) {
+                    return false;
+                }
+                last_addr = next_vals[i].addr;
+                last_size = next_vals[i].size;
+            }
+            return val.addr != 0;
+        };
+        // Past a leaf whose next blocks were found elsewhere in the file, or not found,
+        // the lookup would be wasted again on every read that ends in that leaf.
+        if (next_count < read_ahead_far_blocks && read_ahead_until > leaf_end && leaf_end != file->scattered_after_leaf &&
+            block_reader->decodes_in_parallel() && !block_reader->cache_contains(key) && stored_to_leaf_end()) {
             const uint64_t from = key.pos + val.size;
             const uint64_t to = std::min(read_ahead_until, from + read_ahead_far_blocks * std::max<uint64_t>(val.size, 1));
             auto far = to > from ? archive->index->get_range({file->hash, from}, {file->hash, to}) : std::nullopt;
-            if (far && far->size() > next_count && archive->index->version() == version) {
+            if (far && archive->index->version() != version) {
+                far.reset();
+            } else if (far && (far->size() <= next_count ||
+                               !storage_block_reader::stored_next_to(last_addr, last_size,
+                                                                     (*far)[next_count].second.addr))) {
+                file->scattered_after_leaf = leaf_end;
+                far.reset();
+            }
+            if (far) {
                 far_keys.clear();
                 far_vals.clear();
                 for (const auto &[k, v] : *far) {

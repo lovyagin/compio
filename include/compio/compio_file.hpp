@@ -102,6 +102,8 @@ struct compio_file {
     // Where the last read ended, and how many reads in a row started there: those read ahead.
     uint64_t last_read_end = UINT64_MAX;
     uint64_t sequential_reads = 0;
+    // Last entry of the index leaf past which read-ahead found no adjacent block.
+    uint64_t scattered_after_leaf = UINT64_MAX;
     
     // Auto-batching state for sequential operations
     int auto_batch_count;           // Current count of operations in auto-batch
