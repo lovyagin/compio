@@ -54,6 +54,18 @@ public:
         dispatch(count, body);
     }
 
+    // As run, but the workers start the loop while the calling thread does
+    // meanwhile, and the calling thread joins the loop after that.
+    void run_beside(size_t count, const std::function<void(size_t)> &body, const std::function<void()> &meanwhile) {
+        if (threads_ == 1 || count == 0) {
+            meanwhile();
+            for (size_t i = 0; i < count; ++i) body(i);
+            return;
+        }
+        std::lock_guard<std::mutex> serial(run_mutex_);
+        dispatch(count, body, &meanwhile);
+    }
+
 private:
     // One loop. It ends when its iterations are done, not when every worker has
     // looked in: a worker that wakes later finds no iteration left, and the
@@ -75,12 +87,13 @@ private:
     uint64_t generation_ = 0;
     bool stop_ = false;
 
-    void dispatch(size_t count, const std::function<void(size_t)> &body) {
+    void dispatch(size_t count, const std::function<void(size_t)> &body,
+                  const std::function<void()> *meanwhile = nullptr) {
         auto l = std::make_shared<loop>();
         l->body = &body;
         l->count = count;
         // The calling thread takes a share too, so a short loop wakes fewer workers.
-        const size_t wake = std::min<size_t>(threads_ - 1, count - 1);
+        const size_t wake = std::min<size_t>(threads_ - 1, meanwhile ? count : count - 1);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (workers_.empty()) {
@@ -94,6 +107,7 @@ private:
         } else {
             for (size_t i = 0; i < wake; ++i) start_.notify_one();
         }
+        if (meanwhile) (*meanwhile)();
         take(*l);
         if (l->done.load(std::memory_order_acquire) != count) {
             std::unique_lock<std::mutex> lock(mutex_);

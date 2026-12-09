@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -205,6 +206,29 @@ TEST(WorkPool, TryRunOnBusyPoolRunsOnTheCallingThread) {
     release = true;
     holder.join();
     for (const auto &id : ran) EXPECT_EQ(id, self);
+}
+
+// The workers run the loop while the calling thread is still busy with its own work.
+TEST(WorkPool, RunBesideRunsTheLoopWhileTheCallerWorks) {
+    compio::detail::work_pool pool(4);
+    std::atomic<size_t> before_caller_done{0};
+    std::atomic<bool> caller_done{false};
+    std::vector<int> ran(64, 0);
+    pool.run_beside(
+        ran.size(),
+        [&](size_t i) {
+            if (!caller_done) ++before_caller_done;
+            ++ran[i];
+        },
+        [&] {
+            const auto start = std::chrono::steady_clock::now();
+            while (before_caller_done == 0 && std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+                std::this_thread::yield();
+            }
+            caller_done = true;
+        });
+    EXPECT_GT(before_caller_done.load(), 0u);
+    for (int n : ran) EXPECT_EQ(n, 1);
 }
 
 TEST(ParallelCompressionConfig, NegativeThreadCountIsRejected) {

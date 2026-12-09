@@ -659,9 +659,13 @@ bool storage_block_reader::flush_cache() {
     // The dummy codec only copies, which costs less than waking the workers.
     const uint32_t codec = context.compressors->active()->compression_type;
     const bool parallel = coders.threads() > 1 && codec != COMPIO_COMPRESS_DUMMY && codec < COMPIO_COMPRESS_CUSTOM;
-    const size_t group = parallel ? 8 * static_cast<size_t>(coders.threads()) : 1;
     run_writer run(context);
-    auto store = [&](block *b, storage_block &packed) {
+    auto pack = [&](size_t index, storage_block &packed) {
+        const write_back_item &item = blocks[index];
+        if (item.b->needs_write_back()) item.b->pack(packed, item.key);
+    };
+    auto store = [&](size_t index, storage_block &packed) {
+        block *b = blocks[index].b;
         bool ok;
         if (!b->is_valid()) {
             errno = EIO;
@@ -671,21 +675,31 @@ bool storage_block_reader::flush_cache() {
         }
         if (!ok && !error) error = errno ? errno : EIO;
     };
-    std::vector<storage_block> packed;
-    for (size_t first = 0; first < blocks.size(); first += group) {
-        const size_t count = std::min(group, blocks.size() - first);
-        packed.clear();
-        packed.resize(count);
-        if (count == 1 || !parallel) {
-            const write_back_item &item = blocks[first];
-            if (item.b->needs_write_back()) item.b->pack(packed[0], item.key);
-        } else {
-            coders.run(count, [&](size_t i) {
-                const write_back_item &item = blocks[first + i];
-                if (item.b->needs_write_back()) item.b->pack(packed[i], item.key);
-            });
+    if (!parallel) {
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            storage_block packed;
+            pack(i, packed);
+            store(i, packed);
         }
-        for (size_t i = 0; i < count; ++i) store(blocks[first + i].b, packed[i]);
+    } else {
+        // While the calling thread places and writes one group, the workers compress
+        // the next: packing touches only its own blocks, storing only blocks packed.
+        const size_t group = 8 * static_cast<size_t>(coders.threads());
+        auto group_size = [&](size_t first) { return std::min(group, blocks.size() - first); };
+        std::vector<storage_block> packed(blocks.empty() ? 0 : group_size(0));
+        std::vector<storage_block> next;
+        coders.run(packed.size(), [&](size_t i) { pack(i, packed[i]); });
+        for (size_t first = 0; first < blocks.size(); first += group) {
+            const size_t count = packed.size();
+            const size_t after = first + count;
+            auto store_group = [&] {
+                for (size_t i = 0; i < count; ++i) store(first + i, packed[i]);
+            };
+            next.clear();
+            next.resize(after < blocks.size() ? group_size(after) : 0);
+            coders.run_beside(next.size(), [&](size_t i) { pack(after + i, next[i]); }, store_group);
+            std::swap(packed, next);
+        }
     }
     if (!run.finish() && !error) error = errno ? errno : EIO;
     flush_failed.store(error != 0);
