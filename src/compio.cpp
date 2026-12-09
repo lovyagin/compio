@@ -2404,10 +2404,11 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) {
             const uint64_t from = key.pos + val.size;
             const uint64_t to = std::min(read_ahead_until, from + read_ahead_far_blocks * std::max<uint64_t>(val.size, 1));
             auto far = archive->index->get_range({file->hash, from}, {file->hash, to});
-            if (far && archive->index->version() == version) {
+            if (far && far->size() > next_count && archive->index->version() == version) {
                 far_keys.clear();
                 far_vals.clear();
                 for (const auto &[k, v] : *far) {
+                    if (far_keys.size() == read_ahead_far_blocks) break;
                     far_keys.push_back(k);
                     far_vals.push_back(v);
                 }

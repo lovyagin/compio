@@ -521,9 +521,9 @@ extern long long bm_n_blocks;
 
 #ifdef COMPIO_BENCHMARK_COMPRESSION_BYTES
 /** Number of compressed bytes (used in benchmarking) */
-extern long long bm_n_compressed_bytes;
+extern std::atomic<long long> bm_n_compressed_bytes;
 /** Number of decompressed bytes (used in benchmarking) */
-extern long long bm_n_decompressed_bytes;
+extern std::atomic<long long> bm_n_decompressed_bytes;
 #endif
 
 } // namespace compio

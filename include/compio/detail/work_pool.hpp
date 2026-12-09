@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -70,11 +71,20 @@ private:
     // One loop. It ends when its iterations are done, not when every worker has
     // looked in: a worker that wakes later finds no iteration left, and the
     // shared pointer it holds keeps the loop alive until it leaves.
+    // A throw counts its iteration as done: the caller rethrows the first one only
+    // after every iteration has finished with the stack it refers to.
     struct loop {
         const std::function<void(size_t)> *body;
         size_t count;
         std::atomic<size_t> next{0};
         std::atomic<size_t> done{0};
+        std::mutex error_mutex;
+        std::exception_ptr error;
+
+        void fail(std::exception_ptr e) {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (!error) error = std::move(e);
+        }
     };
 
     const unsigned threads_;
@@ -107,20 +117,34 @@ private:
         } else {
             for (size_t i = 0; i < wake; ++i) start_.notify_one();
         }
-        if (meanwhile) (*meanwhile)();
+        if (meanwhile) {
+            try {
+                (*meanwhile)();
+            } catch (...) {
+                l->fail(std::current_exception());
+            }
+        }
         take(*l);
         if (l->done.load(std::memory_order_acquire) != count) {
             std::unique_lock<std::mutex> lock(mutex_);
             done_.wait(lock, [&] { return l->done.load(std::memory_order_acquire) == count; });
         }
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (current_ == l) current_.reset();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (current_ == l) current_.reset();
+        }
+        std::lock_guard<std::mutex> lock(l->error_mutex);
+        if (l->error) std::rethrow_exception(l->error);
     }
 
     void take(loop &l) {
         size_t finished = 0;
         for (size_t i = l.next.fetch_add(1); i < l.count; i = l.next.fetch_add(1)) {
-            (*l.body)(i);
+            try {
+                (*l.body)(i);
+            } catch (...) {
+                l.fail(std::current_exception());
+            }
             ++finished;
         }
         if (finished && l.done.fetch_add(finished, std::memory_order_acq_rel) + finished == l.count) {

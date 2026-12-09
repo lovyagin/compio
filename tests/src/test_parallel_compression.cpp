@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -267,6 +268,42 @@ TEST(WorkPool, RunBesideRunsTheLoopWhileTheCallerWorks) {
         });
     EXPECT_GT(before_caller_done.load(), 0u);
     for (int n : ran) EXPECT_EQ(n, 1);
+}
+
+// A throw from the caller's own work must not return while workers still run
+// iterations that use the caller's stack.
+TEST(WorkPool, ThrowingMeanwhileWaitsForTheLoop) {
+    compio::detail::work_pool pool(4);
+    std::vector<int> ran(256, 0);
+    EXPECT_THROW(pool.run_beside(
+                     ran.size(),
+                     [&](size_t i) {
+                         std::this_thread::sleep_for(std::chrono::microseconds(50));
+                         ++ran[i];
+                     },
+                     [] { throw std::runtime_error("meanwhile"); }),
+                 std::runtime_error);
+    for (int n : ran) EXPECT_EQ(n, 1);
+    std::vector<int> again(64, 0);
+    pool.run(again.size(), [&](size_t i) { ++again[i]; });
+    for (int n : again) EXPECT_EQ(n, 1);
+}
+
+// A throw from an iteration on any thread reaches the caller once the loop is over.
+TEST(WorkPool, ThrowingIterationReachesTheCaller) {
+    compio::detail::work_pool pool(4);
+    std::atomic<size_t> ran{0};
+    EXPECT_THROW(pool.run(256,
+                          [&](size_t i) {
+                              std::this_thread::sleep_for(std::chrono::microseconds(20));
+                              ++ran;
+                              if (i % 7 == 3) throw std::runtime_error("body");
+                          }),
+                 std::runtime_error);
+    EXPECT_EQ(ran.load(), 256u);
+    std::vector<int> again(64, 0);
+    pool.run(again.size(), [&](size_t i) { ++again[i]; });
+    for (int n : again) EXPECT_EQ(n, 1);
 }
 
 TEST(ParallelCompressionConfig, NegativeThreadCountIsRejected) {

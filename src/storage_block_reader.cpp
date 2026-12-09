@@ -23,8 +23,8 @@ long long bm_n_blocks = 0;
 #endif
 
 #ifdef COMPIO_BENCHMARK_COMPRESSION_BYTES
-long long bm_n_compressed_bytes = 0;
-long long bm_n_decompressed_bytes = 0;
+std::atomic<long long> bm_n_compressed_bytes{0};
+std::atomic<long long> bm_n_decompressed_bytes{0};
 #endif
 
 block::block(context_t &context, const tree_key &key, uint64_t addr)
@@ -364,6 +364,7 @@ bool storage_block_reader::decodes_in_parallel() const {
 // times faster than zstd, and zstd faster than zlib and brotli.
 static uint64_t decode_cost(uint32_t codec, uint64_t size) {
     switch (codec) {
+    case storage_block::codec_stored:
     case COMPIO_COMPRESS_DUMMY: return 0;
     case COMPIO_COMPRESS_LZ4: return size;
     case COMPIO_COMPRESS_ZSTD: return 4 * size;
