@@ -233,8 +233,8 @@ static int compio_get_state(void *engine_state, bench_engine_state *out) {
         return BENCH_INVALID_ARGUMENT;
     }
 
-    /* Make archive_bytes/disk_bytes describe all completed writes. */
-    compio_flush(state->archive);
+    /* compio_sync() has already flushed: a second flush here would publish the space the
+     * first one released and compact it outside the timed interval. */
 
     uint64_t archive_bytes = 0;
     uint64_t disk_bytes = 0;
