@@ -15,6 +15,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -192,6 +193,10 @@ private:
 
     region_map by_offset_;                              /**< Free regions: offset -> size */
     std::set<std::pair<uint64_t, uint64_t>> by_size_;   /**< The same regions as (size, offset) */
+    /** Largest region starting in each chunk of the file, as a max segment tree (leaves from index chunk_cap_) */
+    static constexpr unsigned chunk_shift_ = 20;
+    std::vector<uint64_t> chunk_tree_;
+    size_t chunk_cap_ = 0;
     uint64_t next_fit_cursor_ = 0;                      /**< Offset the next NEXT_FIT search starts from */
     uint64_t total_free_;                               /**< Total free space in bytes */
     const uint64_t *file_size_;                         /**< Reference to total file size */
@@ -211,6 +216,8 @@ private:
     region_map::iterator insert_region(region_map::iterator hint, uint64_t offset, uint64_t size);
     region_map::iterator erase_region(region_map::iterator it);
     void clear_regions();
+    /** Sets the largest region of a chunk and refreshes the tree above it */
+    void set_chunk_max(size_t chunk, uint64_t value);
 
     /** Take the start of a region, leaving the rest free */
     uint64_t take_region(region_map::iterator target, uint64_t size);
@@ -279,6 +286,9 @@ public:
      */
     void deallocate(uint64_t offset, uint64_t size, bool perform_maintenance);
 
+    /** Size of the block stored at @p addr, read from its header; false if it does not fit below @p seekable_end */
+    bool block_footprint(uint64_t addr, uint64_t seekable_end, uint64_t &size);
+
     /**
      * @brief Perform maintenance operations if needed
      * @param at_checkpoint True if the caller publishes a header right after the
@@ -303,9 +313,17 @@ public:
     /**
      * @brief Force defragmentation unconditionally (ignores fragmentation threshold).
      * Use this for on-demand defragmentation via the public API.
+     * @param budget_bytes Stop moving blocks after about this many bytes (0 = no limit);
+     *        the rest waits for the next publication
      * @return False if cache write-back or compaction failed
      */
-    bool force_defragmentation();
+    bool force_defragmentation(uint64_t budget_bytes = 0);
+
+    /** True while a budgeted compaction has more to move at the next publication. */
+    bool compaction_unfinished() const { return compaction_unfinished_; }
+
+    /** True when a publication would release and compact nothing: no freed space waits for one. */
+    bool settled() const;
 
     /**
      * @brief Save allocator state to archive
@@ -344,6 +362,9 @@ private:
     WalManager *wal_;                    /**< WAL manager for ensuring durability */
     free_blocks_manager blocks_manager_; /**< Free blocks manager */
     uint8_t last_fragmentation_;         /**< Last measured fragmentation */
+    bool compaction_unfinished_ = false; /**< A budgeted compaction stopped before it was done */
+    uint64_t mutations_ = 0;             /**< Changes to the free space, counted */
+    uint64_t saved_mutations_ = 0;       /**< mutations_ when the state was last saved */
     uint64_t deallocate_count_ = 0;      /**< Counter to throttle maintenance checks */
     std::atomic<int> maintenance_suspended_{0};      /**< Maintenance suspension counter */
     uint64_t fs_block_size_ = 0;         /**< Filesystem block size, read on first use */
@@ -366,15 +387,18 @@ private:
 
     /**
      * @brief Perform defragmentation of the storage
+     * @param budget_bytes Bytes of blocks to move at most (0 = no limit)
      */
-    bool perform_defragmentation();
-    /** Move blocks and index nodes into free space below them; @p moved is set if anything moved. With @p validate_only just check the layout. */
-    bool compaction_round(bool &moved, bool validate_only = false);
+    bool perform_defragmentation(uint64_t budget_bytes);
+    /** Sizes of the blocks a compaction has seen, by address: blocks change only through its own moves */
+    using footprint_map = std::unordered_map<uint64_t, uint64_t>;
+    /** Move blocks and index nodes into free space below them; @p moved is set if anything moved. With @p validate_only just check the layout.
+     *  Blocks move from the end of the file; with @p budget_left they stop once it reaches 0 (a block that starts under budget moves whole). */
+    bool compaction_round(footprint_map &footprints, bool &moved, bool validate_only = false,
+                          uint64_t *budget_left = nullptr);
     /** Give back a free region that ends at the container end; false if there is none */
     bool trim_tail();
     uint64_t allocate_below(uint64_t size, uint64_t limit);
-    /** Size of the block stored at @p addr, read from its header; false if it does not fit below @p seekable_end */
-    bool block_footprint(uint64_t addr, uint64_t seekable_end, uint64_t &size);
 
     friend class TestAllocatorAccess;
 };

@@ -12,6 +12,7 @@ add_executable(compio_gtest
     src/test_allocator_drift.cpp
     src/test_api_limits.cpp
     src/test_block_codec.cpp
+    src/test_object_reads.cpp
     src/test_compression_type.cpp
     src/test_compressor.cpp
     src/test_data_integrity.cpp
@@ -23,6 +24,7 @@ add_executable(compio_gtest
     src/test_files_table_v6.cpp
     src/test_files_table_compression.cpp
     src/test_flat_map.cpp
+    src/test_shiftable_map.cpp
     src/test_btree.cpp
     src/test_btree_advanced.cpp
     src/test_btree_edge_cases.cpp
@@ -43,6 +45,7 @@ add_executable(compio_gtest
     src/test_wal_table_delta.cpp
     src/test_flush_files_table.cpp
     src/test_flush_durability.cpp
+    src/test_flush_unchanged.cpp
     src/test_batch_durability.cpp
     src/test_wal_recovery.cpp
     src/test_wal_format.cpp

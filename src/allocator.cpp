@@ -42,20 +42,55 @@ free_blocks_manager::free_blocks_manager(const uint64_t *file_size)
     assert(file_size_ != nullptr);
 }
 
+void free_blocks_manager::set_chunk_max(size_t chunk, uint64_t value) {
+    if (chunk >= chunk_cap_) {
+        size_t cap = chunk_cap_ == 0 ? 16 : chunk_cap_;
+        while (cap <= chunk)
+            cap *= 2;
+        std::vector<uint64_t> grown(2 * cap, 0);
+        std::copy(chunk_tree_.begin() + static_cast<std::ptrdiff_t>(chunk_cap_), chunk_tree_.end(),
+                  grown.begin() + static_cast<std::ptrdiff_t>(cap));
+        for (size_t i = cap - 1; i > 0; --i)
+            grown[i] = std::max(grown[2 * i], grown[2 * i + 1]);
+        chunk_tree_ = std::move(grown);
+        chunk_cap_ = cap;
+    }
+    size_t i = chunk_cap_ + chunk;
+    chunk_tree_[i] = value;
+    for (i >>= 1; i > 0; i >>= 1)
+        chunk_tree_[i] = std::max(chunk_tree_[2 * i], chunk_tree_[2 * i + 1]);
+}
+
 free_blocks_manager::region_map::iterator
 free_blocks_manager::insert_region(region_map::iterator hint, uint64_t offset, uint64_t size) {
     by_size_.emplace(size, offset);
+    const size_t chunk = offset >> chunk_shift_;
+    if (chunk >= chunk_cap_ || size > chunk_tree_[chunk_cap_ + chunk])
+        set_chunk_max(chunk, size);
     return by_offset_.emplace_hint(hint, offset, size);
 }
 
 free_blocks_manager::region_map::iterator free_blocks_manager::erase_region(region_map::iterator it) {
     by_size_.erase({it->second, it->first});
-    return by_offset_.erase(it);
+    const size_t chunk = it->first >> chunk_shift_;
+    const bool was_largest = it->second == chunk_tree_[chunk_cap_ + chunk];
+    it = by_offset_.erase(it);
+    if (was_largest) {
+        // The chunk holds a few regions, so a rescan is cheap.
+        uint64_t largest = 0;
+        for (auto r = by_offset_.lower_bound(static_cast<uint64_t>(chunk) << chunk_shift_);
+             r != by_offset_.end() && (r->first >> chunk_shift_) == chunk; ++r)
+            largest = std::max(largest, r->second);
+        set_chunk_max(chunk, largest);
+    }
+    return it;
 }
 
 void free_blocks_manager::clear_regions() {
     by_offset_.clear();
     by_size_.clear();
+    chunk_tree_.clear();
+    chunk_cap_ = 0;
     next_fit_cursor_ = 0;
     total_free_ = 0;
     fragmentation_dirty_ = true;
@@ -505,10 +540,15 @@ bool free_blocks_manager::load_from_file(compio_archive *archive) {
 // Private helper methods
 
 free_blocks_manager::region_map::iterator free_blocks_manager::find_first_fit(const uint64_t size) {
-    // Nothing fits: skip the walk over every region.
-    if (by_size_.rbegin()->first < size)
+    // Nothing fits: skip the descent.
+    if (chunk_cap_ == 0 || chunk_tree_[1] < size)
         return by_offset_.end();
-    return std::find_if(by_offset_.begin(), by_offset_.end(),
+    // The leftmost chunk with a region that fits, then the first such region inside it.
+    size_t node = 1;
+    while (node < chunk_cap_)
+        node = chunk_tree_[2 * node] >= size ? 2 * node : 2 * node + 1;
+    const size_t chunk = node - chunk_cap_;
+    return std::find_if(by_offset_.lower_bound(static_cast<uint64_t>(chunk) << chunk_shift_), by_offset_.end(),
                         [size](const auto &region) { return region.second >= size; });
 }
 
@@ -578,6 +618,13 @@ uint8_t block_allocator::get_fragmentation() const {
     return blocks_manager_.get_cached_fragmentation();
 }
 
+bool block_allocator::settled() const {
+    if (!archive_) return true;
+    std::shared_lock<std::shared_mutex> lock(archive_->allocator_mutex);
+    return mutations_ == saved_mutations_ && blocks_manager_.deferred_.empty() && blocks_manager_.saved_deferred_.empty() &&
+           !compaction_unfinished_ && blocks_manager_.get_cached_fragmentation() <= archive_->config.fragmentation_threshold;
+}
+
 free_blocks_manager::fragmentation_stats block_allocator::get_fragmentation_stats() const {
     if (!archive_) return {};
     std::shared_lock<std::shared_mutex> lock(archive_->allocator_mutex);
@@ -590,6 +637,7 @@ uint64_t block_allocator::allocate(uint64_t size) {
     }
 
     std::unique_lock<std::shared_mutex> lock(archive_->allocator_mutex);
+    ++mutations_;
 
     try {
         // Convert allocation strategy from config to internal enum
@@ -651,6 +699,7 @@ void block_allocator::deallocate(uint64_t offset, uint64_t size, bool perform_ma
     bool run_maintenance = false;
     {
         std::unique_lock<std::shared_mutex> lock(archive_->allocator_mutex);
+        ++mutations_;
 
         // The caller may hold header_mutex, so use the cached size pointer.
         const uint64_t *file_size_ptr = blocks_manager_.get_file_size_ptr();
@@ -752,7 +801,7 @@ void block_allocator::release_to_filesystem(uint64_t offset, uint64_t size, uint
     fflush(archive_->file);
 }
 
-bool block_allocator::force_defragmentation() {
+bool block_allocator::force_defragmentation(uint64_t budget_bytes) {
     // Flush caches before locking allocator/index to avoid deadlock.
     // Block write-back locks allocator/index; pinned blocks cannot be relocated.
     if (archive_->file) {
@@ -780,7 +829,7 @@ bool block_allocator::force_defragmentation() {
     }
     bool success = true;
     if (archive_->file && archive_->index) {
-        success = perform_defragmentation();
+        success = perform_defragmentation(budget_bytes);
     }
     {
         std::unique_lock<std::shared_mutex> alloc_lock(archive_->allocator_mutex);
@@ -809,7 +858,7 @@ bool block_allocator::maintenance(bool at_checkpoint) {
     uint8_t current_fragmentation = get_fragmentation();
     uint8_t threshold = archive_->config.fragmentation_threshold;
 
-    if (current_fragmentation > threshold) {
+    if (current_fragmentation > threshold || compaction_unfinished_) {
         // Flush caches before compacting: block write-back calls allocate/deallocate.
         if (archive_->file) {
             archive_->block_reader->set_maintenance_mode(true);
@@ -831,13 +880,14 @@ bool block_allocator::maintenance(bool at_checkpoint) {
         bool compact = false;
         {
             std::unique_lock<std::shared_mutex> alloc_lock(archive_->allocator_mutex);
-            if (maintenance_suspended_ == 0 && blocks_manager_.get_cached_fragmentation() > threshold) {
+            if (maintenance_suspended_ == 0 &&
+                (compaction_unfinished_ || blocks_manager_.get_cached_fragmentation() > threshold)) {
                 blocks_manager_.defragment();
-                compact = blocks_manager_.get_cached_fragmentation() > threshold;
+                compact = compaction_unfinished_ || blocks_manager_.get_cached_fragmentation() > threshold;
             }
         }
         if (compact && archive_->file && archive_->index) {
-            success = perform_defragmentation();
+            success = perform_defragmentation(0);
         }
         {
             std::unique_lock<std::shared_mutex> alloc_lock(archive_->allocator_mutex);
@@ -863,17 +913,8 @@ bool block_allocator::save_state(compio_archive *archive) {
     std::lock_guard<std::mutex> head_lock(archive->header_mutex);
     std::lock_guard<std::mutex> io_lock(archive->io_mutex);
     
-    // Check if WAL is available to sync the allocator state update
-    if (wal_) {
-        // To be fully safe, we should ideally write the serialized allocator state 
-        // through the WAL as a large raw write, or just rely on fsync.
-        // Since the allocator state can be large, we typically don't put it *inside* the WAL log.
-        // Instead we write it to the archive file and sync it.
-        // But we MUST ensure any previous WAL entries are flushed first.
-        if (!wal_->sync()) return false;
-    }
-    
     bool result = blocks_manager_.save_to_file(archive);
+    if (result) saved_mutations_ = mutations_;
     
     if (result && wal_) {
         // After writing allocator state to disk, we must ensure it hits physical storage
@@ -900,6 +941,8 @@ void block_allocator::commit_state() {
     if (blocks_manager_.saved_state_offset_ != archive_->published_allocator_state_offset ||
         blocks_manager_.saved_state_size_ != archive_->published_allocator_state_size) return;
 
+    // The released space is free in memory only: the next publication saves it.
+    if (!blocks_manager_.saved_deferred_.empty()) ++mutations_;
     for (const auto &[offset, size] : blocks_manager_.saved_deferred_) {
         uint64_t merged_offset = offset;
         uint64_t merged_size = size;
@@ -920,11 +963,13 @@ void block_allocator::commit_state() {
 
 uint64_t block_allocator::allocate_below(uint64_t size, uint64_t limit) {
     std::unique_lock<std::shared_mutex> lock(archive_->allocator_mutex);
+    ++mutations_;
     return blocks_manager_.allocate_below(size, limit);
 }
 
 bool block_allocator::trim_tail() {
     std::unique_lock<std::shared_mutex> lock(archive_->allocator_mutex);
+    ++mutations_;
     auto &regions = blocks_manager_.by_offset_;
     if (regions.empty()) return false;
     auto last = std::prev(regions.end());
@@ -942,13 +987,18 @@ bool block_allocator::trim_tail() {
 }
 
 bool block_allocator::block_footprint(uint64_t addr, uint64_t seekable_end, uint64_t &size) {
-    uint8_t sig = 0;
+    // Signature, codec and compressed size, little endian.
+    uint8_t prefix[sizeof(uint8_t) + sizeof(uint32_t) + sizeof(uint64_t)];
     uint64_t compressed_size = 0;
-    if (fseek64(archive_->file, static_cast<int64_t>(addr), SEEK_SET) != 0 ||
-        fread(&sig, 1, 1, archive_->file) != 1 ||
-        fseek64(archive_->file, static_cast<int64_t>(addr + sizeof(uint8_t) + sizeof(uint32_t)), SEEK_SET) != 0 ||
-        lendian_fread(&compressed_size, sizeof(compressed_size), 1, archive_->file) != 1 ||
-        compressed_size == 0) {
+    const bool read = fseek64(archive_->file, static_cast<int64_t>(addr), SEEK_SET) == 0 &&
+                      fread(prefix, 1, sizeof(prefix), archive_->file) == sizeof(prefix);
+    if (read) {
+        for (size_t i = sizeof(uint64_t); i-- > 0;) {
+            compressed_size = (compressed_size << 8) | prefix[sizeof(uint8_t) + sizeof(uint32_t) + i];
+        }
+    }
+    const uint8_t sig = prefix[0];
+    if (!read || compressed_size == 0) {
         WARNING_PRINT("warning: failed to read block header at %" PRIu64 "\n", addr);
         errno = EIO;
         return false;
@@ -1015,10 +1065,12 @@ bool block_allocator::rebuild_from_index() {
 
     std::unique_lock<std::shared_mutex> alloc_lock(archive_->allocator_mutex);
     blocks_manager_ = std::move(rebuilt);
+    ++mutations_;
     return true;
 }
 
-bool block_allocator::compaction_round(bool &moved, bool validate_only) {
+bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, bool validate_only,
+                                       uint64_t *budget_left) {
     const auto &hdr = *readonly(archive_->header, header);
     const uint64_t container_end = hdr.file_size;
     const uint64_t seekable_end = std::min(container_end,
@@ -1096,7 +1148,17 @@ bool block_allocator::compaction_round(bool &moved, bool validate_only) {
         }
 
         uint64_t block_size = 0;
-        if (!block_footprint(src, seekable_end, block_size)) return false;
+        const auto known = footprints.find(src);
+        if (known != footprints.end()) {
+            block_size = known->second;
+            if (block_size > seekable_end - src) {
+                errno = EIO;
+                return false;
+            }
+        } else {
+            if (!block_footprint(src, seekable_end, block_size)) return false;
+            footprints.emplace(src, block_size);
+        }
         if (overlaps_node(src, block_size) || overlaps_metadata(src, block_size)) {
             WARNING_PRINT("warning: perform_defragmentation: block overlaps metadata at %" PRIu64 "\n", src);
             errno = EIO;
@@ -1117,6 +1179,7 @@ bool block_allocator::compaction_round(bool &moved, bool validate_only) {
         const uint64_t src = val.addr;
         const uint64_t block_size = it->size;
 
+        if (budget_left && *budget_left == 0) break;
         const uint64_t target = allocate_below(block_size, src);
         if (target == UINT64_MAX) continue;
 
@@ -1142,6 +1205,9 @@ bool block_allocator::compaction_round(bool &moved, bool validate_only) {
         }
         // The old copy stays reserved until the header that no longer references it is durable.
         deallocate(src, block_size, false);
+        if (budget_left) *budget_left -= std::min(*budget_left, block_size);
+        footprints.erase(src);
+        footprints.insert_or_assign(target, block_size);
         moved = true;
     }
 
@@ -1188,7 +1254,7 @@ bool block_allocator::compaction_round(bool &moved, bool validate_only) {
     return true;
 }
 
-bool block_allocator::perform_defragmentation() {
+bool block_allocator::perform_defragmentation(uint64_t budget_bytes) {
     // Everything moves into space that is free in the durable state as well, so a
     // crash at any point leaves the previous layout intact. Vacated space is
     // reusable only after the header that no longer references it is published,
@@ -1197,8 +1263,9 @@ bool block_allocator::perform_defragmentation() {
     constexpr int MAX_ROUNDS = 8;
 
     // A damaged index is reported before anything is written.
+    footprint_map footprints;
     bool unused = false;
-    if (!compaction_round(unused, true)) return false;
+    if (!compaction_round(footprints, unused, true)) return false;
 
     if (!archive_->checkpoint()) return false;
     {
@@ -1211,9 +1278,11 @@ bool block_allocator::perform_defragmentation() {
     archive_->compacting = true;
     bool ok = true;
     int idle = 0;
-    for (int round = 0; round < MAX_ROUNDS && idle < 2; ++round) {
+    uint64_t budget_left = budget_bytes;
+    uint64_t *budget = budget_bytes ? &budget_left : nullptr;
+    for (int round = 0; round < MAX_ROUNDS && idle < 2 && (!budget || budget_left > 0); ++round) {
         bool moved = false;
-        if (!compaction_round(moved) || !archive_->checkpoint()) {
+        if (!compaction_round(footprints, moved, false, budget) || !archive_->checkpoint()) {
             ok = false;
             break;
         }
@@ -1221,6 +1290,7 @@ bool block_allocator::perform_defragmentation() {
         idle = (moved || trimmed) ? 0 : idle + 1;
     }
     --maintenance_suspended_;
+    compaction_unfinished_ = ok && budget && budget_left == 0;
     if (!ok) {
         archive_->compacting = false;
         return false;

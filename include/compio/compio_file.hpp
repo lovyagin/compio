@@ -66,8 +66,15 @@ struct compio_archive {
     // Files whose table entry changed since the header was published: the only
     // entries a journal state record has to carry.
     std::unordered_set<std::string> table_dirty;
+    // Counts the exclusive sections, any of which may change the archive. A flush
+    // finds nothing to write while it equals the count of the last publication;
+    // a fresh open differs, so its first flush publishes whatever it found.
+    uint64_t changes = 1;
+    uint64_t published_changes = 0;
     // Between compio_begin_transaction and its commit or abort: no header is published.
     bool in_transaction = false;
+    // The journal is being re-executed on open: nothing is logged or published until it is done.
+    bool replaying = false;
     // Set by a failed sync of the archive file. Linux reports a lost write once and then
     // forgets it, so a retry could succeed over pages that never reached the disk: the
     // archive refuses writes and publications from then on. Reads keep working.
@@ -86,10 +93,17 @@ struct compio_file {
     compio_archive *archive;
     std::string name;
     uint64_t cursor;
-    uint64_t size;
+    // Kept equal in all handles of the file; compio_get_size reads it without the lock.
+    std::atomic<uint64_t> size;
     uint64_t hash;
     // Cached index node from the B-tree; may be a leaf or an internal node.
     smart_infile_object<compio::index_node> cached_leaf;
+    uint64_t cached_leaf_version = 0;
+    // Where the last read ended, and how many reads in a row started there: those read ahead.
+    uint64_t last_read_end = UINT64_MAX;
+    uint64_t sequential_reads = 0;
+    // Last entry of the index leaf past which read-ahead found no adjacent block.
+    uint64_t scattered_after_leaf = UINT64_MAX;
     
     // Auto-batching state for sequential operations
     int auto_batch_count;           // Current count of operations in auto-batch

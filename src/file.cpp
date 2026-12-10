@@ -1,5 +1,4 @@
 #include "compio/file.hpp"
-#include "compio/wal.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
@@ -18,6 +17,10 @@ using namespace compio;
 #define lendian_fwrite_member(memb, file) lendian_fwrite(&(memb), sizeof(memb), 1, (file))
 
 static const uint8_t index_node_signature = 68; // 67: nodes without a checksum
+
+// The stream is unbuffered, so every fread is a system call: an object's first
+// read takes this much, a page, and only a larger object needs a second one.
+static const size_t first_read_size = 4096;
 
 static void put_le(std::vector<uint8_t> &out, uint64_t value, size_t bytes) {
     for (size_t i = 0; i < bytes; ++i) out.push_back(static_cast<uint8_t>(value >> (8 * i)));
@@ -287,7 +290,7 @@ bool header::read_from(FILE *file, uint64_t addr) {
 }
 
 // The header is never journaled: its two slots already make the update atomic.
-bool header::write_to(FILE *file, uint64_t addr, compio::WalManager*) const {
+bool header::write_to(FILE *file, uint64_t addr) const {
     return write_checked(file, addr);
 }
 
@@ -327,9 +330,10 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
         return false;
     }
 
-    // Optimization: Read header (6 bytes)
-    uint8_t header_buf[6];
-    if (fread(header_buf, 1, 6, file) != 6) return false;
+    std::vector<uint8_t> raw(std::min(INDEX_NODE_SIZE(static_cast<size_t>(tree_degree)), first_read_size));
+    const size_t got = fread(raw.data(), 1, raw.size(), file);
+    if (got < 6) return false;
+    const uint8_t *header_buf = raw.data();
 
     uint8_t signature = header_buf[0];
     if (signature != index_node_signature) {
@@ -358,13 +362,18 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
 
     const size_t body_size = sizeof(tree_key) * num_keys + sizeof(tree_val) * num_keys +
                              (is_leaf ? 0 : (sizeof(uint64_t) + sizeof(int64_t)) * (num_keys + 1));
-    std::vector<uint8_t> body(body_size);
-    if (body_size > 0 && fread(body.data(), 1, body_size, file) != body_size) return false;
-    uint8_t crc_buf[4];
-    if (fread(crc_buf, 1, sizeof(crc_buf), file) != sizeof(crc_buf)) return false;
+    const size_t node_size = 6 + body_size + 4;
+    if (got < node_size) {
+        if (got < raw.size()) return false;
+        raw.resize(node_size);
+        if (fread(raw.data() + got, 1, node_size - got, file) != node_size - got) return false;
+        header_buf = raw.data();
+    }
+    const uint8_t *body_data = raw.data() + 6;
+    const uint8_t *crc_buf = body_data + body_size;
     const uint32_t stored_crc = static_cast<uint32_t>(crc_buf[0]) | (static_cast<uint32_t>(crc_buf[1]) << 8) |
                                 (static_cast<uint32_t>(crc_buf[2]) << 16) | (static_cast<uint32_t>(crc_buf[3]) << 24);
-    if (stored_crc != crc32c_continue(crc32c(header_buf, sizeof(header_buf)), body.data(), body.size())) {
+    if (stored_crc != crc32c_continue(crc32c(header_buf, 6), body_data, body_size)) {
         WARNING_PRINT("warning: index_node checksum mismatch at addr=%" PRIu64 "\n", addr);
         return false;
     }
@@ -377,7 +386,7 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
     }
 
     bool is_be = is_big_endian();
-    const uint8_t *cursor = body.data();
+    const uint8_t *cursor = body_data;
     auto take = [&](void *dst, size_t bytes) {
         std::memcpy(dst, cursor, bytes);
         cursor += bytes;
@@ -416,7 +425,7 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
     return true;
 }
 
-bool index_node::write_to(FILE *file, uint64_t addr, compio::WalManager* wal_manager) const {
+bool index_node::write_to(FILE *file, uint64_t addr) const {
     DEBUG_PRINT("[W][index_node]addr=%" PRIu64 ";size=%" PRIu64 "\n", addr, (uint64_t)INDEX_NODE_SIZE(tree_degree));
     validate();
     
@@ -485,19 +494,6 @@ bool index_node::write_to(FILE *file, uint64_t addr, compio::WalManager* wal_man
 
     push_u32(crc32c(buffer.data(), buffer.size()));
 
-    if (wal_manager) {
-        wal_manager->begin_transaction();
-        if (!wal_manager->log_write(WalRecordType::INDEX_NODE, addr, buffer.data(), buffer.size())) {
-            wal_manager->rollback_transaction();
-            if (!errno) errno = EIO;
-            return false;
-        }
-        if (!wal_manager->commit_transaction()) {
-            if (!errno) errno = EIO;
-            return false;
-        }
-    }
-
     clearerr(file);
     if (fseek64(file, addr, SEEK_SET) != 0) return false;
     if (fwrite(buffer.data(), 1, buffer.size(), file) != buffer.size() || ferror(file)) {
@@ -554,18 +550,8 @@ void index_node::validate() const {
 #endif
 }
 
-bool storage_block::read_from(FILE *file, uint64_t addr) {
-    DEBUG_PRINT("[R][storage_block]addr=%" PRIu64 "\n", addr);
-    assert(addr != 0);
-    if (fseek64(file, addr, SEEK_SET)) {
-        DEBUG_PRINT("warning: fseek failed\n");
-        return false;
-    }
-
-    uint8_t meta_buffer[STORAGE_BLOCK_METASIZE];
-    if (lendian_fread(meta_buffer, 1, sizeof(meta_buffer), file) != sizeof(meta_buffer)) {
-        return false;
-    }
+bool storage_block::read_meta(const uint8_t *meta_buffer, uint64_t addr) {
+    UNUSED(addr);
 
     size_t meta_idx = 0;
     auto read_u8 = [&]() { return meta_buffer[meta_idx++]; };
@@ -614,9 +600,37 @@ bool storage_block::read_from(FILE *file, uint64_t addr) {
     data_checksum = read_u32();
 
     assert(meta_idx == STORAGE_BLOCK_METASIZE);
+    return true;
+}
+
+uint64_t storage_block::stored_size(const uint8_t *meta) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(meta[5 + i]) << (i * 8);
+    return STORAGE_BLOCK_METASIZE + v;
+}
+
+uint32_t storage_block::stored_codec(const uint8_t *meta) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) v |= static_cast<uint32_t>(meta[1 + i]) << (i * 8);
+    return v;
+}
+
+bool storage_block::read_from(FILE *file, uint64_t addr) {
+    DEBUG_PRINT("[R][storage_block]addr=%" PRIu64 "\n", addr);
+    assert(addr != 0);
+    if (fseek64(file, addr, SEEK_SET)) {
+        DEBUG_PRINT("warning: fseek failed\n");
+        return false;
+    }
+
+    uint8_t first_read[first_read_size];
+    const size_t got = fread(first_read, 1, sizeof(first_read), file);
+    if (got < STORAGE_BLOCK_METASIZE || !read_meta(first_read, addr)) return false;
 
     data = std::unique_ptr<uint8_t[]>(new uint8_t[size]);
-    if (lendian_fread(data.get(), 1, size, file) != size) {
+    const size_t have = std::min<size_t>(got - STORAGE_BLOCK_METASIZE, size);
+    std::memcpy(data.get(), first_read + STORAGE_BLOCK_METASIZE, have);
+    if (have < size && fread(data.get() + have, 1, size - have, file) != size - have) {
         return false;
     }
 
@@ -627,25 +641,31 @@ bool storage_block::read_from(FILE *file, uint64_t addr) {
     return true;
 }
 
-bool storage_block::write_to(FILE *file, uint64_t addr, compio::WalManager* wal_manager) const {
-    DEBUG_PRINT("[W][storage_block]addr=%" PRIu64 ";size=%" PRIu64 "\n", addr, STORAGE_BLOCK_METASIZE + size);
-    assert(addr != 0);
+bool storage_block::read_from(const uint8_t *bytes, uint64_t addr) {
+    if (!read_meta(bytes, addr)) return false;
+    data = std::unique_ptr<uint8_t[]>(new uint8_t[size]);
+    std::memcpy(data.get(), bytes + STORAGE_BLOCK_METASIZE, size);
+    if (!verify_checksum()) {
+        WARNING_PRINT("warning: storage_block checksum verification failed at addr=%llu\n", (unsigned long long)addr);
+        return false;
+    }
+    return true;
+}
+
+void storage_block::pack_to(uint8_t *out) {
     assert(size > 0);
     assert(original_size > 0);
     assert(is_compressed() || size == original_size);
 
-    // Calculate checksum before writing (non-const, so we cast)
-    const_cast<storage_block*>(this)->calculate_checksum();
+    calculate_checksum();
 
-    uint8_t meta_buffer[STORAGE_BLOCK_METASIZE];
     size_t meta_idx = 0;
-
-    auto push_u8 = [&](uint8_t v) { meta_buffer[meta_idx++] = v; };
+    auto push_u8 = [&](uint8_t v) { out[meta_idx++] = v; };
     auto push_u32 = [&](uint32_t v) {
-        for(int i=0; i<4; ++i) meta_buffer[meta_idx++] = static_cast<uint8_t>(v >> (i*8));
+        for(int i=0; i<4; ++i) out[meta_idx++] = static_cast<uint8_t>(v >> (i*8));
     };
     auto push_u64 = [&](uint64_t v) {
-        for(int i=0; i<8; ++i) meta_buffer[meta_idx++] = static_cast<uint8_t>(v >> (i*8));
+        for(int i=0; i<8; ++i) out[meta_idx++] = static_cast<uint8_t>(v >> (i*8));
     };
 
     push_u8(checksum_type == COMPIO_CHECKSUM_CRC32C ? storage_block::signature_crc32c : storage_block::signature);
@@ -658,27 +678,21 @@ bool storage_block::write_to(FILE *file, uint64_t addr, compio::WalManager* wal_
     push_u32(data_checksum);
 
     assert(meta_idx == STORAGE_BLOCK_METASIZE);
+    if (data) std::memcpy(out + STORAGE_BLOCK_METASIZE, data.get(), size);
+}
 
-    if (wal_manager) {
-        wal_manager->begin_transaction();
-        std::vector<compio::WalManager::iovec_buf> buffers;
-        buffers.push_back({meta_buffer, STORAGE_BLOCK_METASIZE});
-        if (size > 0 && data) buffers.push_back({data.get(), size});
-        if (!wal_manager->log_write_vectored(WalRecordType::BLOCK, addr, buffers)) {
-            wal_manager->rollback_transaction();
-            if (!errno) errno = EIO;
-            return false;
-        }
-        if (!wal_manager->commit_transaction()) {
-            if (!errno) errno = EIO;
-            return false;
-        }
-    }
+bool storage_block::write_to(FILE *file, uint64_t addr) const {
+    DEBUG_PRINT("[W][storage_block]addr=%" PRIu64 ";size=%" PRIu64 "\n", addr, STORAGE_BLOCK_METASIZE + size);
+    assert(addr != 0);
+
+    // The stream is unbuffered: every fwrite is a system call.
+    std::vector<uint8_t> bytes(STORAGE_BLOCK_METASIZE + size);
+    // The checksum is computed here, so the bytes are built on a mutable block.
+    const_cast<storage_block *>(this)->pack_to(bytes.data());
 
     clearerr(file);
     if (fseek64(file, addr, SEEK_SET) != 0) return false;
-    if (fwrite(meta_buffer, 1, STORAGE_BLOCK_METASIZE, file) != STORAGE_BLOCK_METASIZE ||
-        (size > 0 && data && fwrite(data.get(), 1, size, file) != size) || ferror(file)) {
+    if (fwrite(bytes.data(), 1, bytes.size(), file) != bytes.size() || ferror(file)) {
         if (!errno) errno = EIO;
         return false;
     }

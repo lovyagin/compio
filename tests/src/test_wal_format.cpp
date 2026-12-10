@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <fstream>
 #include <vector>
+#include "compio/utils.hpp"
 #include "compio/wal.hpp"
 #include "test_util.hpp"
 
@@ -89,4 +90,160 @@ TEST_F(WalFormatTest, EnforcesLittleEndianOnDisk) {
     char data_byte;
     f.read(&data_byte, 1);
     ASSERT_EQ(static_cast<uint8_t>(data_byte), 0xCC);
+}
+
+// A journal of an earlier version, checksummed with FNV-1a, is still replayed.
+TEST_F(WalFormatTest, RecoversJournalWithLegacyChecksum) {
+    const uint64_t epoch = 7;
+    const uint64_t addr = 16;
+    const std::vector<uint8_t> payload = {'l', 'e', 'g', 'a', 'c', 'y'};
+    auto record = [&](compio::WalRecordType type, uint64_t at, const std::vector<uint8_t> &data) {
+        std::vector<uint8_t> out(1 + 8 + 8 + 8);
+        out[0] = static_cast<uint8_t>(type);
+        for (int i = 0; i < 8; ++i) {
+            out[1 + i] = static_cast<uint8_t>(epoch >> (8 * i));
+            out[9 + i] = static_cast<uint8_t>(at >> (8 * i));
+            out[17 + i] = static_cast<uint8_t>(static_cast<uint64_t>(data.size()) >> (8 * i));
+        }
+        uint32_t checksum = compio::fnv1a_32(out.data(), out.size());
+        if (!data.empty()) checksum = compio::fnv1a_32_continue(checksum, data.data(), data.size());
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(checksum >> (8 * i)));
+        out.insert(out.end(), data.begin(), data.end());
+        return out;
+    };
+    {
+        std::ofstream wal(wal_filename, std::ios::binary);
+        for (const auto &r : {record(compio::WalRecordType::BLOCK, addr, payload),
+                              record(compio::WalRecordType::COMMIT, 0, {})}) {
+            wal.write(reinterpret_cast<const char *>(r.data()), static_cast<std::streamsize>(r.size()));
+        }
+    }
+    FILE *archive = fopen(filename, "wb+");
+    ASSERT_NE(archive, nullptr);
+    compio::WalManager wal(filename);
+    ASSERT_TRUE(wal.recover(archive, epoch));
+
+    std::vector<uint8_t> back(payload.size());
+    ASSERT_EQ(fseek(archive, static_cast<long>(addr), SEEK_SET), 0);
+    ASSERT_EQ(fread(back.data(), 1, back.size(), archive), back.size());
+    fclose(archive);
+    EXPECT_EQ(back, payload);
+}
+
+namespace {
+
+struct Recovered {
+    bool ok = false;
+    std::vector<compio::WalOp> ops;
+};
+
+Recovered recover_ops(const char *archive_path, uint64_t epoch) {
+    Recovered out;
+    FILE *archive = fopen(archive_path, "ab+");
+    if (!archive) return out;
+    compio::WalManager wal(archive_path);
+    std::vector<uint8_t> meta;
+    out.ok = wal.recover(archive, epoch, &meta, &out.ops);
+    fclose(archive);
+    return out;
+}
+
+}  // namespace
+
+TEST_F(WalFormatTest, OperationRecordsRoundTrip) {
+    using compio::WalRecordType;
+    std::ofstream(filename, std::ios::binary) << "archive";
+    {
+        compio::WalManager wal(filename);
+        ASSERT_TRUE(wal.open());
+        wal.set_epoch(3);
+        wal.begin_transaction();
+        ASSERT_TRUE(wal.log_op(WalRecordType::CREATE, "a", 0, 0, nullptr));
+        ASSERT_TRUE(wal.log_op(WalRecordType::WRITE, "a", 5, 3, "xyz"));
+        ASSERT_TRUE(wal.log_op(WalRecordType::INSERT, "a", 1, 2, "in"));
+        ASSERT_TRUE(wal.log_op(WalRecordType::ERASE, "a", 2, 4, nullptr));
+        ASSERT_TRUE(wal.log_op(WalRecordType::REMOVE, "a", 0, 0, nullptr));
+        ASSERT_TRUE(wal.commit_transaction());
+    }
+    const auto journal_size = fs::file_size(wal_filename);
+    const Recovered r = recover_ops(filename, 3);
+    ASSERT_TRUE(r.ok);
+    ASSERT_EQ(r.ops.size(), 5u);
+    EXPECT_EQ(r.ops[0].type, WalRecordType::CREATE);
+    EXPECT_EQ(r.ops[0].name, "a");
+    EXPECT_EQ(r.ops[1].type, WalRecordType::WRITE);
+    EXPECT_EQ(r.ops[1].pos, 5u);
+    EXPECT_EQ(r.ops[1].size, 3u);
+    EXPECT_EQ(r.ops[1].data, (std::vector<uint8_t>{'x', 'y', 'z'}));
+    EXPECT_EQ(r.ops[2].type, WalRecordType::INSERT);
+    EXPECT_EQ(r.ops[2].data, (std::vector<uint8_t>{'i', 'n'}));
+    EXPECT_EQ(r.ops[3].type, WalRecordType::ERASE);
+    EXPECT_EQ(r.ops[3].pos, 2u);
+    EXPECT_EQ(r.ops[3].size, 4u);
+    EXPECT_TRUE(r.ops[3].data.empty());
+    EXPECT_EQ(r.ops[4].type, WalRecordType::REMOVE);
+    EXPECT_EQ(fs::file_size(filename), 7u);
+    EXPECT_EQ(fs::file_size(wal_filename), journal_size);
+}
+
+// A second recovery must not find the half batch behind a later COMMIT.
+TEST_F(WalFormatTest, UncommittedTailIsCutFromTheJournal) {
+    using compio::WalRecordType;
+    uint64_t committed = 0;
+    {
+        compio::WalManager wal(filename);
+        ASSERT_TRUE(wal.open());
+        wal.set_epoch(3);
+        wal.begin_transaction();
+        ASSERT_TRUE(wal.log_op(WalRecordType::WRITE, "a", 0, 1, "x"));
+        ASSERT_TRUE(wal.commit_transaction());
+        committed = wal.get_size();
+        ASSERT_TRUE(wal.log_op(WalRecordType::WRITE, "a", 1, 1, "y"));
+    }
+    ASSERT_EQ(recover_ops(filename, 3).ops.size(), 1u);
+    EXPECT_EQ(fs::file_size(wal_filename), committed);
+    {
+        compio::WalManager wal(filename);
+        ASSERT_TRUE(wal.open());
+        wal.set_epoch(3);
+        wal.begin_transaction();
+        ASSERT_TRUE(wal.commit_transaction());
+    }
+    EXPECT_EQ(recover_ops(filename, 3).ops.size(), 1u);
+}
+
+TEST_F(WalFormatTest, LargeWriteIsSplit) {
+    using compio::WalRecordType;
+    constexpr uint64_t chunk = 32ULL << 20;
+    std::vector<uint8_t> data(chunk + (8 << 20));
+    for (size_t i = 0; i < data.size(); i += 4096) data[i] = static_cast<uint8_t>(i >> 12);
+    {
+        compio::WalManager wal(filename);
+        ASSERT_TRUE(wal.open());
+        wal.set_epoch(1);
+        wal.begin_transaction();
+        ASSERT_TRUE(wal.log_op(WalRecordType::WRITE, "big", 100, data.size(), data.data()));
+        ASSERT_TRUE(wal.commit_transaction());
+    }
+    const Recovered r = recover_ops(filename, 1);
+    ASSERT_TRUE(r.ok);
+    ASSERT_EQ(r.ops.size(), 2u);
+    EXPECT_EQ(r.ops[0].pos, 100u);
+    EXPECT_EQ(r.ops[1].pos, 100u + chunk);
+    std::vector<uint8_t> joined = r.ops[0].data;
+    joined.insert(joined.end(), r.ops[1].data.begin(), r.ops[1].data.end());
+    EXPECT_TRUE(joined == data);
+}
+
+// An older library takes an unknown record for a block image: the seek must fail.
+TEST_F(WalFormatTest, OperationRecordAddressIsUnseekable) {
+    {
+        compio::WalManager wal(filename);
+        ASSERT_TRUE(wal.open());
+        ASSERT_TRUE(wal.log_op(compio::WalRecordType::WRITE, "a", 0, 1, "x"));
+    }
+    std::ifstream f(wal_filename, std::ios::binary);
+    uint8_t fields[17];
+    ASSERT_TRUE(f.read(reinterpret_cast<char *>(fields), sizeof(fields)));
+    for (int i = 9; i < 17; ++i) EXPECT_EQ(fields[i], 0xFF);
 }

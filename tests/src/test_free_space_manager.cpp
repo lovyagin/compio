@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <random>
 #include <vector>
 
 #include "compio/allocator.hpp"
@@ -224,4 +225,44 @@ TEST(FreeSpaceManagerScaleTest, ManyRegions) {
         ASSERT_TRUE(loaded.add_free_block(i * STEP, 64));
     }
     EXPECT_EQ(loaded.free_region_count(), REGIONS);
+}
+
+// First fit must return what a plain scan for the lowest fitting gap returns, across many
+// chunks of the file and after regions are merged, split and removed.
+TEST_F(FreeSpaceManagerTest, FirstFitMatchesLinearScan) {
+    constexpr uint64_t unit = 512;
+    constexpr uint64_t units = (64ull << 20) / unit;
+    std::vector<bool> free_units(units, false);
+    std::mt19937_64 rng(7);
+
+    auto set_range = [&](uint64_t first, uint64_t count, bool value) {
+        for (uint64_t i = 0; i < count; ++i)
+            free_units[first + i] = value;
+    };
+    auto expected = [&](uint64_t count) -> uint64_t {
+        uint64_t run = 0;
+        for (uint64_t i = 0; i < units; ++i) {
+            run = free_units[i] ? run + 1 : 0;
+            if (run == count)
+                return (i + 1 - count) * unit;
+        }
+        return UINT64_MAX;
+    };
+
+    for (int step = 0; step < 4000; ++step) {
+        const uint64_t count = 1 + rng() % (step % 7 == 0 ? 600 : 40);
+        if (rng() % 3 != 0) {
+            const uint64_t start = rng() % (units - count);
+            bool clear = true;
+            for (uint64_t i = 0; i < count && clear; ++i)
+                clear = !free_units[start + i];
+            if (clear && manager.add_free_block(start * unit, count * unit))
+                set_range(start, count, true);
+        } else {
+            const uint64_t want = expected(count);
+            ASSERT_EQ(manager.allocate_block(count * unit, allocation_strategy::FIRST_FIT), want) << "step " << step;
+            if (want != UINT64_MAX)
+                set_range(want / unit, count, false);
+        }
+    }
 }

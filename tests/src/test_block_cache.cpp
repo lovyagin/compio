@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -168,13 +171,130 @@ TEST(TwoQueueCacheTest, ShiftedRangeForgetsRememberedKeys) {
     for (int i = 0; i < 9; i++) c.put(i, i);
     ASSERT_FALSE(c.exists(0));
 
-    // Keys 0..3 now name other entries; what was known about key 0 is void.
-    c.add_to_range(1000, 0, 3);
+    // Keys 0..8 now name other entries; what was known about key 0 is void.
+    c.add_to_range(1000, 0, 8);
     EXPECT_TRUE(c.exists(1001));
 
     c.put(0, 0);
     for (int i = 100; i < 108; i++) c.put(i, i);
     EXPECT_FALSE(c.exists(0)) << "key 0 was treated as a returning entry";
+}
+
+TEST(TwoQueueCacheTest, ShiftKeepsQueueOrder) {
+    plain_cache c(16);
+    for (int i = 0; i < 16; i++) c.put(i, i);
+    for (int i = 100; i < 116; i++) c.put(i, i);
+    for (int i = 8; i < 16; i++) c.put(i, i);
+    EXPECT_TRUE(c.get(8).has_value());
+    for (int i = 100; i < 104; i++) c.put(i, i);
+
+    // The state of MainQueueIsLeastRecentlyUsed with its main queue moved down
+    // by 8; the remembered keys 104..111 lie outside the range and stay.
+    c.add_to_range(-8, 8, 103);
+    for (int i = 0; i < 8; i++) ASSERT_TRUE(c.exists(i)) << i;
+
+    c.put(104, 104);
+    EXPECT_FALSE(c.exists(1));
+    c.put(105, 105);
+    EXPECT_FALSE(c.exists(2));
+    EXPECT_TRUE(c.exists(0));
+    EXPECT_TRUE(c.exists(3));
+    EXPECT_EQ(c.size(), 16u);
+}
+
+TEST(TwoQueueCacheTest, RemovalHookGetsShiftedKey) {
+    std::vector<int> left;
+    plain_cache c(8, {}, [&](const int &key, int &, plain_cache::handle h) {
+        if (!h) left.push_back(key);
+    });
+    for (int i = 0; i < 10; i++) c.put(i, i);
+    c.add_to_range(100, 5, 9);
+    for (int i = 200; i < 210; i++) c.put(i, i);
+
+    for (int key : {105, 106, 107, 108, 109}) {
+        EXPECT_NE(std::find(left.begin(), left.end(), key), left.end()) << key;
+    }
+    for (int key : {5, 6, 7, 8, 9}) {
+        EXPECT_EQ(std::find(left.begin(), left.end(), key), left.end()) << key;
+    }
+
+    left.clear();
+    c.clear();
+    std::sort(left.begin(), left.end());
+    EXPECT_EQ(left, (std::vector<int>{202, 203, 204, 205, 206, 207, 208, 209}));
+}
+
+TEST(TwoQueueCacheTest, KeyOfFollowsShift) {
+    std::vector<plain_cache::handle> placed;
+    plain_cache c(16, {}, [&](const int &, int &, plain_cache::handle h) {
+        if (h) placed.push_back(h);
+    });
+    for (int i = 0; i < 10; i++) c.put(i, i);
+    ASSERT_EQ(placed.size(), 10u);
+    const auto h = placed[5];
+    EXPECT_EQ(c.live_key(h, 0), 5);
+
+    c.add_to_range(100, 5, 9);
+    EXPECT_EQ(c.live_key(h, 0), 105);
+    EXPECT_EQ(c.live_key(nullptr, 42), 42);
+    EXPECT_EQ(c.get(105), std::optional<int>(5));
+    EXPECT_FALSE(c.exists(5));
+}
+
+// A key as the block cache has it: the file picks the shard, a shift moves the
+// position.
+struct file_pos {
+    int file;
+    int64_t pos;
+    bool operator<(const file_pos &o) const { return file != o.file ? file < o.file : pos < o.pos; }
+    file_pos operator+(int64_t addition) const { return {file, pos + addition}; }
+};
+struct by_file {
+    size_t operator()(const file_pos &key) const { return static_cast<size_t>(key.file); }
+};
+
+TEST(SharedCacheBudgetTest, ShiftMovesOnlyItsShard) {
+    cache::sharded_lru_2q_cache<file_pos, int, std::less<>, by_file> c(128);
+    for (int item = 0; item < 8; item++) {
+        c.put({1, item}, item);
+        c.put({2, item}, item);
+    }
+    c.add_to_range(100, {1, 4}, {1, 7});
+    for (int item = 0; item < 4; item++) EXPECT_TRUE(c.exists({1, item})) << item;
+    for (int item = 4; item < 8; item++) {
+        EXPECT_FALSE(c.exists({1, item})) << item;
+        EXPECT_EQ(c.get({1, item + 100}), std::optional<int>(item));
+    }
+    for (int item = 0; item < 8; item++) EXPECT_TRUE(c.exists({2, item})) << item;
+}
+
+// Files whose hashes collide share a shard, so a shift there has another
+// file's keys above it.
+TEST(SharedCacheBudgetTest, ShiftLeavesFileInSameShardAlone) {
+    cache::sharded_lru_2q_cache<file_pos, int, std::less<>, by_file> c(128);
+    const int neighbour = 1 + 64;
+    for (int item = 0; item < 8; item++) {
+        c.put({1, item}, item);
+        c.put({neighbour, item}, 100 + item);
+    }
+    c.add_to_range(100, {1, 4}, {1, 7});
+    c.add_to_range(-2, {1, 104}, {1, 107});
+    for (int item = 0; item < 4; item++) EXPECT_EQ(c.get({1, item}), std::optional<int>(item)) << item;
+    for (int item = 4; item < 8; item++) EXPECT_EQ(c.get({1, item + 98}), std::optional<int>(item)) << item;
+    for (int item = 0; item < 8; item++) EXPECT_EQ(c.get({neighbour, item}), std::optional<int>(100 + item)) << item;
+    EXPECT_EQ(c.size(), 16u);
+}
+
+TEST(SharedCacheBudgetTest, ShiftAcrossFilesReachesEveryShard) {
+    cache::sharded_lru_2q_cache<file_pos, int, std::less<>, by_file> c(128);
+    for (int item = 0; item < 8; item++) {
+        c.put({1, item}, item);
+        c.put({2, item}, 100 + item);
+    }
+    c.add_to_range(100, {1, 4}, {2, 7});
+    for (int item = 0; item < 4; item++) EXPECT_EQ(c.get({1, item}), std::optional<int>(item)) << item;
+    for (int item = 4; item < 8; item++) EXPECT_EQ(c.get({1, item + 100}), std::optional<int>(item)) << item;
+    for (int item = 0; item < 8; item++) EXPECT_EQ(c.get({2, item + 100}), std::optional<int>(100 + item)) << item;
 }
 
 TEST(SharedCacheBudgetTest, SingleShardCanUseWholeCache) {
@@ -251,6 +371,37 @@ TEST(BlockCacheTest, EraseDoesNotRedirectReadsAfterOperationEnds) {
         remove(fn);
         remove((std::string(fn) + ".wal").c_str());
     }
+}
+
+TEST(BlockCacheTest, GrowReusesSpareCapacity) {
+    char fn[256];
+    generate_tmp_fn(fn, sizeof(fn));
+    const auto cfg = counting_config();
+    compio_archive *ar = compio_open_archive(fn, "w+", &cfg);
+    ASSERT_NE(ar, nullptr);
+    auto *file = compio_open_file("data", ar);
+    ASSERT_NE(file, nullptr);
+    const std::string data(256, 'a');
+    ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
+    compio_flush(ar);
+    const compio::tree_key key{file->hash, 0};
+    const auto val = ar->index->get(key);
+    ASSERT_TRUE(val);
+    {
+        auto b = ar->block_reader->read_block(val->addr, key);
+        ASSERT_NE(b, nullptr);
+        b->grow(512);
+        const uint8_t *buffer = static_cast<const compio::block &>(*b).data();
+        b->shrink(384);
+        b->grow(512);
+        EXPECT_EQ(static_cast<const compio::block &>(*b).data(), buffer);
+        EXPECT_EQ(std::string(reinterpret_cast<const char *>(buffer), data.size()), data);
+        b->shrink(data.size());
+    }
+    EXPECT_EQ(compio_close_file(file), COMPIO_SUCCESS);
+    EXPECT_EQ(compio_close_archive(ar), COMPIO_SUCCESS);
+    remove(fn);
+    remove((std::string(fn) + ".wal").c_str());
 }
 
 // One logical file used to get 1/64 of cache_size__blocks, because the cache is
@@ -573,4 +724,149 @@ TEST(SharedCacheBudgetTest, RejectedShardDoesNotPreventEvictionFromOtherShards) 
     EXPECT_TRUE(c.exists({0, 0}));
     EXPECT_FALSE(c.exists({1, 1}));
     EXPECT_TRUE(c.exists({1, 2}));
+}
+
+namespace {
+
+constexpr size_t kBlock = 4096;
+
+struct two_block_archive {
+    char name[256];
+    compio_archive *archive = nullptr;
+    compio_file *file = nullptr;
+
+    explicit two_block_archive(int cache_blocks) {
+        compio_config cfg;
+        compio_build_default_config(&cfg);
+        cfg.cache_size__blocks = cache_blocks;
+        // A write through the journal ends with the blocks written out.
+        cfg.enable_wal = false;
+        cfg.block_size = kBlock;
+        cfg.block_size__minimum = 512;
+        cfg.block_size__maximum = 4 * kBlock;
+        generate_tmp_fn(name, sizeof(name));
+        archive = compio_open_archive(name, "w+", &cfg);
+        file = compio_open_file("data", archive);
+        const std::string content = std::string(kBlock, 'a') + std::string(kBlock, 'x');
+        compio_write(content.data(), content.size(), file);
+        compio_flush(archive);
+    }
+    ~two_block_archive() {
+        compio_close_file(file);
+        compio_close_archive(archive);
+        remove(name);
+        remove((std::string(name) + ".wal").c_str());
+    }
+};
+
+std::string read_at(compio_file *file, uint64_t pos, size_t size) {
+    std::string out(size, '\0');
+    compio_seek(file, pos, COMPIO_SEEK_SET);
+    out.resize(compio_read(out.data(), size, file));
+    return out;
+}
+
+} // namespace
+
+// A read can evict a modified block, which moves it; the next read must not
+// follow the address the previous one saw.
+TEST(BlockCacheCoherency, ReadAfterAReadThatMovedABlock) {
+    for (int cache_blocks : {0, 1}) {
+        two_block_archive a(cache_blocks);
+        const std::string patch(kBlock, 'b');
+        compio_seek(a.file, 0, COMPIO_SEEK_SET);
+        ASSERT_EQ(compio_write(patch.data(), patch.size(), a.file), patch.size());
+
+        EXPECT_EQ(read_at(a.file, kBlock, 16), std::string(16, 'x')) << "cache_blocks=" << cache_blocks;
+        EXPECT_EQ(read_at(a.file, 0, 16), std::string(16, 'b')) << "cache_blocks=" << cache_blocks;
+    }
+}
+
+TEST(BlockCacheCoherency, ReadAfterAnInsertThroughAnotherHandle) {
+    two_block_archive a(8);
+    compio_file *other = compio_open_file("data", a.archive);
+    ASSERT_NE(other, nullptr);
+    ASSERT_EQ(read_at(other, 0, 16), std::string(16, 'a'));
+
+    const std::string head(kBlock, 'c');
+    compio_seek(a.file, 0, COMPIO_SEEK_SET);
+    ASSERT_EQ(compio_insert(head.data(), head.size(), a.file), head.size());
+
+    EXPECT_EQ(read_at(other, kBlock, 16), std::string(16, 'a'));
+    compio_close_file(other);
+}
+
+TEST(BlockCacheCoherency, HandlesOfOneFileShareItsSize) {
+    two_block_archive a(8);
+    compio_file *other = compio_open_file("data", a.archive);
+    ASSERT_NE(other, nullptr);
+
+    const std::string tail(kBlock, 't');
+    compio_seek(a.file, 0, COMPIO_SEEK_END);
+    ASSERT_EQ(compio_write(tail.data(), tail.size(), a.file), tail.size());
+    EXPECT_EQ(compio_get_size(other), 3 * kBlock);
+
+    ASSERT_EQ(compio_write("o", 1, other), 1u);
+    EXPECT_EQ(compio_get_size(a.file), 3 * kBlock);
+    EXPECT_EQ(read_at(a.file, 2 * kBlock, 16), std::string(16, 't'));
+
+    compio_seek(a.file, 0, COMPIO_SEEK_SET);
+    ASSERT_EQ(compio_erase(kBlock, a.file), kBlock);
+    EXPECT_EQ(compio_get_size(other), 2 * kBlock);
+    compio_close_file(other);
+}
+
+// A sequential read reads the blocks ahead of it in one go; a modified block
+// that this evicts is written elsewhere, and the bytes it left in the window
+// must not come back as its content.
+TEST(BlockCacheCoherency, ReadAheadSkipsBlocksMovedWhileItRuns) {
+    constexpr size_t kBlocks = 96;
+    char name[256];
+    generate_tmp_fn(name, sizeof(name));
+    compio_config cfg;
+    compio_build_default_config(&cfg);
+    cfg.block_size = kBlock;
+    cfg.block_size__minimum = 512;
+    cfg.block_size__maximum = 4 * kBlock;
+    cfg.cache_size__blocks = 64;
+
+    std::string expected;
+    for (size_t i = 0; i < kBlocks; ++i) expected += std::string(kBlock, static_cast<char>('0' + i % 64));
+    {
+        compio_archive *archive = compio_open_archive(name, "w+", &cfg);
+        ASSERT_NE(archive, nullptr);
+        compio_file *file = compio_open_file("data", archive);
+        ASSERT_EQ(compio_write(expected.data(), expected.size(), file), expected.size());
+        compio_close_file(file);
+        compio_close_archive(archive);
+    }
+
+    compio_archive *archive = compio_open_archive(name, "r+", &cfg);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("data", archive);
+    // A transaction keeps blocks 3 and 4 modified in the cache, oldest there.
+    ASSERT_EQ(compio_begin_transaction(archive), COMPIO_SUCCESS);
+    const std::string patch(100, 'Z');
+    for (size_t at : {3 * kBlock + 10, 4 * kBlock + 10}) {
+        compio_seek(file, at, COMPIO_SEEK_SET);
+        ASSERT_EQ(compio_write(patch.data(), patch.size(), file), patch.size());
+        expected.replace(at, patch.size(), patch);
+    }
+    // Blocks read backwards, which reads nothing ahead, fill the cache, so
+    // the second block read ahead from block 1 evicts block 3.
+    for (size_t i = kBlocks - 1; i >= kBlocks - 60; --i) {
+        ASSERT_EQ(read_at(file, i * kBlock, 16), expected.substr(i * kBlock, 16));
+    }
+
+    compio_seek(file, 0, COMPIO_SEEK_SET);
+    std::string got;
+    std::string part(kBlock / 2, '\0');
+    while (compio_read(part.data(), part.size(), file) == part.size()) got += part;
+    EXPECT_TRUE(got == expected);
+    ASSERT_EQ(compio_commit_transaction(archive), COMPIO_SUCCESS);
+
+    compio_close_file(file);
+    compio_close_archive(archive);
+    remove(name);
+    remove((std::string(name) + ".wal").c_str());
 }

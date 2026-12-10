@@ -24,8 +24,16 @@
 
 namespace compio {
 
-class WalManager;
 class block;
+
+// The block cache is sharded by file identity (tree_key::hash) so concurrent
+// reads of different files hit independent shards instead of serializing on
+// one cache mutex. Position shifts keep the same hash, so entries never
+// migrate shards.
+struct shard_by_hash {
+    size_t operator()(const tree_key &k) const { return static_cast<size_t>(k.hash); }
+};
+using block_cache = cache::sharded_lru_2q_cache<tree_key, std::shared_ptr<block>, tree_key_comparator, shard_by_hash>;
 
 struct context_t {
     FILE *file;
@@ -33,8 +41,10 @@ struct context_t {
     btree *index;
     compressor_set *compressors;
     std::mutex *io_mutex;
-    WalManager *wal;
     compio_checksum_type checksum_type;
+    // Cached blocks read their position from it: a shift moves the keys there
+    // without visiting the blocks.
+    const block_cache *cache = nullptr;
     // Range operations can hold addresses that become stale during cache eviction.
     // Successful write-back records replacements until the operation finishes.
     std::map<tree_key, uint64_t> temporary_index;
@@ -58,14 +68,13 @@ struct context_t {
     context_t& operator=(const context_t&) = delete;
 
     context_t(FILE *file, block_allocator *allocator, btree *index,
-              compressor_set *compressors, std::mutex *io_mutex, compio::WalManager *wal,
+              compressor_set *compressors, std::mutex *io_mutex,
               compio_checksum_type checksum_type)
         : file(file),
           allocator(allocator),
           index(index),
           compressors(compressors),
           io_mutex(io_mutex),
-          wal(wal),
           checksum_type(checksum_type) {}
 };
 
@@ -83,11 +92,15 @@ struct context_t {
  */
 class block {
     context_t &context;
+    // While the block is cached its key lives in the cache node at _handle;
+    // _key keeps the hash and receives the position when the block leaves.
     tree_key _key;
+    block_cache::handle _handle = nullptr;
     uint64_t _addr;
     uint64_t _c_size;
     std::unique_ptr<uint8_t[]> _data;
     uint64_t _size;
+    uint64_t _capacity = 0; // of _data, so that appends do not copy the block every time
     bool _is_modified;
     bool _is_removed;
     bool _is_valid;
@@ -97,6 +110,8 @@ class block {
         context.mark_dirty(this);
     }
     uint32_t _codec = storage_block::codec_stored;
+
+    void load(storage_block &stored);
 
 public:
     /**
@@ -111,6 +126,7 @@ public:
      * @param addr File address where the block is stored
      */
     block(context_t &context, const tree_key &key, uint64_t addr);
+    block(context_t &context, const tree_key &key, uint64_t addr, storage_block &stored);
 
     /**
      * @brief Construct a new empty block in memory
@@ -154,13 +170,24 @@ public:
     /**
      * @brief The compression half of write_back(): no shared state is touched,
      * so blocks may be packed on several threads at once
+     *
+     * @param key The block's key, taken by the caller before packing
      */
-    void pack(storage_block &packed) const;
+    void pack(storage_block &packed, const tree_key &key) const;
 
     /**
      * @brief The rest of write_back(): place a block made by pack() and index it
      */
     bool store(storage_block &packed);
+
+    /** @brief Allocate file space for a block made by pack(); UINT64_MAX on failure */
+    uint64_t place(const storage_block &packed);
+
+    /**
+     * @brief Index the block at an address from place() once its bytes are written;
+     * on failure the address is released
+     */
+    bool index_at(uint64_t addr, uint64_t c_size, uint32_t codec);
 
     /**
      * @brief Get read-only access to block data
@@ -220,21 +247,11 @@ public:
     void remove();
 
     /**
-     * @brief Shift the block's key by the specified amount
-     *
-     * Adjusts the block's key by adding the specified value. This is used
-     * when inserting or deleting data that affects the position of subsequent
-     * blocks. The block is marked as modified.
-     *
-     * @param addition The amount to add to the key (can be positive or negative, but not zero)
-     */
-    void shift_key(int64_t addition);
-
-    /**
      * @brief Set a new key for the block
      *
      * Changes the block's key to the specified value. If the new key is different
-     * from the current key, the block is marked as modified.
+     * from the current key, the block is marked as modified. A cached block is
+     * renamed through storage_block_reader::rename_block instead.
      *
      * @param new_key The new key to assign to this block
      */
@@ -243,9 +260,15 @@ public:
     /**
      * @brief Get the block's key
      *
-     * @return Const reference to the tree key identifying this block
+     * @return The tree key identifying this block, with every shift applied
      */
-    const tree_key &key() const;
+    tree_key key() const;
+
+    /**
+     * @brief Called by the cache under its lock: h is the block's node when it
+     * enters the cache, nullptr when it leaves with key as its final key
+     */
+    void placed(const tree_key &key, block_cache::handle h);
 
     /**
      * @brief Get the uncompressed size of the block
@@ -293,21 +316,14 @@ public:
  * - Range operations for key shifting
  */
 class storage_block_reader {
-    // Shard the block cache by file identity (tree_key::hash) so concurrent
-    // reads of different files hit independent shards instead of serializing on
-    // one cache mutex. Position shifts keep the same hash, so entries never
-    // migrate shards.
-    struct shard_by_hash {
-        size_t operator()(const tree_key &k) const { return static_cast<size_t>(k.hash); }
-    };
     // Declared before the cache: blocks unregister from it when destroyed.
     context_t context;
-    cache::sharded_lru_2q_cache<tree_key, std::shared_ptr<block>, tree_key_comparator, shard_by_hash>
-        cache;
+    block_cache cache;
     std::atomic<int> write_error{0};
     std::atomic<bool> flush_failed{false};
-    // Compresses the blocks of one write-back on several threads.
-    detail::work_pool packers;
+    // Compresses the blocks of one write-back, and decompresses the blocks of one
+    // read-ahead window, on several threads.
+    detail::work_pool coders;
     const size_t max_blocks;
 
     bool prepare_eviction(const std::shared_ptr<block> &b);
@@ -327,7 +343,7 @@ public:
      * @param max_size Maximum number of blocks to keep in the LRU cache
      */
     storage_block_reader(FILE *file, block_allocator *allocator, btree *index,
-                         compressor_set *compressors, int max_size, std::mutex *io_mutex, compio::WalManager *wal,
+                         compressor_set *compressors, int max_size, std::mutex *io_mutex,
                          compio_checksum_type checksum_type, unsigned compression_threads = 1);
 
     storage_block_reader(const storage_block_reader &) = delete;
@@ -348,6 +364,33 @@ public:
      * @return Shared pointer to the block, or nullptr if the block is invalid
      */
     std::shared_ptr<block> read_block(uint64_t addr, tree_key key);
+
+    /** @brief Whether a read-ahead window is decompressed on several threads */
+    bool decodes_in_parallel() const;
+
+    /**
+     * @brief Whether a block stored at next_addr can follow, in one read, the block at
+     * prev_addr whose original size is prev_size: the stored size is bounded by it
+     */
+    static bool stored_next_to(uint64_t prev_addr, uint64_t prev_size, uint64_t next_addr) {
+        return next_addr > prev_addr && next_addr - prev_addr <= STORAGE_BLOCK_METASIZE + prev_size;
+    }
+
+    /**
+     * @brief Read a block together with the blocks stored right after it, in one read
+     *
+     * The blocks read along that are not cached yet go into the cache, while the index
+     * stays at the version the entries were taken from.
+     * @param next_keys keys of the blocks that follow, in index order
+     * @param next_vals their index entries
+     * @param count number of following blocks
+     * @param until_pos position in the file the blocks read along start before
+     * @param max_window most bytes to read
+     * @param index_version version of the index the entries were taken from
+     */
+    std::shared_ptr<block> read_block_ahead(tree_key key, tree_val val, const tree_key *next_keys,
+                                            const tree_val *next_vals, size_t count, uint64_t until_pos,
+                                            size_t max_window, uint64_t index_version);
 
     /**
      * @brief Create a new block in memory
@@ -376,11 +419,15 @@ public:
     bool flush_cache();
 
     bool has_write_error() const { return write_error.load() != 0 || flush_failed.load(); }
+    bool has_dirty_blocks() {
+        std::lock_guard<std::mutex> lock(context.dirty_mutex);
+        return !context.dirty.empty();
+    }
 
     /**
      * @brief With several compression threads, write the dirty blocks out as a
-     *        group once they fill half of the cache, so that an eviction (which
-     *        writes one block) seldom has to compress
+     *        group once they fill a quarter of the cache. An eviction writes one
+     *        block, and takes the oldest quarter of the cache first
      */
     bool write_back_if_crowded();
     bool cache_empty() const { return cache.size() == 0; }
@@ -432,8 +479,7 @@ public:
      * Updates all block keys within the specified range by adding the
      * specified offset. This operation affects:
      * - Temporary index entries
-     * - Cached blocks (updates their internal keys)
-     * - Cache internal structure
+     * - Cached blocks, whose keys the cache moves in O(log n)
      *
      * This is typically used when inserting or deleting data that affects
      * the position of subsequent blocks.
@@ -483,9 +529,9 @@ extern long long bm_n_blocks;
 
 #ifdef COMPIO_BENCHMARK_COMPRESSION_BYTES
 /** Number of compressed bytes (used in benchmarking) */
-extern long long bm_n_compressed_bytes;
+extern std::atomic<long long> bm_n_compressed_bytes;
 /** Number of decompressed bytes (used in benchmarking) */
-extern long long bm_n_decompressed_bytes;
+extern std::atomic<long long> bm_n_decompressed_bytes;
 #endif
 
 } // namespace compio

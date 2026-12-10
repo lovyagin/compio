@@ -31,7 +31,11 @@
 #include <sys/param.h>
 #endif
 
-#if defined(__SSE4_2__)
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#include <immintrin.h>
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#elif defined(__SSE4_2__)
 #include <nmmintrin.h>
 #endif
 
@@ -123,87 +127,286 @@ static uint32_t crc32c_sw(uint32_t crc, const uint8_t *data, size_t size) {
 }
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
-    #pragma GCC push_options
-    #pragma GCC target("sse4.2")
-    #include <nmmintrin.h>
-    #pragma GCC pop_options
-    
-    #define COMPIO_HAVE_SSE42 1
-    
-    __attribute__((target("sse4.2")))
-    static uint32_t crc32c_hw(uint32_t crc, const uint8_t *data, size_t size) {
-        uint64_t c = ~crc;
-        const uint8_t *p = data;
-        
-        // Align to 8 bytes (optional optimization, but good for u64)
-        while (size > 0 && ((uintptr_t)p & 7) != 0) {
-            c = _mm_crc32_u8((uint32_t)c, *p++);
-            size--;
-        }
-        
-        // Process 64-bit chunks
-        while (size >= 8) {
-            uint64_t chunk;
-            std::memcpy(&chunk, p, sizeof(chunk));
-            c = _mm_crc32_u64(c, chunk);
-            p += 8;
-            size -= 8;
-        }
-        
-        // Process remaining bytes
-        while (size > 0) {
-            c = _mm_crc32_u8((uint32_t)c, *p++);
-            size--;
-        }
-        
-        return ~(uint32_t)c;
-    }
+    #define COMPIO_HAVE_HW_CRC 1
+    #define COMPIO_HAVE_VPCLMUL 1
+    #define COMPIO_HW_CRC_TARGET __attribute__((target("sse4.2")))
 
-#elif defined(_MSC_VER)
-    #define COMPIO_HAVE_SSE42 1
-    
-    static uint32_t crc32c_hw(uint32_t crc, const uint8_t *data, size_t size) {
-        // MSVC's _mm_crc32_u64 takes unsigned __int64
-        unsigned __int64 c = ~static_cast<unsigned __int64>(crc);
-        const uint8_t *p = data;
-        
-        #if defined(_M_X64) || defined(_M_AMD64)
-        // Process 64-bit chunks (x64 only)
-        // Align to 8 bytes
-        while (size > 0 && ((uintptr_t)p & 7) != 0) {
-            c = _mm_crc32_u8((unsigned int)c, *p++);
-            size--;
-        }
-        
-        while (size >= 8) {
-            // MSVC intrinsics handle unaligned loads on x64 usually, but memcpy is safer or explicit cast if we trust alignment
-            // However, we aligned p above.
-            c = _mm_crc32_u64(c, *(const unsigned __int64*)p);
-            p += 8;
-            size -= 8;
-        }
-        #else
-        // x86 fallback to 32-bit chunks
-        while (size >= 4) {
-            c = _mm_crc32_u32((unsigned int)c, *(const unsigned int*)p);
-            p += 4;
-            size -= 4;
-        }
-        #endif
-        
-        // Process remaining bytes
-        while (size > 0) {
-            c = _mm_crc32_u8((unsigned int)c, *p++);
-            size--;
-        }
-        
-        return ~(uint32_t)c;
+    COMPIO_HW_CRC_TARGET static inline uint64_t crc32c_u64(uint64_t c, const uint8_t *p) {
+        uint64_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return _mm_crc32_u64(c, v);
+    }
+    COMPIO_HW_CRC_TARGET static inline uint64_t crc32c_u8(uint64_t c, uint8_t b) {
+        return _mm_crc32_u8(static_cast<uint32_t>(c), b);
+    }
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_AMD64))
+    #define COMPIO_HAVE_HW_CRC 1
+    #define COMPIO_HW_CRC_TARGET
+
+    static inline uint64_t crc32c_u64(uint64_t c, const uint8_t *p) {
+        unsigned __int64 v;
+        std::memcpy(&v, p, sizeof(v));
+        return _mm_crc32_u64(c, v);
+    }
+    static inline uint64_t crc32c_u8(uint64_t c, uint8_t b) {
+        return _mm_crc32_u8(static_cast<unsigned int>(c), b);
+    }
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    #define COMPIO_HAVE_HW_CRC 1
+    #define COMPIO_HW_CRC_TARGET
+
+    static inline uint64_t crc32c_u64(uint64_t c, const uint8_t *p) {
+        uint64_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return __crc32cd(static_cast<uint32_t>(c), v);
+    }
+    static inline uint64_t crc32c_u8(uint64_t c, uint8_t b) {
+        return __crc32cb(static_cast<uint32_t>(c), b);
     }
 #endif
 
+#if defined(COMPIO_HAVE_HW_CRC)
+// The crc32 instruction (crc32cx on arm64) has a latency of three cycles and a throughput of one,
+// so three independent lanes run about three times faster than one chain; the
+// lanes are joined by shifting a CRC over the zeros of the following lanes.
+static constexpr size_t crc32c_long = 8192;
+static constexpr size_t crc32c_short = 256;
+static uint32_t crc32c_long_shift[4][256];
+static uint32_t crc32c_short_shift[4][256];
+
+static uint32_t gf2_matrix_times(const uint32_t *mat, uint32_t vec) {
+    uint32_t sum = 0;
+    for (; vec; vec >>= 1, ++mat) {
+        if (vec & 1) sum ^= *mat;
+    }
+    return sum;
+}
+
+static void gf2_matrix_square(uint32_t *square, const uint32_t *mat) {
+    for (int n = 0; n < 32; ++n) square[n] = gf2_matrix_times(mat, mat[n]);
+}
+
+// Operator that feeds len zero bytes, len a power of two.
+static void crc32c_zeros_op(uint32_t *even, size_t len) {
+    uint32_t odd[32];
+    odd[0] = 0x82F63B78;
+    uint32_t row = 1;
+    for (int n = 1; n < 32; ++n) {
+        odd[n] = row;
+        row <<= 1;
+    }
+    gf2_matrix_square(even, odd);
+    gf2_matrix_square(odd, even);
+    do {
+        gf2_matrix_square(even, odd);
+        len >>= 1;
+        if (len == 0) return;
+        gf2_matrix_square(odd, even);
+        len >>= 1;
+    } while (len);
+    std::memcpy(even, odd, sizeof(odd));
+}
+
+static void crc32c_zeros(uint32_t zeros[4][256], size_t len) {
+    uint32_t op[32];
+    crc32c_zeros_op(op, len);
+    for (uint32_t n = 0; n < 256; ++n) {
+        zeros[0][n] = gf2_matrix_times(op, n);
+        zeros[1][n] = gf2_matrix_times(op, n << 8);
+        zeros[2][n] = gf2_matrix_times(op, n << 16);
+        zeros[3][n] = gf2_matrix_times(op, n << 24);
+    }
+}
+
+// A guarded static costs one load per call where std::call_once calls pthread_once.
+static void init_crc32c_shift() {
+    static const bool ready = [] {
+        crc32c_zeros(crc32c_long_shift, crc32c_long);
+        crc32c_zeros(crc32c_short_shift, crc32c_short);
+        return true;
+    }();
+    UNUSED(ready);
+}
+
+static inline uint64_t crc32c_shift(const uint32_t zeros[4][256], uint64_t crc) {
+    return zeros[0][crc & 0xff] ^ zeros[1][(crc >> 8) & 0xff] ^ zeros[2][(crc >> 16) & 0xff] ^
+           zeros[3][(crc >> 24) & 0xff];
+}
+
+template <size_t lane>
+COMPIO_HW_CRC_TARGET static inline uint64_t crc32c_lanes(uint64_t crc0, const uint8_t *&p, size_t &size,
+                                                        const uint32_t zeros[4][256]) {
+    while (size >= lane * 3) {
+        uint64_t crc1 = 0;
+        uint64_t crc2 = 0;
+        const uint8_t *const end = p + lane;
+        do {
+            crc0 = crc32c_u64(crc0, p);
+            crc1 = crc32c_u64(crc1, p + lane);
+            crc2 = crc32c_u64(crc2, p + lane * 2);
+            p += sizeof(uint64_t);
+        } while (p < end);
+        crc0 = crc32c_shift(zeros, crc0) ^ crc1;
+        crc0 = crc32c_shift(zeros, crc0) ^ crc2;
+        p += lane * 2;
+        size -= lane * 3;
+    }
+    return crc0;
+}
+
+#if defined(COMPIO_HAVE_VPCLMUL)
+static constexpr size_t crc32c_fold_min = 256;
+
+// x^n mod P, bit-reflected like the CRC itself.
+static constexpr uint32_t crc32c_xn(unsigned n) {
+    uint64_t r = 1;
+    for (unsigned i = 0; i < n; ++i) {
+        r <<= 1;
+        if (r >> 32) r ^= 0x11EDC6F41ull;
+    }
+    uint32_t reflected = 0;
+    for (int i = 0; i < 32; ++i) reflected |= static_cast<uint32_t>((r >> i) & 1) << (31 - i);
+    return reflected;
+}
+
+template <unsigned n>
+static constexpr uint32_t crc32c_xn_v = crc32c_xn(n);
+
+// Multiplier pair that carries a 128-bit lane forward over distance bytes.
+#define COMPIO_CRC32C_FOLD(distance) crc32c_xn_v<8 * (distance) + 31>, 0, crc32c_xn_v<8 * (distance) - 33>, 0
+
+alignas(16) static constexpr uint32_t crc32c_k256[4] = {COMPIO_CRC32C_FOLD(256)};
+alignas(16) static constexpr uint32_t crc32c_k64[4] = {COMPIO_CRC32C_FOLD(64)};
+// Carries the first three lanes of a 512-bit register onto the last one.
+alignas(64) static constexpr uint32_t crc32c_ktail[16] = {COMPIO_CRC32C_FOLD(48), COMPIO_CRC32C_FOLD(32),
+                                                          COMPIO_CRC32C_FOLD(16), 0, 0, 0, 0};
+
+#define COMPIO_VPCLMUL_TARGET __attribute__((target("avx512f,vpclmulqdq,pclmul,sse4.2")))
+
+COMPIO_VPCLMUL_TARGET static inline __m512i crc32c_fold512(__m512i x, __m512i k, __m512i next) {
+    return _mm512_ternarylogic_epi64(_mm512_clmulepi64_epi128(x, k, 0x00), _mm512_clmulepi64_epi128(x, k, 0x11), next,
+                                     0x96);
+}
+
+// Folds the data as sixteen 128-bit lanes with carry-less multiplication, which
+// moves 256 bytes per step where the crc32 lanes move 24, and hands the crc32
+// instruction the last 16 bytes of state.
+COMPIO_VPCLMUL_TARGET static uint64_t crc32c_vpclmul512(uint64_t c, const uint8_t *&p, size_t &size) {
+    __m512i x0 = _mm512_xor_si512(_mm512_loadu_si512(p), _mm512_zextsi128_si512(_mm_cvtsi32_si128(static_cast<int>(c))));
+    __m512i x1 = _mm512_loadu_si512(p + 64);
+    __m512i x2 = _mm512_loadu_si512(p + 128);
+    __m512i x3 = _mm512_loadu_si512(p + 192);
+    p += 256;
+    size -= 256;
+    const __m512i k256 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i *>(crc32c_k256)));
+    for (; size >= 256; p += 256, size -= 256) {
+        x0 = crc32c_fold512(x0, k256, _mm512_loadu_si512(p));
+        x1 = crc32c_fold512(x1, k256, _mm512_loadu_si512(p + 64));
+        x2 = crc32c_fold512(x2, k256, _mm512_loadu_si512(p + 128));
+        x3 = crc32c_fold512(x3, k256, _mm512_loadu_si512(p + 192));
+    }
+    const __m512i k64 = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i *>(crc32c_k64)));
+    x0 = crc32c_fold512(x0, k64, x1);
+    x0 = crc32c_fold512(x0, k64, x2);
+    x0 = crc32c_fold512(x0, k64, x3);
+    for (; size >= 64; p += 64, size -= 64) x0 = crc32c_fold512(x0, k64, _mm512_loadu_si512(p));
+    const __m512i tail = _mm512_load_si512(crc32c_ktail);
+    const __m512i y = _mm512_ternarylogic_epi64(_mm512_clmulepi64_epi128(x0, tail, 0x00),
+                                                _mm512_clmulepi64_epi128(x0, tail, 0x11),
+                                                _mm512_maskz_mov_epi64(0xc0, x0), 0x96);
+    const __m128i x = _mm_xor_si128(
+        _mm_xor_si128(_mm512_castsi512_si128(y), _mm512_extracti32x4_epi32(y, 1)),
+        _mm_xor_si128(_mm512_extracti32x4_epi32(y, 2), _mm512_extracti32x4_epi32(y, 3)));
+    c = _mm_crc32_u64(0, static_cast<uint64_t>(_mm_cvtsi128_si64(x)));
+    return _mm_crc32_u64(c, static_cast<uint64_t>(_mm_extract_epi64(x, 1)));
+}
+
+#define COMPIO_VPCLMUL256_TARGET __attribute__((target("avx2,vpclmulqdq,pclmul,sse4.2")))
+
+alignas(16) static constexpr uint32_t crc32c_k128[4] = {COMPIO_CRC32C_FOLD(128)};
+alignas(16) static constexpr uint32_t crc32c_k32[4] = {COMPIO_CRC32C_FOLD(32)};
+alignas(16) static constexpr uint32_t crc32c_k16[4] = {COMPIO_CRC32C_FOLD(16)};
+
+COMPIO_VPCLMUL256_TARGET static inline __m256i crc32c_fold256(__m256i x, __m256i k, __m256i next) {
+    return _mm256_xor_si256(
+        _mm256_xor_si256(_mm256_clmulepi64_epi128(x, k, 0x00), _mm256_clmulepi64_epi128(x, k, 0x11)), next);
+}
+
+COMPIO_VPCLMUL256_TARGET static inline __m256i crc32c_load256(const uint8_t *at) {
+    return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(at));
+}
+
+// The same folding on 256-bit registers, for CPUs with VPCLMULQDQ but without
+// AVX-512: eight lanes, 128 bytes per step.
+COMPIO_VPCLMUL256_TARGET static uint64_t crc32c_vpclmul256(uint64_t c, const uint8_t *&p, size_t &size) {
+    __m256i x0 = _mm256_xor_si256(crc32c_load256(p), _mm256_zextsi128_si256(_mm_cvtsi32_si128(static_cast<int>(c))));
+    __m256i x1 = crc32c_load256(p + 32);
+    __m256i x2 = crc32c_load256(p + 64);
+    __m256i x3 = crc32c_load256(p + 96);
+    p += 128;
+    size -= 128;
+    const __m256i k128 = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(crc32c_k128)));
+    for (; size >= 128; p += 128, size -= 128) {
+        x0 = crc32c_fold256(x0, k128, crc32c_load256(p));
+        x1 = crc32c_fold256(x1, k128, crc32c_load256(p + 32));
+        x2 = crc32c_fold256(x2, k128, crc32c_load256(p + 64));
+        x3 = crc32c_fold256(x3, k128, crc32c_load256(p + 96));
+    }
+    const __m256i k32 = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(crc32c_k32)));
+    x0 = crc32c_fold256(x0, k32, x1);
+    x0 = crc32c_fold256(x0, k32, x2);
+    x0 = crc32c_fold256(x0, k32, x3);
+    for (; size >= 32; p += 32, size -= 32) x0 = crc32c_fold256(x0, k32, crc32c_load256(p));
+    const __m128i k16 = _mm_load_si128(reinterpret_cast<const __m128i *>(crc32c_k16));
+    const __m128i lo = _mm256_castsi256_si128(x0);
+    const __m128i x = _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(lo, k16, 0x00), _mm_clmulepi64_si128(lo, k16, 0x11)),
+                                    _mm256_extracti128_si256(x0, 1));
+    c = _mm_crc32_u64(0, static_cast<uint64_t>(_mm_cvtsi128_si64(x)));
+    return _mm_crc32_u64(c, static_cast<uint64_t>(_mm_extract_epi64(x, 1)));
+}
+
+enum class crc32c_fold_width { none, ymm, zmm };
+
+static crc32c_fold_width crc32c_fold_support() {
+    static const crc32c_fold_width width = !__builtin_cpu_supports("vpclmulqdq") ? crc32c_fold_width::none
+                                           : __builtin_cpu_supports("avx512f")   ? crc32c_fold_width::zmm
+                                           : __builtin_cpu_supports("avx2")      ? crc32c_fold_width::ymm
+                                                                                 : crc32c_fold_width::none;
+    return width;
+}
+#endif
+
+COMPIO_HW_CRC_TARGET static uint32_t crc32c_hw(uint32_t crc, const uint8_t *data, size_t size) {
+    uint64_t c = ~crc;
+    const uint8_t *p = data;
+#if defined(COMPIO_HAVE_VPCLMUL)
+    const crc32c_fold_width width = size >= crc32c_fold_min ? crc32c_fold_support() : crc32c_fold_width::none;
+    if (width != crc32c_fold_width::none) {
+        c = width == crc32c_fold_width::zmm ? crc32c_vpclmul512(c, p, size) : crc32c_vpclmul256(c, p, size);
+        for (; size >= sizeof(uint64_t); size -= sizeof(uint64_t), p += sizeof(uint64_t)) c = crc32c_u64(c, p);
+        for (; size > 0; --size) c = crc32c_u8(c, *p++);
+        return ~static_cast<uint32_t>(c);
+    }
+#endif
+    init_crc32c_shift();
+    while (size > 0 && (reinterpret_cast<uintptr_t>(p) & 7) != 0) {
+        c = crc32c_u8(c, *p++);
+        --size;
+    }
+    c = crc32c_lanes<crc32c_long>(c, p, size, crc32c_long_shift);
+    c = crc32c_lanes<crc32c_short>(c, p, size, crc32c_short_shift);
+    for (; size >= sizeof(uint64_t); size -= sizeof(uint64_t), p += sizeof(uint64_t)) c = crc32c_u64(c, p);
+    for (; size > 0; --size) c = crc32c_u8(c, *p++);
+    return ~static_cast<uint32_t>(c);
+}
+#endif
+
 uint32_t crc32c_continue(uint32_t crc, const uint8_t *data, size_t size) {
-#if defined(COMPIO_HAVE_SSE42)
-    #if defined(__GNUC__) || defined(__clang__)
+#if defined(COMPIO_HAVE_HW_CRC)
+    #if defined(__aarch64__)
+    // Built for a target that has the crc32 instructions (__ARM_FEATURE_CRC32).
+    return crc32c_hw(crc, data, size);
+    #elif defined(__GNUC__) || defined(__clang__)
     // Runtime check for SSE4.2 support
     if (__builtin_cpu_supports("sse4.2")) {
         return crc32c_hw(crc, data, size);

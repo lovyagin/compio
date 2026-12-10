@@ -21,10 +21,6 @@
 #include <atomic>
 #include <mutex>
 
-namespace compio {
-class WalManager;
-}
-
 /**
  * @brief Macro to create a const reference to a smart_infile_object
  *
@@ -97,10 +93,9 @@ public:
      *
      * @param file File stream to write to
      * @param addr File address (offset) where the object data should be stored
-     * @param wal_manager Optional pointer to WAL manager for transaction logging
-     * @return true if the complete object was written, false on I/O or WAL failure
+     * @return true if the complete object was written, false on I/O failure
      */
-    virtual bool write_to(FILE *file, uint64_t addr, compio::WalManager* wal_manager = nullptr) const = 0;
+    virtual bool write_to(FILE *file, uint64_t addr) const = 0;
 
     /**
      * @brief Virtual destructor
@@ -147,7 +142,6 @@ private:
         FILE *file;    /**< File stream */
         uint64_t addr; /**< File address where object is stored */
         std::mutex *io_mutex;
-        compio::WalManager *wal;     /**< WAL manager for transaction logging */
 
         // NOTE: We use std::atomic<int> for ref_count and fetch_add/fetch_sub
         // for thread safety. The destructor is only called when fetch_sub(1)
@@ -166,17 +160,15 @@ private:
          * @param data Pointer to existing object data
          * @param io_mutex Mutex for I/O operations
          * @param loaded_from_disk If true, object is considered clean (not modified)
-         * @param wal WAL manager
          */
-        storage(FILE *file, uint64_t addr, T *data, std::mutex *io_mutex, bool loaded_from_disk, compio::WalManager *wal = nullptr)
+        storage(FILE *file, uint64_t addr, T *data, std::mutex *io_mutex, bool loaded_from_disk)
             : ref_count(1),
               modified(!loaded_from_disk),
               removed(false),
               data(data),
               file(file),
               addr(addr),
-              io_mutex(io_mutex),
-              wal(wal) {}
+              io_mutex(io_mutex) {}
 
         /**
          * @brief Construct storage with existing data
@@ -189,15 +181,14 @@ private:
          * @param addr File address where object is stored
          * @param data Pointer to existing object data
          */
-        storage(FILE *file, uint64_t addr, T *data, std::mutex *io_mutex = nullptr, compio::WalManager *wal = nullptr)
+        storage(FILE *file, uint64_t addr, T *data, std::mutex *io_mutex = nullptr)
             : ref_count(1),
               modified(true),
               removed(false),
               data(data),
               file(file),
               addr(addr),
-              io_mutex(io_mutex),
-              wal(wal) {}
+              io_mutex(io_mutex) {}
 
         /**
          * @brief Construct storage by reading from file
@@ -209,8 +200,8 @@ private:
          * @param file File stream to read from
          * @param addr File address where object data is stored
          */
-        storage(FILE *file, uint64_t addr, std::mutex *io_mutex = nullptr, compio::WalManager *wal = nullptr) 
-            : storage(file, addr, new T(), io_mutex, true, wal) { // Re-use main constructor
+        storage(FILE *file, uint64_t addr, std::mutex *io_mutex = nullptr) 
+            : storage(file, addr, new T(), io_mutex, true) { // Re-use main constructor
             if (!read()) {
                 // Mark this storage as logically removed and not modified so that
                 // the destructor will not attempt to write back potentially
@@ -263,9 +254,9 @@ private:
         bool write() {
             if (io_mutex) {
                 std::lock_guard<std::mutex> lock(*io_mutex);
-                return data->write_to(file, addr, wal);
+                return data->write_to(file, addr);
             } else {
-                return data->write_to(file, addr, wal);
+                return data->write_to(file, addr);
             }
         }
     };
@@ -288,10 +279,9 @@ public:
      * @param data Pointer to pre-loaded object data (ownership is transferred)
      * @param io_mutex Mutex for I/O operations
      * @param loaded_from_disk If true, object is considered clean
-     * @param wal WAL manager
      */
-    smart_infile_object(FILE *file, uint64_t addr, T *data, std::mutex *io_mutex, bool loaded_from_disk, compio::WalManager *wal = nullptr) 
-        : S(new storage(file, addr, data, io_mutex, loaded_from_disk, wal)) {}
+    smart_infile_object(FILE *file, uint64_t addr, T *data, std::mutex *io_mutex, bool loaded_from_disk) 
+        : S(new storage(file, addr, data, io_mutex, loaded_from_disk)) {}
 
     /**
      * @brief Construct by taking ownership of existing data
@@ -303,8 +293,8 @@ public:
      * @param addr File address where object is stored
      * @param data Pointer to existing object data (ownership is transferred)
      */
-    smart_infile_object(FILE *file, uint64_t addr, T *data, std::mutex *io_mutex = nullptr, compio::WalManager *wal = nullptr) 
-        : S(new storage(file, addr, data, io_mutex, wal)) {}
+    smart_infile_object(FILE *file, uint64_t addr, T *data, std::mutex *io_mutex = nullptr) 
+        : S(new storage(file, addr, data, io_mutex)) {}
 
     /**
      * @brief Construct by reading from file
@@ -316,8 +306,8 @@ public:
      * @param file File stream to read from
      * @param addr File address where object data is stored
      */
-    smart_infile_object(FILE *file, uint64_t addr, std::mutex *io_mutex = nullptr, compio::WalManager *wal = nullptr) 
-        : S(new storage(file, addr, io_mutex, wal)) {}
+    smart_infile_object(FILE *file, uint64_t addr, std::mutex *io_mutex = nullptr) 
+        : S(new storage(file, addr, io_mutex)) {}
 
     /**
      * @brief Copy constructor

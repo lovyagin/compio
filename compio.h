@@ -36,8 +36,14 @@
  *
  * @par Crash Recovery:
  * If the program crashes, a .wal file may exist alongside the archive.
- * Upon next open (compio_open_archive), WAL recovery is automatic. Uncommitted
- * changes are rolled back, ensuring consistency.
+ * Upon next open (compio_open_archive), WAL recovery is automatic: the committed
+ * operations are executed again and published; uncommitted ones are dropped.
+ *
+ * @par Write Errors:
+ * Modified blocks are written when they leave the cache or at a flush, so a block
+ * that cannot be written is reported by the next compio_flush() or
+ * compio_close_archive(). If the journal cannot be written, further changes fail
+ * with EIO until a flush succeeds.
  */
 
 #ifndef COMPIO_COMPIO_H
@@ -287,9 +293,10 @@ typedef struct {
 
     int cache_size__nodes;  /**< Maximum B-tree nodes kept in memory */
     int cache_size__blocks; /**< Maximum storage blocks kept in memory */
-    int compression_threads; /**< Threads that compress the blocks of one write-back (default: 0 = one
-                                  per hardware thread; 1 = compress on the calling thread only). The
-                                  blocks are placed and indexed in order by the calling thread. An
+    int compression_threads; /**< Threads that compress the blocks of one write-back and decompress
+                                  the blocks a sequential read reads ahead (default: 0 = one per
+                                  hardware thread; 1 = the calling thread only). The blocks are
+                                  placed, indexed and cached in order by the calling thread. An
                                   external compressor (COMPIO_COMPRESS_CUSTOM and above) is always
                                   called from one thread. */
 
@@ -308,6 +315,13 @@ typedef struct {
                                         compio_end_batch, a checkpoint at wal_max_size_bytes); a
                                         publication counts only space that stayed free since the
                                         previous one. compio_defragment() compacts regardless of it. */
+    uint64_t defrag_step_bytes; /**< Most bytes of blocks that one automatic compaction moves
+                                     (default: 0 = no limit). A compaction that stops at the
+                                     budget continues at the next publication until it is done;
+                                     it bounds the pause of one flush, not the total work. Applies
+                                     to the compaction at a publication (compio_flush,
+                                     compio_end_batch); closing the archive and compio_defragment()
+                                     compact everything. Not stored in the archive. */
     int max_files; /**< Expected number of files; memory for that many entries is reserved
                         (default: COMPIO_MAX_FILES, 0 = default). Not a limit and not stored in
                         the archive: the table grows up to COMPIO_MAX_FILES_LIMIT files. */
@@ -389,7 +403,8 @@ typedef struct compio_file compio_file;
  *
  * @par WAL Recovery:
  * If a .wal file exists alongside the archive, recovery is attempted automatically.
- * Uncommitted transactions are rolled back, ensuring data consistency.
+ * Committed operations are executed again, which needs the same compressors as
+ * writing them did; uncommitted ones are dropped.
  *
  * @par Smart Open (auto-detection):
  * When config->block_size or config->b_tree_degree are 0, they are auto-detected

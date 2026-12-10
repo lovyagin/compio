@@ -1,7 +1,7 @@
 #define __STDC_FORMAT_MACROS
 #include "compio/storage_block_reader.hpp"
-#include "compio/wal.hpp"
 #include "compio/file.hpp"
+#include "compio/utils.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -9,7 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <cinttypes>
-#include <algorithm>
+#include <memory>
 #include <vector>
 
 #include "compio/debug_print.hpp"
@@ -23,8 +23,8 @@ long long bm_n_blocks = 0;
 #endif
 
 #ifdef COMPIO_BENCHMARK_COMPRESSION_BYTES
-long long bm_n_compressed_bytes = 0;
-long long bm_n_decompressed_bytes = 0;
+std::atomic<long long> bm_n_compressed_bytes{0};
+std::atomic<long long> bm_n_decompressed_bytes{0};
 #endif
 
 block::block(context_t &context, const tree_key &key, uint64_t addr)
@@ -49,15 +49,31 @@ block::block(context_t &context, const tree_key &key, uint64_t addr)
             return;
         }
     }
+    load(b);
+}
 
+block::block(context_t &context, const tree_key &key, uint64_t addr, storage_block &stored)
+    : context(context),
+      _key(key),
+      _addr(addr),
+      _c_size(0),
+      _data(nullptr),
+      _size(0),
+      _is_modified(false),
+      _is_removed(false),
+      _is_valid(true) {
+    load(stored);
+}
+
+void block::load(storage_block &b) {
     // Only the hash (file identity) is checked: pos legitimately drifts when
     // add_to_range/shift moves keys without rewriting on-disk blocks, so a pos
     // mismatch is expected. A hash mismatch means the index points at a block
     // of a different file: genuine corruption, reject it.
-    if (b.src_key.hash != key.hash) {
+    if (b.src_key.hash != _key.hash) {
         WARNING_PRINT("warning: storage block at addr %" PRIu64 " hash mismatch: "
                       "index {%" PRIu64 ",%" PRIu64 "} != block {%" PRIu64 ",%" PRIu64 "}\n",
-                      addr, key.hash, key.pos, b.src_key.hash, b.src_key.pos);
+                      _addr, _key.hash, _key.pos, b.src_key.hash, b.src_key.pos);
         _is_valid = false;
         return;
     }
@@ -66,25 +82,26 @@ block::block(context_t &context, const tree_key &key, uint64_t addr)
     _c_size = b.size;
     _size = b.original_size;
 
-    if (b.is_compressed()) {
+    // A dummy payload is the plain data, which the block checksum has just verified.
+    if (b.is_compressed() && !(b.codec == COMPIO_COMPRESS_DUMMY && b.size == b.original_size)) {
         const compio_compressor *compressor = context.compressors->find(b.codec);
         if (!compressor) {
             WARNING_PRINT("warning: no compressor registered for codec %u of the block at addr %" PRIu64 "\n",
-                          b.codec, addr);
+                          b.codec, _addr);
             _is_valid = false;
             return;
         }
-        _data = std::make_unique<uint8_t[]>(_size);
+        _data.reset(new uint8_t[_size]);
         int ret = compressor->decompress(compressor, _data.get(), &_size, b.data.get(), b.size);
         if (ret != 0 || _size != b.original_size) {
-            WARNING_PRINT("warning: block at addr %" PRIu64 " does not decompress to %" PRIu64 " bytes\n", addr,
+            WARNING_PRINT("warning: block at addr %" PRIu64 " does not decompress to %" PRIu64 " bytes\n", _addr,
                           b.original_size);
             errno = EIO;
             _is_valid = false;
             return;
         }
         if (storage_block::compute_data_checksum(b.checksum_type, _data.get(), _size) != b.data_checksum) {
-            WARNING_PRINT("warning: decompressed data of the block at addr %" PRIu64 " fails its checksum\n", addr);
+            WARNING_PRINT("warning: decompressed data of the block at addr %" PRIu64 " fails its checksum\n", _addr);
             errno = EIO;
             _is_valid = false;
             return;
@@ -95,6 +112,7 @@ block::block(context_t &context, const tree_key &key, uint64_t addr)
     } else {
         _data = std::move(b.data);
     }
+    _capacity = _size;
 }
 
 block::block(context_t &context, const tree_key &key, uint64_t size, bool unused)
@@ -102,8 +120,9 @@ block::block(context_t &context, const tree_key &key, uint64_t size, bool unused
       _key(key),
       _addr(0),
       _c_size(0),
-      _data(std::make_unique<uint8_t[]>(size)),
+      _data(new uint8_t[size]),  // every caller fills the whole block
       _size(size),
+      _capacity(size),
       _is_modified(true),
       _is_removed(false),
       _is_valid(true) {
@@ -118,16 +137,16 @@ bool block::write_back() {
     }
     if (!needs_write_back()) return true;
     storage_block packed;
-    pack(packed);
+    pack(packed, key());
     return store(packed);
 }
 
-void block::pack(storage_block &b) const {
+void block::pack(storage_block &b, const tree_key &key) const {
     const compio_compressor *compressor = context.compressors->active();
     b = storage_block(compressor->get_bufsize(compressor, _size));
     b.original_size = _size;
     b.checksum_type = context.checksum_type;
-    b.src_key = _key;
+    b.src_key = key;
 
     int ret = compressor->compress(compressor, b.data.get(), &b.size, _data.get(), _size);
     if (ret != 0 || b.size > _size) {
@@ -136,7 +155,7 @@ void block::pack(storage_block &b) const {
         }
 
         b.codec = storage_block::codec_stored;
-        b.data = std::make_unique<uint8_t[]>(_size);
+        b.data.reset(new uint8_t[_size]);
         std::memcpy(b.data.get(), _data.get(), _size);
         b.size = _size;
     } else {
@@ -145,31 +164,43 @@ void block::pack(storage_block &b) const {
     }
 }
 
-bool block::store(storage_block &b) {
+uint64_t block::place(const storage_block &b) {
 #ifdef COMPIO_BENCHMARK_COMPRESSION_BYTES
     if (b.codec != storage_block::codec_stored) bm_n_compressed_bytes += _size;
 #endif
-    const uint64_t disk_size = STORAGE_BLOCK_METASIZE + b.size;
-    const uint64_t new_addr = context.allocator->allocate(disk_size);
-    if (new_addr == UINT64_MAX) {
-        if (!errno) errno = ENOSPC;
-        return false;
-    }
+    const uint64_t addr = context.allocator->allocate(STORAGE_BLOCK_METASIZE + b.size);
+    if (addr == UINT64_MAX && !errno) errno = ENOSPC;
+    return addr;
+}
+
+bool block::store(storage_block &b) {
+    const uint64_t new_addr = place(b);
+    if (new_addr == UINT64_MAX) return false;
 
     bool written;
     if (context.io_mutex) {
         std::lock_guard<std::mutex> lock(*context.io_mutex);
-        written = b.write_to(context.file, new_addr, context.wal);
+        written = b.write_to(context.file, new_addr);
     } else {
-        written = b.write_to(context.file, new_addr, context.wal);
+        written = b.write_to(context.file, new_addr);
     }
+    if (!written) {
+        const int error = errno ? errno : EIO;
+        context.allocator->deallocate(new_addr, STORAGE_BLOCK_METASIZE + b.size, false);
+        errno = error;
+        return false;
+    }
+    return index_at(new_addr, b.size, b.codec);
+}
 
-    const bool updated = written && (tl_maintenance_mode
-        ? context.index->_update_impl(_key, {new_addr, _size})
-        : context.index->update(_key, {new_addr, _size}));
+bool block::index_at(uint64_t new_addr, uint64_t c_size, uint32_t codec) {
+    const tree_key key = this->key();
+    const bool updated = tl_maintenance_mode
+        ? context.index->_update_impl(key, {new_addr, _size})
+        : context.index->update(key, {new_addr, _size});
     if (!updated) {
         const int error = errno ? errno : EIO;
-        context.allocator->deallocate(new_addr, disk_size, false);
+        context.allocator->deallocate(new_addr, STORAGE_BLOCK_METASIZE + c_size, false);
         errno = error;
         return false;
     }
@@ -182,13 +213,13 @@ bool block::store(storage_block &b) {
         std::lock_guard<std::mutex> lock(context.temp_index_mutex);
         if (context.temp_index_refcount > 0) {
             // save allocated address to temporary_index
-            context.temporary_index[_key] = new_addr;
+            context.temporary_index[key] = new_addr;
         }
     }
 
     _addr = new_addr;
-    _c_size = b.size;
-    _codec = b.codec;
+    _c_size = c_size;
+    _codec = codec;
     _is_modified = false;
     context.clear_dirty(this);
     return true;
@@ -208,19 +239,23 @@ void block::shrink(uint64_t new_size) {
     set_modified();
     _size = new_size;
     // Range operations need the new logical size before write-back.
-    context.index->update(_key, {_addr, new_size});
+    context.index->update(key(), {_addr, new_size});
 }
 
 void block::grow(uint64_t new_size) {
     assert(new_size > _size);
 
-    std::unique_ptr<uint8_t[]> new_data(new uint8_t[new_size]);
-    std::copy_n(_data.get(), _size, new_data.get());
-    _data = std::move(new_data);
+    if (new_size > _capacity) {
+        const uint64_t capacity = std::max(new_size, 2 * _capacity);
+        std::unique_ptr<uint8_t[]> new_data(new uint8_t[capacity]);
+        std::copy_n(_data.get(), _size, new_data.get());
+        _data = std::move(new_data);
+        _capacity = capacity;
+    }
 
     set_modified();
     _size = new_size;
-    context.index->update(_key, {_addr, new_size});
+    context.index->update(key(), {_addr, new_size});
 }
 
 void block::remove() {
@@ -228,24 +263,24 @@ void block::remove() {
     context.clear_dirty(this);
 }
 
-void block::shift_key(int64_t addition) {
-    assert(addition != 0);
-    // A shift moves the block within its file without touching its data, so the
-    // copy on disk stays valid: the index carries the new position, and the
-    // position stored inside the block is allowed to lag behind (blocks that are
-    // not cached are never rewritten on a shift either).
-    DEBUG_PRINT("[B][shift_key]: key.pos=%" PRIu64 ", shifting with addition=%" PRId64 "\n", _key.pos, addition);
-    _key += addition;
-}
-
 void block::set_key(const tree_key &new_key) {
-    if (_key != new_key) {
+    // A cached block's key lives in the cache, which would overwrite this one.
+    assert(!_handle);
+    if (key() != new_key) {
         set_modified();
         _key = new_key;
     }
 }
 
-const tree_key &block::key() const { return _key; }
+tree_key block::key() const { return context.cache ? context.cache->live_key(_handle, _key) : _key; }
+
+// The hash never changes and is read without the cache lock to pick the shard,
+// so only the position is written here.
+void block::placed(const tree_key &key, block_cache::handle h) {
+    assert(key.hash == _key.hash);
+    _key.pos = key.pos;
+    _handle = h;
+}
 
 uint64_t block::size() const { return _size; }
 
@@ -255,13 +290,16 @@ uint64_t block::c_size() const { return _c_size; }
 
 storage_block_reader::storage_block_reader(FILE *file, block_allocator *allocator, btree *index,
                                            compressor_set *compressors, int max_size,
-                                           std::mutex *io_mutex, compio::WalManager *wal,
+                                           std::mutex *io_mutex,
                                            compio_checksum_type checksum_type, unsigned compression_threads)
-    : context{file, allocator, index, compressors, io_mutex, wal, checksum_type},
+    : context{file, allocator, index, compressors, io_mutex, checksum_type},
       cache(max_size, shard_by_hash{},
-            [this](const std::shared_ptr<block> &b) { return prepare_eviction(b); }),
-      packers(compression_threads),
-      max_blocks(max_size > 0 ? static_cast<size_t>(max_size) : 0) {}
+            [this](const std::shared_ptr<block> &b) { return prepare_eviction(b); },
+            [](const tree_key &key, std::shared_ptr<block> &b, block_cache::handle h) { b->placed(key, h); }),
+      coders(compression_threads),
+      max_blocks(max_size > 0 ? static_cast<size_t>(max_size) : 0) {
+    context.cache = &cache;
+}
 
 std::shared_ptr<block> storage_block_reader::read_block(uint64_t addr, tree_key key) {
     DEBUG_PRINT("[SBR][read_block]: addr=%" PRIu64 ", key.hash=%" PRIu64 ", key.pos=%" PRIu64 "\n", addr, key.hash,
@@ -317,6 +355,142 @@ std::shared_ptr<block> storage_block_reader::read_block(uint64_t addr, tree_key 
     return b;
 }
 
+bool storage_block_reader::decodes_in_parallel() const {
+    const uint32_t active = context.compressors->active()->compression_type;
+    return coders.threads() > 1 && active != COMPIO_COMPRESS_DUMMY && active < COMPIO_COMPRESS_CUSTOM;
+}
+
+// Time to decompress a block, in bytes of LZ4 output: LZ4 decompresses several
+// times faster than zstd, and zstd faster than zlib and brotli.
+static uint64_t decode_cost(uint32_t codec, uint64_t size) {
+    switch (codec) {
+    case storage_block::codec_stored:
+    case COMPIO_COMPRESS_DUMMY: return 0;
+    case COMPIO_COMPRESS_LZ4: return size;
+    case COMPIO_COMPRESS_ZSTD: return 4 * size;
+    default: return 8 * size;
+    }
+}
+
+// Below this a window decompresses faster on one thread than waking the workers
+// takes, and a block below the second costs less to decompress than to hand over.
+static constexpr uint64_t min_parallel_decode_cost = 128 * 1024;
+static constexpr uint64_t min_parallel_block_cost = 8 * 1024;
+
+std::shared_ptr<block> storage_block_reader::read_block_ahead(tree_key key, tree_val val, const tree_key *next_keys,
+                                                            const tree_val *next_vals, size_t count,
+                                                            uint64_t until_pos, size_t max_window,
+                                                            uint64_t index_version) {
+    const uint64_t addr = val.addr;
+    if (auto cached = cache.get(key)) return *cached;
+    // A block that was never stored has no place in the file to read along from.
+    if (addr == 0) return read_block(addr, key);
+    // The blocks that follow this one in the file. The index gives their original sizes,
+    // which bound the stored ones, so a block further away than that is not adjacent.
+    // More blocks would push out the ones read ahead before they are read.
+    count = std::min(count, max_blocks / 2);
+    // Each worker gets a share of the window to decompress. The blocks of a file
+    // are mostly stored with the codec now in use, so that one decides.
+    if (decodes_in_parallel()) max_window *= std::min(coders.threads(), 8u);
+    uint64_t window = STORAGE_BLOCK_METASIZE + val.size;
+    uint64_t prev = addr;
+    uint64_t prev_size = val.size;
+    size_t ahead = 0;
+    for (; ahead < count; ++ahead) {
+        const tree_key &k = next_keys[ahead];
+        const tree_val &v = next_vals[ahead];
+        if (k.hash != key.hash || k.pos >= until_pos || !stored_next_to(prev, prev_size, v.addr)) break;
+        const uint64_t end = v.addr - addr + STORAGE_BLOCK_METASIZE + v.size;
+        if (end > max_window) break;
+        window = end;
+        prev = v.addr;
+        prev_size = v.size;
+    }
+    if (ahead == 0) return read_block(addr, key);
+
+    bool temporary = false;
+    if (context.temp_index_refcount.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lock(context.temp_index_mutex);
+        temporary = !context.temporary_index.empty();
+    }
+    // A temporary address would have to be looked up for every block of the window.
+    if (temporary) return read_block(addr, key);
+
+    thread_local std::vector<uint8_t> bytes;
+    bytes.resize(window);
+    size_t got;
+    {
+        std::unique_lock<std::mutex> lock;
+        if (context.io_mutex) lock = std::unique_lock<std::mutex>(*context.io_mutex);
+        if (fseek64(context.file, static_cast<int64_t>(addr), SEEK_SET)) return read_block(addr, key);
+        got = fread(bytes.data(), 1, window, context.file);
+    }
+
+    auto stored_at = [&](uint64_t at) -> const uint8_t * {
+        if (at - addr + STORAGE_BLOCK_METASIZE > got) return nullptr;
+        const uint8_t *p = bytes.data() + (at - addr);
+        // A damaged size can wrap around below the header size.
+        const uint64_t stored = storage_block::stored_size(p);
+        return stored >= STORAGE_BLOCK_METASIZE && stored <= got - (at - addr) ? p : nullptr;
+    };
+
+    const uint8_t *first = stored_at(addr);
+    if (!first) return read_block(addr, key);
+
+    // The window is parsed here and its blocks decompressed together: on the workers
+    // when there is more work than waking them costs and all blocks have built-in
+    // codecs, as an external codec is called from one thread.
+    struct window_block {
+        tree_key key;
+        uint64_t addr;
+        const uint8_t *bytes;
+        std::shared_ptr<block> b;
+    };
+    std::vector<window_block> items;
+    items.reserve(ahead + 1);
+    items.push_back({key, addr, first, nullptr});
+    const uint32_t first_codec = storage_block::stored_codec(first);
+    uint64_t cost = decode_cost(first_codec, val.size);
+    bool built_in = first_codec < COMPIO_COMPRESS_CUSTOM;
+    for (size_t i = 0; i < ahead; ++i) {
+        const uint8_t *p = stored_at(next_vals[i].addr);
+        if (!p) break;
+        if (cache.exists(next_keys[i])) continue;
+        items.push_back({next_keys[i], next_vals[i].addr, p, nullptr});
+        const uint32_t codec = storage_block::stored_codec(p);
+        cost += decode_cost(codec, next_vals[i].size);
+        built_in = built_in && codec < COMPIO_COMPRESS_CUSTOM;
+    }
+    auto decode = [&](size_t i) {
+        window_block &item = items[i];
+        storage_block stored;
+        if (!stored.read_from(item.bytes, item.addr)) return;
+        auto b = std::make_shared<block>(context, item.key, item.addr, stored);
+        if (b->is_valid()) item.b = std::move(b);
+    };
+    if (built_in && cost >= std::max(min_parallel_decode_cost, items.size() * min_parallel_block_cost)) {
+        coders.try_run(items.size(), decode);
+    } else {
+        for (size_t i = 0; i < items.size(); ++i) decode(i);
+    }
+
+    const std::shared_ptr<block> b = items[0].b;
+    if (!b) {
+        errno = EIO;
+        return nullptr;
+    }
+    cache.put(key, b);
+    for (size_t i = 1; i < items.size(); ++i) {
+        if (!items[i].b) break;
+        // A write-back since the entries were taken (an eviction, even one by this loop)
+        // may have moved a block that the window still holds in its old place.
+        if (context.index->version() != index_version) break;
+        if (cache.exists(items[i].key)) continue;
+        cache.put_new(items[i].key, items[i].b);
+    }
+    return b;
+}
+
 std::shared_ptr<block> storage_block_reader::create_block(uint64_t size, tree_key key) {
     DEBUG_PRINT("[SBR][create_block]: size=%" PRIu64 ", key.hash=%" PRIu64 ", key.pos=%" PRIu64 "\n", 
                 (uint64_t)size, (uint64_t)key.hash, (uint64_t)key.pos);
@@ -343,19 +517,22 @@ std::shared_ptr<block> storage_block_reader::create_block(uint64_t size, tree_ke
 // first, by address. New blocks
 // follow in logical order, so that a file written in one go is laid out front
 // to back and reads sequentially on disk.
-static void sort_for_write_back(std::vector<block *> &blocks) {
-    std::sort(blocks.begin(), blocks.end(), [](const block *a, const block *b) {
-        bool a_exists = a->addr() != 0;
-        bool b_exists = b->addr() != 0;
-        if (a_exists != b_exists) {
-            return a_exists;
+struct write_back_item {
+    block *b;
+    tree_key key;
+};
+
+static void sort_for_write_back(std::vector<write_back_item> &items) {
+    std::sort(items.begin(), items.end(), [](const write_back_item &x, const write_back_item &y) {
+        const uint64_t a = x.b->addr();
+        const uint64_t b = y.b->addr();
+        if ((a != 0) != (b != 0)) {
+            return a != 0;
         }
-        if (a_exists) {
-            return a->addr() < b->addr();
+        if (a != 0) {
+            return a < b;
         }
-        const tree_key &ka = a->key();
-        const tree_key &kb = b->key();
-        return ka.hash != kb.hash ? ka.hash < kb.hash : ka.pos < kb.pos;
+        return x.key < y.key;
     });
 }
 
@@ -380,45 +557,158 @@ bool storage_block_reader::clear_cache() {
     return true;
 }
 
+namespace {
+
+// Blocks placed one after another go out in one write: the stream is unbuffered,
+// so writing them one by one costs a seek and a write system call per block.
+class run_writer {
+public:
+    explicit run_writer(context_t &context) : context(context) {}
+
+    bool add(block *b, storage_block &packed) {
+        const uint64_t addr = b->place(packed);
+        if (addr == UINT64_MAX) return false;
+        const uint64_t disk_size = STORAGE_BLOCK_METASIZE + packed.size;
+        bool ok = true;
+        if (!pending.empty() && (addr != start + used || used + disk_size > max_run_bytes)) {
+            ok = finish();
+        }
+        if (pending.empty()) start = addr;
+        reserve(used + disk_size);
+        packed.pack_to(bytes.get() + used);
+        used += disk_size;
+        pending.push_back({b, addr, packed.size, packed.codec});
+        return ok;
+    }
+
+    bool finish() {
+        if (pending.empty()) return true;
+        bool written;
+        if (context.io_mutex) {
+            std::lock_guard<std::mutex> lock(*context.io_mutex);
+            written = write_run();
+        } else {
+            written = write_run();
+        }
+        int error = 0;
+        if (!written) {
+            error = errno ? errno : EIO;
+            for (const placed &p : pending) {
+                context.allocator->deallocate(p.addr, STORAGE_BLOCK_METASIZE + p.c_size, false);
+            }
+        } else {
+            for (const placed &p : pending) {
+                if (!p.b->index_at(p.addr, p.c_size, p.codec) && !error) error = errno ? errno : EIO;
+            }
+        }
+        pending.clear();
+        used = 0;
+        if (error) errno = error;
+        return error == 0;
+    }
+
+private:
+    static constexpr size_t max_run_bytes = 1 << 20;
+
+    struct placed {
+        block *b;
+        uint64_t addr;
+        uint64_t c_size;
+        uint32_t codec;
+    };
+
+    bool write_run() {
+        FILE *file = context.file;
+        clearerr(file);
+        if (fseek64(file, start, SEEK_SET) != 0) return false;
+        if (fwrite(bytes.get(), 1, used, file) != used || ferror(file)) {
+            if (!errno) errno = EIO;
+            return false;
+        }
+        return fflush(file) == 0;
+    }
+
+    // Grown without zero fill: pack_to writes every byte.
+    void reserve(size_t size) {
+        if (size <= capacity) return;
+        const size_t grown = std::max(size, std::min(2 * capacity, max_run_bytes));
+        std::unique_ptr<uint8_t[]> next(new uint8_t[grown]);
+        if (used) std::memcpy(next.get(), bytes.get(), used);
+        bytes = std::move(next);
+        capacity = grown;
+    }
+
+    context_t &context;
+    std::unique_ptr<uint8_t[]> bytes;
+    size_t capacity = 0;
+    size_t used = 0;
+    std::vector<placed> pending;
+    uint64_t start = 0;
+};
+
+} // namespace
+
 bool storage_block_reader::flush_cache() {
     int error = write_error.exchange(0);
-    std::vector<block *> blocks;
+    std::vector<block *> dirty;
     {
         std::lock_guard<std::mutex> lock(context.dirty_mutex);
-        blocks.assign(context.dirty.begin(), context.dirty.end());
+        dirty.assign(context.dirty.begin(), context.dirty.end());
     }
+    // Keys are taken once here: the workers below read them, not the cache.
+    std::vector<write_back_item> blocks;
+    blocks.reserve(dirty.size());
+    for (block *b : dirty) blocks.push_back({b, b->key()});
     sort_for_write_back(blocks);
 
     // Blocks are compressed in parallel, then placed and indexed in order. An
     // external compressor is called from one thread: it need not be reentrant.
-    const bool parallel = packers.threads() > 1 &&
-                          context.compressors->active()->compression_type < COMPIO_COMPRESS_CUSTOM;
-    const size_t group = parallel ? 8 * static_cast<size_t>(packers.threads()) : 1;
-    std::vector<storage_block> packed;
-    for (size_t first = 0; first < blocks.size(); first += group) {
-        const size_t count = std::min(group, blocks.size() - first);
-        if (count == 1 || !parallel) {
-            block *b = blocks[first];
-            if (!b->write_back() && !error) error = errno ? errno : EIO;
-            continue;
+    // The dummy codec only copies, which costs less than waking the workers.
+    const uint32_t codec = context.compressors->active()->compression_type;
+    const bool parallel = coders.threads() > 1 && codec != COMPIO_COMPRESS_DUMMY && codec < COMPIO_COMPRESS_CUSTOM;
+    run_writer run(context);
+    auto pack = [&](size_t index, storage_block &packed) {
+        const write_back_item &item = blocks[index];
+        if (item.b->needs_write_back()) item.b->pack(packed, item.key);
+    };
+    auto store = [&](size_t index, storage_block &packed) {
+        block *b = blocks[index].b;
+        bool ok;
+        if (!b->is_valid()) {
+            errno = EIO;
+            ok = false;
+        } else {
+            ok = !b->needs_write_back() || run.add(b, packed);
         }
-        packed.clear();
-        packed.resize(count);
-        packers.run(count, [&](size_t i) {
-            if (blocks[first + i]->needs_write_back()) blocks[first + i]->pack(packed[i]);
-        });
-        for (size_t i = 0; i < count; ++i) {
-            block *b = blocks[first + i];
-            bool ok;
-            if (!b->is_valid()) {
-                errno = EIO;
-                ok = false;
-            } else {
-                ok = !b->needs_write_back() || b->store(packed[i]);
-            }
-            if (!ok && !error) error = errno ? errno : EIO;
+        if (!ok && !error) error = errno ? errno : EIO;
+    };
+    if (!parallel) {
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            storage_block packed;
+            pack(i, packed);
+            store(i, packed);
+        }
+    } else {
+        // While the calling thread places and writes one group, the workers compress
+        // the next: packing touches only its own blocks, storing only blocks packed.
+        const size_t group = 8 * static_cast<size_t>(coders.threads());
+        auto group_size = [&](size_t first) { return std::min(group, blocks.size() - first); };
+        std::vector<storage_block> packed(blocks.empty() ? 0 : group_size(0));
+        std::vector<storage_block> next;
+        coders.run(packed.size(), [&](size_t i) { pack(i, packed[i]); });
+        for (size_t first = 0; first < blocks.size(); first += group) {
+            const size_t count = packed.size();
+            const size_t after = first + count;
+            auto store_group = [&] {
+                for (size_t i = 0; i < count; ++i) store(first + i, packed[i]);
+            };
+            next.clear();
+            next.resize(after < blocks.size() ? group_size(after) : 0);
+            coders.run_beside(next.size(), [&](size_t i) { pack(after + i, next[i]); }, store_group);
+            std::swap(packed, next);
         }
     }
+    if (!run.finish() && !error) error = errno ? errno : EIO;
     flush_failed.store(error != 0);
     if (error) {
         errno = error;
@@ -428,10 +718,10 @@ bool storage_block_reader::flush_cache() {
 }
 
 bool storage_block_reader::write_back_if_crowded() {
-    if (packers.threads() < 2 || max_blocks < 2 || has_write_error()) return true;
+    if (coders.threads() < 2 || max_blocks < 2 || has_write_error()) return true;
     {
         std::lock_guard<std::mutex> lock(context.dirty_mutex);
-        if (context.dirty.size() < max_blocks / 2) return true;
+        if (context.dirty.size() < max_blocks / 4) return true;
     }
     return flush_cache();
 }
@@ -489,11 +779,7 @@ void storage_block_reader::add_to_range(int64_t addition, const tree_key &key_mi
         }
     }
 
-    cache.for_each_in_range(key_min, key_max,
-        [addition](tree_key& new_key, std::shared_ptr<block>& b) {
-            b->shift_key(addition);
-            new_key = b->key();
-        });
+    cache.add_to_range(addition, key_min, key_max);
 }
 
 void storage_block_reader::rename_block(const tree_key &old_key, const tree_key &new_key, std::shared_ptr<block> b) {
@@ -511,21 +797,20 @@ void storage_block_reader::rename_block(const tree_key &old_key, const tree_key 
         }
     }
 
+    // The cache hands the block its final key as it lets go, so the new key
+    // is set only after that.
+    const bool cached = cache.exists(old_key);
+    if (cached) cache.remove(old_key);
     b->set_key(new_key);
-
-    if (cache.exists(old_key)) {
-        cache.remove(old_key);
-        cache.put(new_key, b);
-    }
+    if (cached) cache.put(new_key, b);
 }
 
 void storage_block_reader::remove_block(std::shared_ptr<block> b) {
     DEBUG_PRINT("[SBR]removing block with key.pos=%" PRIu64 "\n", b->key().pos);
     b->remove();
-    const auto &key = b->key();
+    const tree_key key = b->key();
     if (cache.exists(key)) {
-        // when cache_size=0, storage_block_reader returns blocks from read/create, but don't save
-        // them in cache, so we should check it
+        // A block the cache has already evicted is removed only from the index.
         cache.remove(key);
     }
     {

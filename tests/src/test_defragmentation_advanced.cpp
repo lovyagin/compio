@@ -792,6 +792,47 @@ TEST_F(ThresholdCompactionTest, HalfFreeContainerIsCompactedOnClose) {
     compio_close_archive(ar);
 }
 
+TEST_F(ThresholdCompactionTest, StepBudgetSpreadsCompactionOverPublications) {
+    constexpr std::size_t SZ = 1 << 20;
+    compio_config cfg = config(30);
+    cfg.defrag_step_bytes = 128 << 10;
+    const auto keep = make_random_bytes(SZ, 1);
+
+    compio_archive *ar = compio_open_archive(fn, "w", &cfg);
+    ASSERT_NE(ar, nullptr);
+    write_file(ar, "drop", make_random_bytes(SZ, 2));
+    write_file(ar, "keep", keep);
+    compio_flush(ar);
+    ASSERT_EQ(compio_remove_file(ar, "drop"), 0);
+    compio_flush(ar);
+    ASSERT_GE(physical_size(), 2 * SZ);
+
+    // Free space is under the threshold once the container is below 1/0.7 of the live data.
+    int flushes = 0;
+    while (physical_size() >= SZ + SZ / 2 && flushes < 40) {
+        const uint64_t before = physical_size();
+        compio_flush(ar);
+        ++flushes;
+        EXPECT_LE(physical_size(), before + 4096);  // headers and index nodes may grow a little
+    }
+    EXPECT_LT(physical_size(), SZ + SZ / 2);
+    EXPECT_GE(flushes, 3) << "a 128 KiB step cannot move half a megabyte at once";
+
+    compio_file *f = compio_open_file("keep", ar);
+    ASSERT_NE(f, nullptr);
+    EXPECT_EQ(read_file_bytes(f, SZ), keep);
+    compio_close_file(f);
+    ASSERT_EQ(compio_close_archive(ar), 0);
+
+    ar = compio_open_archive(fn, "r", &cfg);
+    ASSERT_NE(ar, nullptr);
+    f = compio_open_file("keep", ar);
+    ASSERT_NE(f, nullptr);
+    EXPECT_EQ(read_file_bytes(f, SZ), keep);
+    compio_close_file(f);
+    compio_close_archive(ar);
+}
+
 TEST_F(ThresholdCompactionTest, StaleFreeSpaceIsCompactedOnFlush) {
     constexpr std::size_t SZ = 1 << 20;
     const compio_config cfg = config(30);

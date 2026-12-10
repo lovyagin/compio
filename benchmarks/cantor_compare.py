@@ -12,6 +12,8 @@ import sys
 CONFIGS = [
     ("ram", ["--backend=ram"]),
     ("stdio", ["--backend=stdio"]),
+    ("stdio, fsync", ["--backend=stdio", "--fsync=1"]),
+    ("zstd stream", ["--backend=zstd-stream"]),
     ("compio none", ["--backend=compio", "--compressor=none"]),
     ("compio none, no wal", ["--backend=compio", "--compressor=none", "--wal=0"]),
     ("compio lz4", ["--backend=compio", "--compressor=lz4"]),
@@ -25,9 +27,10 @@ def run(binary, args):
     total = float(re.search(r"total_seconds=([\d.]+)", out).group(1))
     cpu = float(re.search(r"cpu_seconds=([\d.]+)", out).group(1))
     disk = int(re.search(r"disk_bytes=(\d+)", out).group(1))
+    allocated = int(re.search(r"allocated_bytes=(\d+)", out).group(1))
     rss = int(re.search(r"max_rss_kb=(\d+)", out).group(1))
     checksum = re.search(r"checksum=([0-9a-f]+)", out).group(1)
-    return total, cpu, disk, rss, checksum
+    return total, cpu, disk, allocated, rss, checksum
 
 
 def main():
@@ -40,15 +43,15 @@ def main():
     extra = args.extra + ([f"--dir={args.dir}"] if args.dir else [])
 
     checksums = set()
-    print("| candidate | median s | min s | median cpu s | disk MiB | max RSS MiB |")
-    print("|---|---|---|---|---|---|")
+    print("| candidate | median s | min s | median cpu s | disk MiB | allocated MiB | max RSS MiB |")
+    print("|---|---|---|---|---|---|---|")
     for name, options in CONFIGS:
         results = [run(args.binary, options + extra) for _ in range(args.runs)]
-        checksums.update(r[4] for r in results)
+        checksums.update(r[5] for r in results)
         times = [r[0] for r in results]
         print(f"| {name} | {statistics.median(times):.2f} | {min(times):.2f} | "
               f"{statistics.median(r[1] for r in results):.2f} | "
-              f"{results[0][2] / 2**20:.0f} | {results[0][3] / 1024:.0f} |")
+              f"{results[0][2] / 2**20:.0f} | {results[0][3] / 2**20:.0f} | {results[0][4] / 1024:.0f} |")
     if len(checksums) != 1:
         print(f"checksums differ: {sorted(checksums)}", file=sys.stderr)
         return 1

@@ -136,7 +136,7 @@ struct header : public infile_object {
     explicit header(uint32_t expected_files);
 
     bool read_from(FILE *file, uint64_t addr) override;
-    bool write_to(FILE *file, uint64_t addr, compio::WalManager* wal_manager = nullptr) const override;
+    bool write_to(FILE *file, uint64_t addr) const override;
 
     /** Write the header, reporting seek errors and incomplete writes. */
     bool write_checked(FILE *file, uint64_t addr) const;
@@ -207,7 +207,7 @@ struct index_node : public infile_object {
     index_node(int tree_degree);
 
     bool read_from(FILE *file, uint64_t addr) override;
-    bool write_to(FILE *file, uint64_t addr, compio::WalManager* wal_manager = nullptr) const override;
+    bool write_to(FILE *file, uint64_t addr) const override;
     void validate() const;
 };
 
@@ -266,7 +266,19 @@ struct storage_block : public infile_object {
      * @return true if valid, false if corrupted
      */
     bool read_from(FILE *file, uint64_t addr) override;
-    bool write_to(FILE *file, uint64_t addr, compio::WalManager* wal_manager = nullptr) const override;
+    bool write_to(FILE *file, uint64_t addr) const override;
+
+    /** @brief Compute the checksum and write the block as stored, STORAGE_BLOCK_METASIZE + size bytes, to out */
+    void pack_to(uint8_t *out);
+
+    /** @brief Read the block from bytes that hold all of it, as stored_size gives it */
+    bool read_from(const uint8_t *bytes, uint64_t addr);
+
+    /** @brief Bytes the block takes in the file, from its first STORAGE_BLOCK_METASIZE bytes */
+    static uint64_t stored_size(const uint8_t *meta);
+
+    /** @brief Codec of the block, from its first STORAGE_BLOCK_METASIZE bytes */
+    static uint32_t stored_codec(const uint8_t *meta);
 
     /**
      * @brief Calculate and store SHA-256 checksum of the data
@@ -284,6 +296,9 @@ struct storage_block : public infile_object {
 
     /** @brief Checksum of the uncompressed bytes */
     static uint32_t compute_data_checksum(compio_checksum_type type, const uint8_t *plain, uint64_t plain_size);
+
+private:
+    bool read_meta(const uint8_t *meta_buffer, uint64_t addr);
 };
 
 /**

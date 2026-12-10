@@ -18,11 +18,10 @@ using namespace compio;
 
 #define RO(x) readonly(x, index_node)
 
-node_reader::node_reader(FILE *file, uint64_t tree_degree, uint64_t max_size, std::mutex *io_mutex, compio::WalManager *wal)
+node_reader::node_reader(FILE *file, uint64_t tree_degree, uint64_t max_size, std::mutex *io_mutex)
     : tree_degree(tree_degree),
       file(file),
       io_mutex(io_mutex),
-      wal(wal),
       max_size(max_size) {}
 
 shared_node node_reader::read_node(uint64_t addr) {
@@ -34,7 +33,7 @@ shared_node node_reader::read_node(uint64_t addr) {
         nodes.splice(nodes.begin(), nodes, found->second);
         return *found->second;
     }
-    auto result = shared_node(file, addr, new index_node(tree_degree), io_mutex, true, wal);
+    auto result = shared_node(file, addr, new index_node(tree_degree), io_mutex, true);
     if (!result.read()) {
         WARNING_PRINT("error: failed to read index node at addr %" PRIu64 "\n", addr);
         return shared_node();
@@ -47,7 +46,7 @@ shared_node node_reader::read_node(uint64_t addr) {
 
 shared_node node_reader::create_node(uint64_t addr) {
     std::lock_guard<std::mutex> lock(cache_mutex);
-    auto result = shared_node(file, addr, new index_node(tree_degree), io_mutex, wal);
+    auto result = shared_node(file, addr, new index_node(tree_degree), io_mutex);
     nodes.push_front(result);
     positions.emplace(addr, nodes.begin());
     trim_cache();
@@ -134,12 +133,12 @@ double node_reader::get_cache_hit_probability() const {
 }
 
 btree::btree(uint64_t degree, bool is_readonly, smart_infile_object<header> archive_header,
-             block_allocator *allocator, FILE *file, uint64_t cache_size, std::mutex *io_mutex, compio::WalManager *wal)
+             block_allocator *allocator, FILE *file, uint64_t cache_size, std::mutex *io_mutex)
     : degree(degree),
       is_readonly(is_readonly),
       archive_header(archive_header),
       allocator(allocator),
-      reader(file, degree, cache_size, io_mutex, wal) {
+      reader(file, degree, cache_size, io_mutex) {
     if (readonly(archive_header, header)->index_root != 0)
         return;
 
@@ -275,6 +274,7 @@ void btree::insert_nonfull(shared_node &node, const tree_key &key, const tree_va
 
 void btree::insert(const tree_key &key, const tree_val &value) {
     std::unique_lock<std::shared_mutex> lock(mutex);
+    version_.fetch_add(1, std::memory_order_acq_rel);
     DEBUG_PRINT("[BTREE]: insert(key={...,%" PRIu64 "},value={%" PRIu64 ",%" PRIu64 "})\n", key.pos, value.addr,
                 value.size);
     auto root = write_root();
@@ -360,6 +360,7 @@ void btree::_remove(shared_node &node, const tree_key &key) {
 
 void btree::remove(const tree_key &key) {
     std::unique_lock<std::shared_mutex> lock(mutex);
+    version_.fetch_add(1, std::memory_order_acq_rel);
     DEBUG_PRINT("[BTREE]: remove(key={...,%" PRIu64 "})\n", key.pos);
     auto root = write_root();
     _remove(root, key);
@@ -475,6 +476,7 @@ bool btree::update(const tree_key &key, const tree_val &new_value) {
 }
 
 bool btree::_update_impl(const tree_key &key, const tree_val &new_value) {
+    version_.fetch_add(1, std::memory_order_acq_rel);
     DEBUG_PRINT("[BTREE]: update(key={...,%" PRIu64 "},new_value={%" PRIu64 ",%" PRIu64 "})\n", key.pos, new_value.addr,
                 new_value.size);
     auto root = write_root();
@@ -571,6 +573,7 @@ void btree::_add_to_range(shared_node &node, int64_t addition, const tree_key &k
 
 void btree::add_to_range(int64_t addition, const tree_key &key_min, const tree_key &key_max) {
     std::unique_lock<std::shared_mutex> lock(mutex);
+    version_.fetch_add(1, std::memory_order_acq_rel);
     DEBUG_PRINT("[BTREE]: add_to_range(addition=%" PRId64 ",key_min={...,%" PRIu64 "},key_max={...,%" PRIu64 "})\n",
                 addition, key_min.pos, key_max.pos);
     if (key_min > key_max) {
