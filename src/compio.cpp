@@ -40,6 +40,7 @@ void compio_build_default_config(compio_config *result) {
     result->compression_goal = COMPIO_GOAL_NONE;
     result->byte_shuffle = false;
     result->allow_compressor_change = false;
+    result->deduplicate = false;
     result->fill_holes_with_zeros = false;
     result->block_size = 1 << 14;        // 16KB - balanced for performance and fragmentation
     result->block_size__minimum = 1 << 9;   // 512B min (compatible with test overrides)
@@ -698,6 +699,12 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
     if (!archive->block_reader) {
         WARNING_PRINT("warning: failed to allocate memory for storage_block_reader\n");
         goto no_block_reader;
+    }
+    archive->block_reader->set_deduplicate(archive->config.deduplicate);
+    if (!archive->allocator->count_references()) {
+        WARNING_PRINT("warning: failed to count the references to shared blocks\n");
+        archive->header.unmodify();
+        goto no_recovery;
     }
 
     if (!wal_meta.empty()) {
@@ -1432,6 +1439,8 @@ static bool reload_published_state(compio_archive *archive) {
         archive->file, archive->allocator, archive->index, &archive->compressors, archive->config.cache_size__blocks,
         &archive->io_mutex, archive->config.checksum_type, archive->compression_goal,
         compression_threads(archive->config), archive->config.byte_shuffle);
+    archive->block_reader->set_deduplicate(archive->config.deduplicate);
+    if (!archive->allocator->count_references()) return false;
 
     const auto &table = readonly(archive->header, header)->ftable;
     for (compio_file *file : archive->open_files) {
@@ -1615,7 +1624,7 @@ int compio_recompress(compio_archive *archive, uint64_t *rewritten) {
     const bool drops_feature = ok && !shuffles && (features & COMPIO_INCOMPAT_SHUFFLED_BLOCKS) != 0;
     if (drops_feature) archive->header->incompat_flags = features & ~static_cast<uint64_t>(COMPIO_INCOMPAT_SHUFFLED_BLOCKS);
     const bool flushed = flush_impl(archive);
-    if (!flushed && drops_feature) archive->header->incompat_flags = features;
+    if (!flushed && drops_feature) archive->header->incompat_flags |= COMPIO_INCOMPAT_SHUFFLED_BLOCKS;
     if (rewritten) *rewritten = count;
     return ok && flushed ? COMPIO_SUCCESS : COMPIO_ERROR;
 }
@@ -2000,6 +2009,8 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
     }
 
     const TemporaryIndexGuard temporary_index(*block_reader);
+    const compio::content_chunker chunker(block_size, block_size__minimum, block_size__maximum);
+    const bool by_content = archive->config.deduplicate;
 
     auto range_it = range.begin();
 
@@ -2088,7 +2099,7 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
                 if (!tail_range->empty()) {
                     const auto &[tail_key, tail_val] = tail_range->front();
                     if (tail_key.hash == file->hash && tail_key.pos + tail_val.size == current_pos &&
-                        tail_val.size < block_size) {
+                        tail_val.size < (by_content ? chunker.max_size() : block_size)) {
                         const auto tail_block = block_reader->read_block(tail_val.addr, tail_key);
                         if (!tail_block) {
                             WARNING_PRINT(
@@ -2098,7 +2109,9 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
                         }
 
                         const uint64_t append_size =
-                            std::min<uint64_t>(remaining_write, block_size - tail_block->size());
+                            by_content ? chunker.extend(std::as_const(*tail_block).data(), tail_block->size(), p_ptr,
+                                                        remaining_write)
+                                       : std::min<uint64_t>(remaining_write, block_size - tail_block->size());
                         if (append_size > 0) {
                             const uint64_t old_tail_size = tail_block->size();
                             tail_block->grow(old_tail_size + append_size);
@@ -2127,7 +2140,9 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
             
             if (gap_constraint == UINT64_MAX) {
                  // Appending logic
-                 if (remaining_write < block_size ||
+                 if (by_content) {
+                    current_block_size = chunker.extend(nullptr, 0, p_ptr, remaining_write);
+                 } else if (remaining_write < block_size ||
                     remaining_write - block_size < block_size__minimum) {
                     current_block_size = remaining_write;
                  } else {

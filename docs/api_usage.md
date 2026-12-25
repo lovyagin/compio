@@ -149,6 +149,7 @@ config.cache_size__blocks = 8192;                   // Block cache, in blocks, s
 config.allocation_strategy = COMPIO_ALLOC_BEST_FIT; // Allocation strategy
 config.fragmentation_threshold = 30;                // Compact when free regions exceed this share (%) of the archive
 config.reserved_space_threshold = 0;                // Publish when old copies exceed this share (%) of the archive (0 = off)
+config.deduplicate = false;                         // Store equal blocks once, for versions and copies of files
 config.fill_holes_with_zeros = false;               // Return freed regions to the filesystem (hole punching)
 config.wal_sync_mode = COMPIO_WAL_SYNC_NORMAL;      // WAL synchronization mode (ALWAYS, NORMAL, OFF)
 config.wal_max_size_bytes = 64 * 1024 * 1024;       // Max WAL size before checkpoint

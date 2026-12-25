@@ -17,6 +17,7 @@ add_executable(compio_gtest
     src/test_compression_type.cpp
     src/test_compressor.cpp
     src/test_data_integrity.cpp
+    src/test_deduplication.cpp
     src/test_defragmentation.cpp
     src/test_defragmentation_advanced.cpp
     src/test_library.cpp
@@ -93,6 +94,11 @@ if (UNIX)
     target_link_libraries(mixed_kill PRIVATE compio)
     add_test(NAME mixed_kill_short COMMAND mixed_kill 15 1 1 200)
     set_tests_properties(mixed_kill_short PROPERTIES TIMEOUT 120)
+
+    add_executable(dedup_kill crash/dedup_kill.cpp)
+    target_link_libraries(dedup_kill PRIVATE compio)
+    add_test(NAME dedup_kill_short COMMAND dedup_kill 15 1 200)
+    set_tests_properties(dedup_kill_short PROPERTIES TIMEOUT 120)
 
     add_executable(index_corruption crash/index_corruption.cpp)
     target_link_libraries(index_corruption PRIVATE compio)

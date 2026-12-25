@@ -79,12 +79,16 @@ extern "C" {
  * The *_SUPPORTED masks are the bits this version understands.
  * @{
  */
+/** Several index entries may point at one stored block (compio_config::deduplicate). A version
+ * that does not count the references would free a block that other entries still use. Set when
+ * the first block is shared. */
+#define COMPIO_INCOMPAT_SHARED_BLOCKS 1ULL
 /** Some blocks were rearranged before compression (compio_config::byte_shuffle). Set with the first such
  * block, cleared by a compio_recompress() that leaves none. */
 #define COMPIO_INCOMPAT_SHUFFLED_BLOCKS 2ULL
 #define COMPIO_COMPAT_SUPPORTED 0ULL
 #define COMPIO_RO_COMPAT_SUPPORTED 0ULL
-#define COMPIO_INCOMPAT_SUPPORTED COMPIO_INCOMPAT_SHUFFLED_BLOCKS
+#define COMPIO_INCOMPAT_SUPPORTED (COMPIO_INCOMPAT_SHARED_BLOCKS | COMPIO_INCOMPAT_SHUFFLED_BLOCKS)
 /** @} */
 
 /**
@@ -334,6 +338,13 @@ typedef struct {
                                   external compressor (COMPIO_COMPRESS_CUSTOM and above) is always
                                   called from one thread. */
 
+    bool deduplicate; /**< Store equal blocks once (default: false). Appended data is cut into blocks
+                           by its content, 1/4 to 4 times block_size each, so that a copy of a file
+                           with bytes inserted or removed still consists mostly of the same blocks.
+                           A block is compared with the blocks written since the archive was opened;
+                           earlier ones are not searched. Pays off for versions and copies, not for a
+                           single file. Not stored in the archive, but the first shared block sets
+                           COMPIO_INCOMPAT_SHARED_BLOCKS in it. */
     compio_allocation_strategy allocation_strategy; /**< Free block selection strategy (default: best fit) */
     bool fill_holes_with_zeros;      /**< Give the storage under freed regions back to the filesystem
                                           (default: false). A hole is punched (Linux: fallocate,

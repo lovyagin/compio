@@ -70,7 +70,8 @@ void block::load(storage_block &b) {
     // add_to_range/shift moves keys without rewriting on-disk blocks, so a pos
     // mismatch is expected. A hash mismatch means the index points at a block
     // of a different file: genuine corruption, reject it.
-    if (b.src_key.hash != _key.hash) {
+    // A shared block names the owner that wrote it, which need not be this one.
+    if (b.src_key.hash != _key.hash && !context.allocator->sharing().possible()) {
         WARNING_PRINT("warning: storage block at addr %" PRIu64 " hash mismatch: "
                       "index {%" PRIu64 ",%" PRIu64 "} != block {%" PRIu64 ",%" PRIu64 "}\n",
                       _addr, _key.hash, _key.pos, b.src_key.hash, b.src_key.pos);
@@ -133,12 +134,42 @@ bool block::write_back() {
         return false;
     }
     if (!needs_write_back()) return true;
+    const uint64_t content = context.deduplicate ? this->content() : 0;
+    if (context.deduplicate && share_duplicate(content)) return true;
     storage_block packed;
+    pack_as_planned(packed);
+    if (!store(packed)) return false;
+    if (context.deduplicate) offer(content);
+    return true;
+}
+
+void block::pack_as_planned(storage_block &packed) const {
     const tree_key key = this->key();
     const auto how = context.chooser ? context.chooser->next(key.hash) : codec_chooser::plan{};
     const auto result = pack(packed, key, how);
     if (context.chooser) context.chooser->learn(key.hash, how, result);
-    return store(packed);
+}
+
+bool block::share_duplicate(uint64_t content) {
+    // Only what this block could be packed to by itself, so that a recompression leaves no other codec.
+    const auto suits = [this](uint32_t codec) {
+        return codec == storage_block::codec_stored ||
+               (context.chooser ? context.chooser->produces(codec)
+                                : codec == static_cast<uint32_t>(context.compressors->active()->compression_type));
+    };
+    const auto found = context.allocator->sharing().pin(content, _size, suits, _addr);
+    if (!found) return false;
+    context.allocator->allow_shared_blocks();
+    const block twin(context, key(), found->addr);
+    if (!twin.is_valid() || twin._size != _size || std::memcmp(twin._data.get(), _data.get(), _size) != 0) {
+        context.allocator->deallocate(found->addr, found->c_size + STORAGE_BLOCK_METASIZE, false);
+        return false;
+    }
+    return index_at(found->addr, found->c_size, found->codec);
+}
+
+void block::offer(uint64_t content) const {
+    context.allocator->sharing().remember(content, {_addr, _c_size, _size, _codec});
 }
 
 codec_chooser::outcome block::pack(storage_block &b, const tree_key &key, codec_chooser::plan how) const {
@@ -540,6 +571,9 @@ struct write_back_item {
     tree_key key;
     codec_chooser::plan how{};                          // decided before the block is packed
     codec_chooser::outcome result{};                    // what packing it showed
+    uint64_t content = 0; // hash of the data, if duplicates are looked for
+    bool duplicate = false; // a block with that hash is stored already
+    bool packed = false;
 };
 
 static void sort_for_write_back(std::vector<write_back_item> &items) {
@@ -585,7 +619,8 @@ class run_writer {
 public:
     explicit run_writer(context_t &context) : context(context) {}
 
-    bool add(block *b, storage_block &packed) {
+    /** @param content hash of the data, 0 unless duplicates are looked for */
+    bool add(block *b, storage_block &packed, uint64_t content) {
         const uint64_t addr = b->place(packed);
         if (addr == UINT64_MAX) return false;
         const uint64_t disk_size = STORAGE_BLOCK_METASIZE + packed.size;
@@ -597,8 +632,13 @@ public:
         reserve(used + disk_size);
         packed.pack_to(bytes.get() + used);
         used += disk_size;
-        pending.push_back({b, addr, packed.size, packed.codec});
+        pending.push_back({b, addr, packed.size, packed.codec, content});
         return ok;
+    }
+
+    /** @brief Whether a block with this content waits to be written */
+    bool holds(uint64_t content) const {
+        return std::any_of(pending.begin(), pending.end(), [&](const placed &p) { return p.content == content; });
     }
 
     bool finish() {
@@ -618,7 +658,11 @@ public:
             }
         } else {
             for (const placed &p : pending) {
-                if (!p.b->index_at(p.addr, p.c_size, p.codec) && !error) error = errno ? errno : EIO;
+                if (p.b->index_at(p.addr, p.c_size, p.codec)) {
+                    if (context.deduplicate) p.b->offer(p.content);
+                } else if (!error) {
+                    error = errno ? errno : EIO;
+                }
             }
         }
         pending.clear();
@@ -635,6 +679,7 @@ private:
         uint64_t addr;
         uint64_t c_size;
         uint32_t codec;
+        uint64_t content;
     };
 
     bool write_run() {
@@ -688,22 +733,34 @@ bool storage_block_reader::flush_cache() {
     const bool parallel = coders.threads() > 1 &&
                           (context.chooser || (codec != COMPIO_COMPRESS_DUMMY && codec < COMPIO_COMPRESS_CUSTOM));
     run_writer run(context);
+    auto check_duplicate = [this](write_back_item &item) {
+        item.content = item.b->content();
+        item.duplicate = context.allocator->sharing().known(item.content);
+    };
     auto pack = [&](size_t index, storage_block &packed) {
         write_back_item &item = blocks[index];
-        if (item.b->needs_write_back()) item.result = item.b->pack(packed, item.key, item.how);
+        if (!item.b->needs_write_back()) return;
+        if (context.deduplicate && !context.chooser) check_duplicate(item);
+        // Most likely a duplicate, which needs no packing; store() makes sure.
+        if (item.duplicate) return;
+        item.result = item.b->pack(packed, item.key, item.how);
+        item.packed = true;
     };
     // Codecs are decided and results taken into account in block order, on this
     // thread, so that the layout does not depend on how the workers are scheduled.
     auto plan = [&](size_t first, size_t count) {
         if (!context.chooser) return;
         for (size_t i = first; i < first + count; ++i) {
-            if (blocks[i].b->needs_write_back()) blocks[i].how = context.chooser->next(blocks[i].key.hash);
+            write_back_item &item = blocks[i];
+            if (!item.b->needs_write_back()) continue;
+            if (context.deduplicate) check_duplicate(item);
+            if (!item.duplicate) item.how = context.chooser->next(item.key.hash);
         }
     };
     auto learn = [&](size_t first, size_t count) {
         if (!context.chooser) return;
         for (size_t i = first; i < first + count; ++i) {
-            if (blocks[i].b->needs_write_back()) context.chooser->learn(blocks[i].key.hash, blocks[i].how, blocks[i].result);
+            if (blocks[i].packed) context.chooser->learn(blocks[i].key.hash, blocks[i].how, blocks[i].result);
         }
     };
     auto store = [&](size_t index, storage_block &packed) {
@@ -712,8 +769,16 @@ bool storage_block_reader::flush_cache() {
         if (!b->is_valid()) {
             errno = EIO;
             ok = false;
+        } else if (!b->needs_write_back()) {
+            ok = true;
         } else {
-            ok = !b->needs_write_back() || run.add(b, packed);
+            write_back_item &item = blocks[index];
+            // A duplicate in the same run is found once the run is written.
+            ok = !context.deduplicate || !run.holds(item.content) || run.finish();
+            if (!context.deduplicate || !b->share_duplicate(item.content)) {
+                if (!item.packed) b->pack_as_planned(packed);
+                ok = run.add(b, packed, item.content) && ok;
+            }
         }
         if (!ok && !error) error = errno ? errno : EIO;
     };
