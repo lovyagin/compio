@@ -118,6 +118,12 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cl
         -Wl,--wrap=fseeko -Wl,--wrap=fwrite -Wl,--wrap=fflush -Wl,--wrap=fsync -Wl,--wrap=ftruncate)
     add_test(NAME header_publication_tests COMMAND header_publication_tests)
 
+    add_executable(read_error_tests src/test_read_errors.cpp)
+    target_link_libraries(read_error_tests PRIVATE compio GTest::GTest GTest::Main)
+    target_include_directories(read_error_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_options(read_error_tests PRIVATE -Wl,--wrap=fseeko -Wl,--wrap=fread)
+    add_test(NAME read_error_tests COMMAND read_error_tests)
+
     # Builds the disk images a power cut may leave and opens them.
     add_executable(power_loss crash/power_loss.cpp)
     target_link_libraries(power_loss PRIVATE compio)

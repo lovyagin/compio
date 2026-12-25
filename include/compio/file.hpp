@@ -141,6 +141,9 @@ struct header : public infile_object {
     /** Write the header, reporting seek errors and incomplete writes. */
     bool write_checked(FILE *file, uint64_t addr) const;
 
+    /** Overwrite the slot at `addr`, so that no header is found there. */
+    static bool erase_slot(FILE *file, uint64_t addr);
+
     /** @brief On-disk size of this header */
     uint64_t disk_size() const { return disk_size_bytes; }
 

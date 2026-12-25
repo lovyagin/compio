@@ -323,6 +323,11 @@ bool header::write_checked(FILE *file, uint64_t addr) const {
     return fwrite(slot, 1, sizeof(slot), file) == sizeof(slot) && !ferror(file);
 }
 
+bool header::erase_slot(FILE *file, uint64_t addr) {
+    const uint8_t empty[slot_bytes] = {};
+    return fseek64(file, addr, SEEK_SET) == 0 && fwrite(empty, 1, sizeof(empty), file) == sizeof(empty);
+}
+
 bool index_node::read_from(FILE *file, uint64_t addr) {
     DEBUG_PRINT("[R][index_node]addr=%" PRIu64 "\n", addr);
     if (fseek64(file, addr, SEEK_SET)) {

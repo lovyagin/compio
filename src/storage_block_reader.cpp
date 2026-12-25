@@ -417,8 +417,9 @@ std::shared_ptr<block> storage_block_reader::read_block_ahead(tree_key key, tree
     {
         std::unique_lock<std::mutex> lock;
         if (context.io_mutex) lock = std::unique_lock<std::mutex>(*context.io_mutex);
-        if (fseek64(context.file, static_cast<int64_t>(addr), SEEK_SET)) return read_block(addr, key);
-        got = fread(bytes.data(), 1, window, context.file);
+        // read_block takes the lock itself, so nothing is read here and it is called below.
+        const bool found = fseek64(context.file, static_cast<int64_t>(addr), SEEK_SET) == 0;
+        got = found ? fread(bytes.data(), 1, window, context.file) : 0;
     }
 
     auto stored_at = [&](uint64_t at) -> const uint8_t * {

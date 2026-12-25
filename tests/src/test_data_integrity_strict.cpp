@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -288,4 +289,71 @@ TEST(DamagedBlockTest, EraseThatFailsHalfwayIsNeverPublished) {
     }
     remove(fn);
     remove((path + ".wal").c_str());
+}
+
+// An index node writes only the part it uses, so the file may end inside the space of the last one.
+TEST(DamagedAllocatorStateTest, NewDataStaysClearOfTheIndex) {
+    using compio::index_node, compio::tree_key, compio::tree_val;
+    char fn[256];
+    generate_tmp_fn(fn, sizeof(fn));
+    const std::string path = fn;
+    compio_config config;
+    compio_build_default_config(&config);
+    config.enable_wal = false;
+    config.b_tree_degree = 2;
+    config.block_size = 256;
+    config.block_size__minimum = 128;
+    config.block_size__maximum = 512;
+    config.fragmentation_threshold = 100;
+    std::vector<uint8_t> data(4096);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i * i >> 3);
+    compio_archive *archive = compio_open_archive(fn, "w", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("a", archive);
+    for (int i = 0; i < 3; ++i) {
+        compio_seek(file, 0, COMPIO_SEEK_SET);
+        ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
+        compio_flush(archive);
+    }
+    // With the free space used up the copy of the first leaf goes to the end of the container.
+    const auto container = [&] { return readonly(archive->header, compio::header)->file_size; };
+    const uint64_t end = container();
+    const uint64_t node_size = INDEX_NODE_SIZE(config.b_tree_degree);
+    while (archive->allocator->allocate(node_size) < end) {}
+    const auto blocks = archive->index->get_range({0, 0}, {UINT64_MAX, UINT64_MAX});
+    ASSERT_TRUE(blocks.has_value());
+    ASSERT_TRUE(archive->index->update(blocks->front().first, blocks->front().second));
+    compio_flush(archive);
+    uint64_t found_size = 0;
+    const auto nodes = archive->index->collect_node_addresses(found_size);
+    ASSERT_TRUE(nodes.has_value());
+    ASSERT_EQ(nodes->back() + node_size, container());
+    ASSERT_LT(std::filesystem::file_size(path), container());
+    const uint64_t state = readonly(archive->header, compio::header)->allocator_state_offset;
+    const std::string copy = path + ".copy";
+    std::filesystem::copy_file(path, copy);
+    compio_close_file(file);
+    ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    std::filesystem::rename(copy, path);
+
+    std::fstream io(path, std::ios::binary | std::ios::in | std::ios::out);
+    io.seekp(static_cast<std::streamoff>(state));
+    io.write("\xff\xff\xff\xff\xff\xff\xff\xff", 8);
+    io.close();
+    archive = compio_open_archive(fn, "r+", &config);
+    ASSERT_NE(archive, nullptr);
+    file = compio_open_file("b", archive);
+    ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
+    compio_close_file(file);
+    compio_flush(archive);
+    EXPECT_EQ(compio_defragment(archive), COMPIO_SUCCESS);
+    for (const char *name : {"a", "b"}) {
+        file = compio_open_file(name, archive);
+        std::vector<uint8_t> back(data.size());
+        EXPECT_EQ(compio_read(back.data(), back.size(), file), back.size()) << name;
+        EXPECT_TRUE(back == data) << name;
+        compio_close_file(file);
+    }
+    EXPECT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    remove(fn);
 }

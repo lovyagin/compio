@@ -82,6 +82,8 @@ struct compio_archive {
     // An operation failed after it had changed a part of what it had to: the state in memory must
     // not be published. The one on the disk stays; an abort or a new open returns to it.
     std::atomic<bool> half_changed{false};
+    // The other slot may hold a header whose publication was reported as failed.
+    bool failed_header = false;
 
     // Flushes and syncs the archive file; a failure breaks the archive.
     bool sync_data();

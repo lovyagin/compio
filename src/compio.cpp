@@ -182,8 +182,16 @@ static bool replay_wal_ops(compio_archive *archive, const std::vector<compio::Wa
 // slot is valid (the reasons are printed unless `quiet`).
 static int select_header_slot(FILE *file, header &out, bool quiet) {
     header hA, hB;
-    const bool validA = hA.load_and_validate(file, 0, true);
-    const bool validB = hB.load_and_validate(file, hA.disk_size(), true);
+    // Without the newest slot the older one is used, which is only right if the newest was torn by
+    // a crash. A passing read error must not look like that, so a slot is given up on the second try.
+    auto load = [file](header &h, uint64_t addr) {
+        if (h.load_and_validate(file, addr, true)) return true;
+        clearerr(file);
+        h = header();
+        return h.load_and_validate(file, addr, true);
+    };
+    const bool validA = load(hA, 0);
+    const bool validB = load(hB, hA.disk_size());
 
     if (validA && (!validB || hA.sequence_id >= hB.sequence_id)) {
         out = std::move(hA);
@@ -216,6 +224,34 @@ static smart_infile_object<compio::header> load_header_double_buffered(FILE *fil
 
     // Return smart object marked as 'loaded_from_disk' (clean)
     return smart_infile_object<compio::header>(file, out_slot == 0 ? 0 : chosen->disk_size(), chosen, io_mutex, true);
+}
+
+// A header whose publication failed may be on the disk all the same. The next open would take it,
+// so it has to go before anything reuses the space it refers to or relies on the previous one.
+static bool remove_failed_header(compio_archive *archive) {
+    if (!archive->failed_header) return true;
+    std::lock_guard<std::mutex> io_lock(archive->io_mutex);
+    clearerr(archive->file);
+    const uint64_t slot = archive->current_header_slot == 0 ? readonly(archive->header, compio::header)->disk_size() : 0;
+    if (!compio::header::erase_slot(archive->file, slot) || !archive->sync_data()) return false;
+    archive->failed_header = false;
+    return true;
+}
+
+// The free list cannot be read. It only speeds up allocation, so the archive stays usable: the list
+// is derived from the index, or else everything new is appended.
+static void restore_free_space(compio_archive *archive) {
+    WARNING_PRINT("warning: allocator state unreadable; reconstructing the free list\n");
+    archive->header->allocator_state_offset = 0;
+    archive->header->allocator_state_size = 0;
+    if (archive->is_readonly() || archive->allocator->rebuild_from_index()) return;
+
+    // The file may end before the container does: an index node writes only the part it uses.
+    std::lock_guard<std::mutex> io_lock(archive->io_mutex);
+    if (fseek64(archive->file, 0, SEEK_END) != 0) return;
+    const int64_t end = ftell64(archive->file);
+    const uint64_t size = readonly(archive->header, compio::header)->file_size;
+    if (end > 0 && static_cast<uint64_t>(end) > size) archive->header->file_size = static_cast<uint64_t>(end);
 }
 
 // Refuse an archive that uses features this version does not know. Sets errno.
@@ -663,20 +699,7 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
             goto no_recovery;
         }
     } else if (!is_new_file && !archive->allocator->load_state(archive)) {
-        // The allocator state (free-block list) is an optimization that points
-        // at a region an interrupted flush may have left beyond the durable end
-        // of the file. The data blocks, B-Tree index and files table are all
-        // intact and independently durable, so a crash must never make the
-        // archive unopenable. Fall back to an empty free list anchored at the
-        // physical end of the file: all data stays readable and the freed space
-        // is reclaimed on the next defragmentation.
-        WARNING_PRINT("warning: allocator state unreadable (interrupted flush?); "
-                      "reconstructing free list from end of file\n");
-        if (fseek64(file, 0, SEEK_END) == 0) {
-            archive->header->file_size = static_cast<uint64_t>(ftell64(file));
-        }
-        archive->header->allocator_state_offset = 0;
-        archive->header->allocator_state_size = 0;
+        restore_free_space(archive);
     }
 
     if (!wal_ops.empty()) {
@@ -744,6 +767,10 @@ int compio_get_features(compio_archive *archive, uint64_t *compat, uint64_t *ro_
 // has published the archive and emptied the journal.
 static bool journal_has_gap(const compio_archive *archive) {
     return archive->wal && archive->wal->has_gap();
+}
+
+static bool accepts_changes(compio_archive *archive) {
+    return !archive->is_broken() && !journal_has_gap(archive) && remove_failed_header(archive);
 }
 
 // Records a finished change. The bytes of a write or an insert are in data.
@@ -867,7 +894,7 @@ int compio_remove_file(compio_archive *archive, const char *name) {
         return -1;
     }
     change_lock lock(archive);
-    if (archive->is_broken() || journal_has_gap(archive)) {
+    if (!accepts_changes(archive)) {
         errno = EIO;
         return -1;
     }
@@ -1323,11 +1350,17 @@ int compio_end_batch(compio_archive *archive) {
 // Rebuild the in-memory state from the published header, as an open does, and
 // forget every change made since. Caller must hold archive->mutex.
 static bool reload_published_state(compio_archive *archive) {
+    if (!remove_failed_header(archive)) return false;
     int slot = 0;
     compio::header published;
     try {
         const auto loaded = load_header_double_buffered(archive->file, &archive->io_mutex, slot);
         published = *readonly(loaded, header);
+        // Falling back to the older slot would go further back than the start of the transaction.
+        if (slot != archive->current_header_slot || published.sequence_id != readonly(archive->header, header)->sequence_id) {
+            errno = EIO;
+            return false;
+        }
     } catch (const std::exception &) {
         errno = EIO;
         return false;
@@ -1360,13 +1393,10 @@ static bool reload_published_state(compio_archive *archive) {
     archive->truncate_after_publish = true;
 
     archive->allocator = new compio::block_allocator(archive, archive->wal.get());
-    if (!archive->allocator->load_state(archive)) {
-        WARNING_PRINT("warning: allocator state unreadable; reconstructing free list from end of file\n");
-        archive->header->allocator_state_offset = 0;
-        archive->header->allocator_state_size = 0;
-    }
+    const bool state_loaded = archive->allocator->load_state(archive);
     archive->index = new compio::btree(archive->config.b_tree_degree, false, archive->header, archive->allocator,
                                        archive->file, archive->config.cache_size__nodes, &archive->io_mutex);
+    if (!state_loaded) restore_free_space(archive);
     const compio_compressor *active =
         archive->compressors.find(static_cast<compio_compression_type>(readonly(archive->header, header)->compression_type));
     if (active) archive->compressors.activate(*active);
@@ -1583,6 +1613,7 @@ static bool flush_header_double_buffered(compio_archive *archive) {
             std::lock_guard<std::mutex> io_lock(archive->io_mutex);
             if (!new_h_data->write_checked(archive->file, target_addr) ||
                 !archive->sync_data()) {
+                archive->failed_header = true;
                 return false;
             }
         }
@@ -2232,7 +2263,7 @@ uint64_t compio_write(const void *ptr, uint64_t size, compio_file *file) {
         return 0;
     }
     change_lock lock(file->archive);
-    if (file->archive->is_broken() || journal_has_gap(file->archive)) {
+    if (!accepts_changes(file->archive)) {
         errno = EIO;
         return 0;
     }
@@ -2537,7 +2568,7 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) {
     }
     DEBUG_PRINT("\ncompio_insert(cursor=%" PRIu64 ", size=%" PRIu64 ")\n", file->cursor, size);
     change_lock lock(file->archive);
-    if (file->archive->is_broken() || journal_has_gap(file->archive)) {
+    if (!accepts_changes(file->archive)) {
         errno = EIO;
         return 0;
     }
@@ -2794,7 +2825,7 @@ uint64_t compio_erase(uint64_t size, compio_file *file) {
     DEBUG_PRINT("\ncompio_erase(cursor=%" PRIu64 ", size=%" PRIu64 ")\n", file->cursor, size);
 
     change_lock lock(file->archive);
-    if (file->archive->is_broken() || journal_has_gap(file->archive)) {
+    if (!accepts_changes(file->archive)) {
         errno = EIO;
         return 0;
     }
@@ -3123,7 +3154,7 @@ static bool sync_files_table(compio_archive *archive) {
 // Caller must hold archive->mutex.
 static bool flush_impl(compio_archive *archive, bool *stale_space_over_threshold) {
     if (archive->is_readonly()) return true;
-    if (archive->is_broken()) {
+    if (archive->is_broken() || !remove_failed_header(archive)) {
         errno = EIO;
         return false;
     }
