@@ -407,8 +407,11 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
     // each seek to an unaligned address, reading more than the access needs.
     setvbuf(file, nullptr, _IONBF, 0);
     // A new directory entry must reach the disk too, or a power cut can take the
-    // whole archive with it.
-    if (may_have_created && !compio::sync_parent_directory(fp)) {
+    // whole archive with it. An empty file may come from a process that died before that.
+    // A header it had written but not synced looks published, yet a power cut would bring
+    // back the previous one: sync it before anything reuses the space it released.
+    const bool can_write_file = (mode_b & (mode_bit::w | mode_bit::a | mode_bit::plus)) != 0;
+    if (can_write_file && !(may_have_created || is_file_empty(file) ? compio::sync_parent_directory(fp) : compio::sync_file(file))) {
         fclose(file);
         errno = EIO;
         return NULL;

@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -1726,6 +1727,52 @@ TEST(WalDirectory, JournalEntryIsSyncedAfterItIsCreated) {
 }
 
 // A lost operation record cannot be journaled later: nothing changes until a flush.
+namespace {
+
+// Paths synced while the action runs.
+std::vector<std::string> synced_during(const std::function<void()> &action) {
+    trace = {};
+    trace.on = true;
+    action();
+    trace.on = false;
+    std::vector<std::string> paths;
+    for (const auto &entry : trace.entries) paths.push_back(entry.first);
+    return paths;
+}
+
+} // namespace
+
+// What a process that died had written but not synced is still in the page cache: it must not be
+// taken for durable by the next one.
+TEST(OpenAfterKill, OpeningForWritingSyncsWhatWasLeft) {
+    char fn[256];
+    generate_tmp_fn(fn, sizeof(fn));
+    const std::string path = std::filesystem::canonical(std::filesystem::path(fn).parent_path()) / std::filesystem::path(fn).filename();
+    const std::string dir = std::filesystem::path(path).parent_path();
+    compio_config config;
+    compio_build_default_config(&config);
+    auto open_and_close = [&](const char *mode) {
+        compio_archive *archive = compio_open_archive(path.c_str(), mode, &config);
+        ASSERT_NE(archive, nullptr);
+        trace.on = false;
+        ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    };
+    open_and_close("w");
+
+    auto paths = synced_during([&] { open_and_close("r+"); });
+    EXPECT_EQ(std::count(paths.begin(), paths.end(), path), 1);
+    EXPECT_EQ(std::count(paths.begin(), paths.end(), dir), 1) << "an empty journal may lack its directory entry";
+    paths = synced_during([&] { open_and_close("r"); });
+    EXPECT_TRUE(paths.empty());
+
+    std::filesystem::resize_file(path, 0);
+    config.enable_wal = false;
+    paths = synced_during([&] { open_and_close("r+"); });
+    EXPECT_EQ(std::count(paths.begin(), paths.end(), dir), 1);
+    remove(path.c_str());
+    remove((path + ".wal").c_str());
+}
+
 // The state a process leaves that is killed before its first flush.
 TEST(OpenEmptyFile, EveryWritableModeMakesACompleteArchive) {
     char fn[256];

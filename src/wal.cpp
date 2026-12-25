@@ -215,8 +215,10 @@ bool WalManager::open() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (wal_file_) return true;
 
+    // An empty journal may come from a process that died before it had synced the directory:
+    // without the entry a power cut takes every operation logged here.
     struct stat existing;
-    const bool existed = stat(wal_path_.c_str(), &existing) == 0;
+    const bool existed = stat(wal_path_.c_str(), &existing) == 0 && existing.st_size > 0;
 
     // Open for append/update, binary
     wal_file_ = fopen(wal_path_.c_str(), "ab+");
