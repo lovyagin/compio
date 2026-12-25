@@ -207,6 +207,7 @@ private:
     // Deferred regions remain unavailable until the snapshot containing them
     // is published. Keep entries separate so later frees cannot merge into it.
     region_map deferred_;
+    uint64_t deferred_bytes_ = 0;                       /**< Total size of deferred_ */
     region_map saved_deferred_;
     uint64_t saved_state_offset_ = 0;
     uint64_t saved_state_size_ = 0;
@@ -318,6 +319,9 @@ public:
      * @return False if cache write-back or compaction failed
      */
     bool force_defragmentation(uint64_t budget_bytes = 0);
+
+    /** Bytes of old copies that wait for the next publication. */
+    [[nodiscard]] uint64_t reserved_bytes() const;
 
     /** True while a budgeted compaction has more to move at the next publication. */
     bool compaction_unfinished() const { return compaction_unfinished_; }

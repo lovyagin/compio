@@ -70,7 +70,8 @@ saved in the archive on flush and close. Releasing a region and allocating with 
 or worst fit take logarithmic time in the number of free regions; first fit and next fit
 walk the regions in address order. Adjacent free regions are merged as soon as they appear.
 Fragmentation is the share of the archive taken by free regions. It is checked at every
-header publication (`compio_flush`, `compio_end_batch`, a checkpoint at `wal_max_size_bytes`)
+header publication (`compio_flush`, `compio_end_batch`, a checkpoint at `wal_max_size_bytes`
+or `reserved_space_threshold`)
 and on close. Space freed since the previous publication is still referenced by the durable
 header and is reused by the following writes, so a publication counts only space that stayed
 free over a whole interval; close counts all free space. When the share exceeds
@@ -81,7 +82,17 @@ allocator state moves into the lowest free region below it that fits. The space 
 becomes free once a header without the old references is published, so compaction runs in
 rounds that each end in a checkpoint, and the container is cut behind the last live byte
 after the final one. A crash at any point leaves the archive as of the last checkpoint. A
-gap smaller than every item above it can remain. With `fill_holes_with_zeros` freed regions are returned to the filesystem by hole punching (Linux, macOS, Windows).
+gap smaller than every item above it can remain.
+
+Between two publications the old copy of every rewritten block stays reserved for the durable
+header, so rewriting a whole archive in one interval takes twice its size. A block written
+after the publication is released at once when it is rewritten, which is why it is not more.
+`reserved_space_threshold` bounds this: once the old copies take a larger share of the
+container, the header is published and the following writes reuse their space. The container
+then settles at a steady share of free space instead of being compacted, so it can be larger
+after close than without the limit.
+
+With `fill_holes_with_zeros` freed regions are returned to the filesystem by hole punching (Linux, macOS, Windows).
 
 ### 4. Indexing (B-Tree)
 
