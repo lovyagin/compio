@@ -27,7 +27,9 @@ long io_so_far(const std::string &counter) {
     return -1;
 }
 
-// What run adds to the counter, without what reading the counter adds.
+// What run adds to the counter, without what reading the counter adds. The counters are text: when
+// one gains a digit between two readings, rchar counts a byte more per counter that did.
+constexpr long counter_growth = 8;
 template <typename F>
 long io_by(const std::string &counter, F &&run) {
     const long first = io_so_far(counter);
@@ -142,7 +144,7 @@ TEST(ObjectReadTest, SparseWideNodeReadsLittle) {
     ASSERT_TRUE(filled_node(degree, 3).write_to(f.get(), 128));
     compio::index_node back(degree);
     bool read = false;
-    EXPECT_LE(io_by("rchar", [&] { read = back.read_from(f.get(), 128); }), 4096);
+    EXPECT_LE(io_by("rchar", [&] { read = back.read_from(f.get(), 128); }), 4096 + counter_growth);
     ASSERT_TRUE(read);
     EXPECT_EQ(back.num_keys, 3u);
     EXPECT_EQ(back.children[3], 40u);
