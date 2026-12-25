@@ -1007,7 +1007,7 @@ static void truncate_after_header_publish(compio_archive *archive) {
     if (!ok) {
         WARNING_PRINT("warning: failed to truncate archive after compaction\n");
     }
-    archive->truncate_after_publish = true;
+    archive->truncate_after_publish = false;
 }
 
 /**

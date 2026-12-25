@@ -1773,6 +1773,34 @@ TEST(OpenAfterKill, OpeningForWritingSyncsWhatWasLeft) {
     remove((path + ".wal").c_str());
 }
 
+TEST(TruncationAfterPublish, HappensOncePerCompactionOrAbort) {
+    char fn[256];
+    generate_tmp_fn(fn, sizeof(fn));
+    compio_config config;
+    compio_build_default_config(&config);
+    config.enable_wal = false;
+    config.auto_batch_size = 0;
+    compio_archive *archive = compio_open_archive(fn, "w", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("a", archive);
+    ASSERT_NE(file, nullptr);
+    auto syncs_of_a_flush = [&] {
+        EXPECT_EQ(compio_write("data", 4, file), 4u);
+        return synced_during([&] { compio_flush(archive); }).size();
+    };
+    const size_t before = syncs_of_a_flush();
+    ASSERT_EQ(compio_begin_transaction(archive), COMPIO_SUCCESS);
+    ASSERT_EQ(compio_abort_transaction(archive), COMPIO_SUCCESS);
+    syncs_of_a_flush(); // cuts off what the transaction appended
+    EXPECT_EQ(syncs_of_a_flush(), before);
+    ASSERT_EQ(compio_defragment(archive), COMPIO_SUCCESS);
+    syncs_of_a_flush();
+    EXPECT_EQ(syncs_of_a_flush(), before);
+    compio_close_file(file);
+    ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    remove(fn);
+}
+
 // The state a process leaves that is killed before its first flush.
 TEST(OpenEmptyFile, EveryWritableModeMakesACompleteArchive) {
     char fn[256];
