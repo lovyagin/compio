@@ -127,13 +127,36 @@ are not preservation requirements.
 
 ## Power loss
 
-These tools kill the writer with SIGKILL, which keeps the OS page cache; none of them
-simulates power loss. The power-loss argument rests on the publication order and unit tests:
-data is synced before the header, the other header slot is written and synced, and only then
-is the journal truncated. Journal records carry a checksum over the whole record and the
-`sequence_id` of the header they extend, so a torn record or a journal left over from an
-older publication is never replayed. Unit tests cover those cases and an injected fsync
-failure.
+SIGKILL keeps the OS page cache, so the tools above cannot see a write that never reached the
+disk. `power_loss` simulates that. Link-time wrappers log every change the library hands to the
+kernel (writes, truncations, punched holes, new files) and every `fsync`. For a cut at any point
+of the log the tool builds disk images that hold everything a completed `fsync` covered and an
+arbitrary part of the rest, in any order and by sectors of 512 bytes, opens each image with the
+library and compares it with a model:
+
+- the archive opens and holds the state after some operation, transactions whole or not at all;
+- that state is not older than the mode promises: any operation that returned with `ALWAYS`,
+  otherwise the last completed flush, commit or close;
+- the recovered archive takes writes, compacts, closes and reopens.
+
+Recovery itself is interrupted too: by a second cut, and by a cut after only the process was
+killed, when the next process sees changes in the page cache that are not on the disk.
+
+```sh
+build_check/tests/power_loss --seeds=100                          # any mode and settings
+build_check/tests/power_loss --sync=always --ops=4 --cuts=0       # every cut of a short workload
+build_check/tests/power_loss --seed=17 --seeds=1 --verbose=1      # repeat one workload
+build_check/tests/power_loss --fault=no-data-sync                 # must report failures
+```
+
+A seed fixes the workload, the settings and the images. The log is compared with the real files at
+the end of every workload, so a change the wrappers miss is reported as an error. `--fault` drops
+one kind of `fsync` from the log to show that the tool notices. The CTests `power_loss_*` run a
+short version of all of this.
+
+The model assumes that a sector holds its old or its new contents after a cut; only a header slot
+that was being written is also tried as unreadable. It does not cover drives that report a flush
+they did not do, and it is not a test of a real drive or file system.
 
 ## Mixed workload
 
@@ -150,7 +173,7 @@ build_check/tests/mixed_kill 1000 0 1 1500
 
 `tiny_nodes=1` uses 512-byte blocks and B-tree degree 2, which splits the index often.
 A failing trial prints its number and the reason; the exit code is 1. The `mixed_kill_short`
-CTest runs 15 trials. SIGKILL keeps the OS page cache, so this does not simulate power loss.
+CTest runs 15 trials. For power loss see above.
 Set `TMPDIR` to a directory on a real disk for long runs: on tmpfs `fsync` returns at once, the
 writer spends almost no time between the steps of a flush, and ordering bugs there stay hidden.
 
