@@ -1726,6 +1726,42 @@ TEST(WalDirectory, JournalEntryIsSyncedAfterItIsCreated) {
 }
 
 // A lost operation record cannot be journaled later: nothing changes until a flush.
+// The state a process leaves that is killed before its first flush.
+TEST(OpenEmptyFile, EveryWritableModeMakesACompleteArchive) {
+    char fn[256];
+    generate_tmp_fn(fn, sizeof(fn));
+    std::vector<uint8_t> data(20000);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i * i >> 5);
+    for (const bool wal : {false, true}) {
+        for (const char *mode : {"r+", "a", "w"}) {
+            fclose(fopen(fn, "wb"));
+            compio_config config;
+            compio_build_default_config(&config);
+            config.enable_wal = wal;
+            compio_archive *archive = compio_open_archive(fn, mode, &config);
+            ASSERT_NE(archive, nullptr) << mode;
+            compio_file *file = compio_open_file("a", archive);
+            ASSERT_NE(file, nullptr) << mode;
+            ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size()) << mode;
+            compio_close_file(file);
+            EXPECT_EQ(compio_defragment(archive), COMPIO_SUCCESS) << mode;
+            ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS) << mode;
+
+            archive = compio_open_archive(fn, "r", &config);
+            ASSERT_NE(archive, nullptr) << mode;
+            file = compio_open_file("a", archive);
+            ASSERT_NE(file, nullptr) << mode;
+            std::vector<uint8_t> back(data.size());
+            EXPECT_EQ(compio_read(back.data(), back.size(), file), back.size()) << mode;
+            EXPECT_TRUE(back == data) << mode;
+            compio_close_file(file);
+            compio_close_archive(archive);
+        }
+    }
+    remove(fn);
+    remove((std::string(fn) + ".wal").c_str());
+}
+
 TEST(OperationJournalTest, LogFailureStopsWritesUntilFlush) {
     char path[256];
     generate_tmp_fn(path, sizeof(path));
