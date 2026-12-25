@@ -243,7 +243,7 @@ bool compio_archive::sync_data() {
 }
 
 bool compio_archive::is_broken() const {
-    return broken || (wal && wal->failed());
+    return broken || half_changed || (wal && wal->failed()) || (index && index->is_damaged());
 }
 
 compio_archive::compio_archive(std::unique_ptr<compio::WalManager> wal, FILE *file, uint8_t mode_b, const compio_config *config)
@@ -749,6 +749,7 @@ static bool journal_has_gap(const compio_archive *archive) {
 // Records a finished change. The bytes of a write or an insert are in data.
 static bool journal_op(compio_archive *archive, compio::WalRecordType type, const std::string &name,
                        uint64_t pos, uint64_t size, const void *data) {
+    if (archive->index && archive->index->is_damaged()) return false;
     if (!archive->wal || archive->replaying || archive->is_readonly()) return true;
     return archive->wal->log_op(type, name, pos, size, data);
 }
@@ -1354,6 +1355,7 @@ static bool reload_published_state(compio_archive *archive) {
     archive->current_header_slot = slot;
     archive->stored_table_crc = files_table_crc(*readonly(archive->header, header));
     archive->table_dirty.clear();
+    archive->half_changed = false;
     // Space the abandoned changes appended past the container end is cut off.
     archive->truncate_after_publish = true;
 
@@ -1443,6 +1445,7 @@ int compio_abort_transaction(compio_archive *archive) {
     const bool reloaded = reload_published_state(archive);
     archive->in_transaction = false;
     if (!reloaded) {
+        archive->half_changed = true;
         if (errno == 0) errno = EIO;
         return COMPIO_ERROR;
     }
@@ -1934,6 +1937,8 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
     // The part written before a failure is applied, so it is journaled like any write.
     auto stop_early = [&]() {
         const int error = errno;
+        file->cached_leaf = {};
+        invalidate_range_cache(file);
         if (ptr_bytes_written > 0 && journal_op(archive, compio::WalRecordType::WRITE, file->name, write_start,
                                                 ptr_bytes_written, ptr)) {
             wal_tx_guard.commit();
@@ -2195,6 +2200,10 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
 
     file->cached_leaf = smart_infile_object<compio::index_node>();
 
+    if (archive->is_broken()) {
+        errno = EIO;
+        return 0;
+    }
     validate_tree(archive->index, file);
 
     if (!journal_op(archive, compio::WalRecordType::WRITE, file->name, write_start, size, ptr) ||
@@ -2758,6 +2767,10 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) {
     file->cached_leaf = smart_infile_object<compio::index_node>();
     invalidate_range_cache(file);
 
+    if (archive->is_broken()) {
+        errno = EIO;
+        return 0;
+    }
     validate_tree(archive->index, file);
 
     if (!journal_op(archive, compio::WalRecordType::INSERT, file->name, insert_start, size, ptr) ||
@@ -2859,8 +2872,8 @@ uint64_t compio_erase(uint64_t size, compio_file *file) {
             // failed to decompress
             WARNING_PRINT("warning: failed to decompress data (compressed block is corrupted)\n");
             errno = EIO;
-            // Earlier blocks of the range are already erased and no record describes that.
-            if (key.pos != range.front().first.pos && archive->wal) archive->wal->mark_gap();
+            // Earlier blocks of the range are already erased: neither the state before nor the one after.
+            if (key.pos != range.front().first.pos) archive->half_changed = true;
             return bytes_erased;
         }
         assert(b->size() == val.size);
@@ -2982,6 +2995,8 @@ uint64_t compio_erase(uint64_t size, compio_file *file) {
 
         const auto left_b = block_reader->read_block(left_val->addr, left_to_merge.value());
         const auto right_b = block_reader->read_block(right_val->addr, right_to_merge.value());
+        // The merge only saves space: without it the erase is complete as well.
+        if (!left_b || !right_b) goto after_merge;
 
         if (left_size + right_size < block_size__maximum) {
             // full merge into one block
@@ -3020,6 +3035,10 @@ uint64_t compio_erase(uint64_t size, compio_file *file) {
     }
 after_merge:
 
+    if (archive->is_broken()) {
+        errno = EIO;
+        return 0;
+    }
     validate_tree(archive->index, file, true);
 
     if (!journal_op(archive, compio::WalRecordType::ERASE, file->name, erase_start, size, nullptr) ||

@@ -340,9 +340,20 @@ struct btree {
     /** @brief Changes with every modification of the entries; a copy of a node is stale after it */
     uint64_t version() const { return version_.load(std::memory_order_acquire); }
 
+    /**
+     * @brief Whether a change stopped halfway because a node could not be read
+     *
+     * The tree in memory then matches no state of the archive and must not be published.
+     */
+    bool is_damaged() const { return damaged_.load(std::memory_order_acquire); }
+
+    /** @brief A node could not be read in the middle of a change; further changes do nothing */
+    void set_damaged(const char *operation);
+
 private:
     mutable std::shared_mutex mutex;
     std::atomic<uint64_t> version_{0};
+    std::atomic<bool> damaged_{false};
     /** @brief The degree of the B-Tree (branching factor) */
     uint64_t degree;
     /** @brief Is compio_archive opened with readonly (should we propagate key_additions and save
@@ -397,7 +408,7 @@ private:
      * @param parent The parent node containing the children to merge
      * @param idx The index of the first child to merge (merges idx and idx+1)
      */
-    void merge_children(shared_node &parent, uint64_t idx);
+    bool merge_children(shared_node &parent, uint64_t idx);
 
     /**
      * @brief Borrow a key from the previous sibling
@@ -408,7 +419,7 @@ private:
      * @param parent The parent node containing the children
      * @param idx The index of the child that needs to borrow
      */
-    void borrow_from_prev(shared_node &parent, uint64_t idx);
+    bool borrow_from_prev(shared_node &parent, uint64_t idx);
 
     /**
      * @brief Borrow a key from the next sibling
@@ -419,7 +430,7 @@ private:
      * @param parent The parent node containing the children
      * @param idx The index of the child that needs to borrow
      */
-    void borrow_from_next(shared_node &parent, uint64_t idx);
+    bool borrow_from_next(shared_node &parent, uint64_t idx);
 
     /**
      * @brief Populate child with keys either by borrowing or merging

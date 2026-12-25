@@ -239,7 +239,7 @@ void block::shrink(uint64_t new_size) {
     set_modified();
     _size = new_size;
     // Range operations need the new logical size before write-back.
-    context.index->update(key(), {_addr, new_size});
+    if (!context.index->update(key(), {_addr, new_size})) context.index->set_damaged("resize");
 }
 
 void block::grow(uint64_t new_size) {
@@ -255,7 +255,7 @@ void block::grow(uint64_t new_size) {
 
     set_modified();
     _size = new_size;
-    context.index->update(key(), {_addr, new_size});
+    if (!context.index->update(key(), {_addr, new_size})) context.index->set_damaged("resize");
 }
 
 void block::remove() {
@@ -330,11 +330,6 @@ std::shared_ptr<block> storage_block_reader::read_block(uint64_t addr, tree_key 
             addr = it->second;
             DEBUG_PRINT("[SBR][read_block]: getting addr from temporary_index: addr=%" PRIu64 "\n", (uint64_t)addr);
         }
-#ifndef NDEBUG
-            auto val = context.index->get(key);
-            assert(val.has_value());
-            // assert(val.value().addr == addr); // This assert is race-prone in concurrent environment
-#endif
     }
     
     if (addr == 0) {
