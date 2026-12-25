@@ -40,6 +40,11 @@ public:
         return *this;
     }
 
+    Config& set_compression_goal(compio_compression_goal goal) {
+        config_.compression_goal = goal;
+        return *this;
+    }
+
     Config& set_allow_compressor_change(bool allow) {
         config_.allow_compressor_change = allow;
         return *this;

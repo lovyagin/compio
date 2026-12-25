@@ -48,6 +48,18 @@ block whose codec is unknown fails to read with `ENOTSUP`). A compressed block a
 checksum of its uncompressed bytes, so a compressor that decodes to something else than it
 encoded is detected on read even if the stored bytes are intact.
 
+#### Codec chosen by the data
+With `compression_goal` set, the config compressor packs only the files table, and the codec of
+each new block is chosen by the data of its file. The first block of a file and then every 4th,
+8th and so on up to every 64th block is a probe: it is packed with all candidates of the goal.
+The price of a candidate is the time it takes to pack and unpack a block plus the time to move the
+packed bytes. The first part is a constant per codec, the second assumes 200, 30 or 2 MiB/s for
+`FAST`, `BALANCED` and `SMALL`. The candidate with the lowest price, averaged over the last few
+probes, packs the blocks that follow, so a single odd block does not switch the codec. A block that
+its codec does not shrink is stored and brings the next probe forward; while blocks are stored
+without trying, at least every 9th one is a probe. No clock is read, so the same writes with the
+same number of compression threads give the same archive.
+
 ### 3. Storage System
 
 #### Block-based Storage

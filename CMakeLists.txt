@@ -113,6 +113,7 @@ endif()
 add_library(compio STATIC
     src/allocator.cpp
     src/btree.cpp
+    src/codec_chooser.cpp
     src/compio.cpp
     src/compressor.cpp
     src/file.cpp

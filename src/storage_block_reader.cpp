@@ -137,11 +137,23 @@ bool block::write_back() {
     }
     if (!needs_write_back()) return true;
     storage_block packed;
-    pack(packed, key());
+    const tree_key key = this->key();
+    const auto how = context.chooser ? context.chooser->next(key.hash) : codec_chooser::stored;
+    const auto result = pack(packed, key, how);
+    if (context.chooser) context.chooser->learn(key.hash, how, result);
     return store(packed);
 }
 
-void block::pack(storage_block &b, const tree_key &key) const {
+codec_chooser::outcome block::pack(storage_block &b, const tree_key &key, codec_chooser::choice how) const {
+    if (context.chooser) {
+        b = storage_block();
+        b.original_size = _size;
+        b.checksum_type = context.checksum_type;
+        b.src_key = key;
+        const auto result = context.chooser->pack(how, _data.get(), _size, b);
+        if (b.is_compressed()) b.data_checksum = storage_block::compute_data_checksum(b.checksum_type, _data.get(), _size);
+        return result;
+    }
     const compio_compressor *compressor = context.compressors->active();
     b = storage_block(compressor->get_bufsize(compressor, _size));
     b.original_size = _size;
@@ -162,6 +174,7 @@ void block::pack(storage_block &b, const tree_key &key) const {
         b.codec = static_cast<uint32_t>(compressor->compression_type);
         b.data_checksum = storage_block::compute_data_checksum(b.checksum_type, _data.get(), _size);
     }
+    return {};
 }
 
 uint64_t block::place(const storage_block &b) {
@@ -291,7 +304,8 @@ uint64_t block::c_size() const { return _c_size; }
 storage_block_reader::storage_block_reader(FILE *file, block_allocator *allocator, btree *index,
                                            compressor_set *compressors, int max_size,
                                            std::mutex *io_mutex,
-                                           compio_checksum_type checksum_type, unsigned compression_threads)
+                                           compio_checksum_type checksum_type,
+                                           compio_compression_goal goal, unsigned compression_threads)
     : context{file, allocator, index, compressors, io_mutex, checksum_type},
       cache(max_size, shard_by_hash{},
             [this](const std::shared_ptr<block> &b) { return prepare_eviction(b); },
@@ -299,6 +313,11 @@ storage_block_reader::storage_block_reader(FILE *file, block_allocator *allocato
       coders(compression_threads),
       max_blocks(max_size > 0 ? static_cast<size_t>(max_size) : 0) {
     context.cache = &cache;
+    set_goal(goal);
+}
+
+void storage_block_reader::set_goal(compio_compression_goal goal) {
+    context.chooser = goal == COMPIO_GOAL_NONE ? nullptr : std::make_unique<codec_chooser>(goal);
 }
 
 std::shared_ptr<block> storage_block_reader::read_block(uint64_t addr, tree_key key) {
@@ -352,7 +371,8 @@ std::shared_ptr<block> storage_block_reader::read_block(uint64_t addr, tree_key 
 
 bool storage_block_reader::decodes_in_parallel() const {
     const uint32_t active = context.compressors->active()->compression_type;
-    return coders.threads() > 1 && active != COMPIO_COMPRESS_DUMMY && active < COMPIO_COMPRESS_CUSTOM;
+    return coders.threads() > 1 &&
+           (context.chooser || (active != COMPIO_COMPRESS_DUMMY && active < COMPIO_COMPRESS_CUSTOM));
 }
 
 // Time to decompress a block, in bytes of LZ4 output: LZ4 decompresses several
@@ -516,6 +536,8 @@ std::shared_ptr<block> storage_block_reader::create_block(uint64_t size, tree_ke
 struct write_back_item {
     block *b;
     tree_key key;
+    codec_chooser::choice how = codec_chooser::stored;  // decided before the block is packed
+    codec_chooser::outcome result{};                    // what packing it showed
 };
 
 static void sort_for_write_back(std::vector<write_back_item> &items) {
@@ -661,11 +683,26 @@ bool storage_block_reader::flush_cache() {
     // external compressor is called from one thread: it need not be reentrant.
     // The dummy codec only copies, which costs less than waking the workers.
     const uint32_t codec = context.compressors->active()->compression_type;
-    const bool parallel = coders.threads() > 1 && codec != COMPIO_COMPRESS_DUMMY && codec < COMPIO_COMPRESS_CUSTOM;
+    const bool parallel = coders.threads() > 1 &&
+                          (context.chooser || (codec != COMPIO_COMPRESS_DUMMY && codec < COMPIO_COMPRESS_CUSTOM));
     run_writer run(context);
     auto pack = [&](size_t index, storage_block &packed) {
-        const write_back_item &item = blocks[index];
-        if (item.b->needs_write_back()) item.b->pack(packed, item.key);
+        write_back_item &item = blocks[index];
+        if (item.b->needs_write_back()) item.result = item.b->pack(packed, item.key, item.how);
+    };
+    // Codecs are decided and results taken into account in block order, on this
+    // thread, so that the layout does not depend on how the workers are scheduled.
+    auto plan = [&](size_t first, size_t count) {
+        if (!context.chooser) return;
+        for (size_t i = first; i < first + count; ++i) {
+            if (blocks[i].b->needs_write_back()) blocks[i].how = context.chooser->next(blocks[i].key.hash);
+        }
+    };
+    auto learn = [&](size_t first, size_t count) {
+        if (!context.chooser) return;
+        for (size_t i = first; i < first + count; ++i) {
+            if (blocks[i].b->needs_write_back()) context.chooser->learn(blocks[i].key.hash, blocks[i].how, blocks[i].result);
+        }
     };
     auto store = [&](size_t index, storage_block &packed) {
         block *b = blocks[index].b;
@@ -681,7 +718,9 @@ bool storage_block_reader::flush_cache() {
     if (!parallel) {
         for (size_t i = 0; i < blocks.size(); ++i) {
             storage_block packed;
+            plan(i, 1);
             pack(i, packed);
+            learn(i, 1);
             store(i, packed);
         }
     } else {
@@ -691,6 +730,7 @@ bool storage_block_reader::flush_cache() {
         auto group_size = [&](size_t first) { return std::min(group, blocks.size() - first); };
         std::vector<storage_block> packed(blocks.empty() ? 0 : group_size(0));
         std::vector<storage_block> next;
+        plan(0, packed.size());
         coders.run(packed.size(), [&](size_t i) { pack(i, packed[i]); });
         for (size_t first = 0; first < blocks.size(); first += group) {
             const size_t count = packed.size();
@@ -698,6 +738,8 @@ bool storage_block_reader::flush_cache() {
             auto store_group = [&] {
                 for (size_t i = 0; i < count; ++i) store(first + i, packed[i]);
             };
+            learn(first, count);
+            plan(after, after < blocks.size() ? group_size(after) : 0);
             next.clear();
             next.resize(after < blocks.size() ? group_size(after) : 0);
             coders.run_beside(next.size(), [&](size_t i) { pack(after + i, next[i]); }, store_group);
