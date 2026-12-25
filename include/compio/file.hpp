@@ -236,6 +236,9 @@ struct storage_block : public infile_object {
     /** @brief Codec of a block that is stored as is (the compression_type values name the others) */
     static constexpr uint32_t codec_stored = 0;
 
+    /** @brief Largest block, stored or unpacked; a damaged size must not make a reader allocate more */
+    static constexpr uint64_t max_size = 256ULL * 1024 * 1024;
+
     uint32_t codec;                  /**< codec_stored or the compression_type that packed the data */
     uint64_t size;                   /**< Size of data array */
     uint64_t original_size;          /**< Original size (size of uncompressed data) */

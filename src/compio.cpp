@@ -310,6 +310,10 @@ static bool validate_config(const compio_config *c, bool allow_zeros = false) {
         WARNING_PRINT("warning: block_size__minimum=%d < 0\n", c->block_size__minimum);
         return false;
     }
+    if (c->block_size__maximum > 0 && static_cast<uint64_t>(c->block_size__maximum) > storage_block::max_size) {
+        WARNING_PRINT("warning: block_size__maximum=%d is more than a block can hold\n", c->block_size__maximum);
+        return false;
+    }
     if (c->compression_threads < 0) {
         WARNING_PRINT("warning: compression_threads=%d < 0\n", c->compression_threads);
         return false;
@@ -320,9 +324,9 @@ static bool validate_config(const compio_config *c, bool allow_zeros = false) {
                         c->block_size);
             return false;
         }
-        if (c->block_size__maximum < c->block_size * 2) {
-            WARNING_PRINT("warning: block_size__maximum=%d < block_size*2=%d\n", c->block_size__maximum,
-                        c->block_size * 2);
+        if (c->block_size__maximum / 2 < c->block_size) {
+            WARNING_PRINT("warning: block_size__maximum=%d < 2 * block_size=%d\n", c->block_size__maximum,
+                        c->block_size);
             return false;
         }
     }
@@ -1699,28 +1703,34 @@ int compio_close_archive(compio_archive *archive) {
     return durable && closed ? COMPIO_SUCCESS : COMPIO_ERROR;
 }
 
+// compio_seek takes signed offsets, so it could not reach what lies behind.
+static constexpr uint64_t max_file_size = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+
 int compio_seek(compio_file *file, int64_t offset, uint8_t origin) {
     if (!file) {
         errno = EINVAL;
         return -1;
     }
-    int64_t new_cursor = file->cursor;
+    // Neither a cursor nor a size exceeds max_file_size.
+    int64_t base = 0;
     switch (origin) {
     case COMPIO_SEEK_SET:
-        new_cursor = offset;
         break;
     case COMPIO_SEEK_CUR:
-        new_cursor += offset;
+        base = static_cast<int64_t>(file->cursor);
         break;
     case COMPIO_SEEK_END:
-        new_cursor = file->size + offset;
+        base = static_cast<int64_t>(file->size.load());
         break;
-    }
-
-    if (new_cursor < 0) {
+    default:
         errno = EINVAL;
         return -1;
     }
+    if (offset < -base || offset > static_cast<int64_t>(max_file_size) - base) {
+        errno = EINVAL;
+        return -1;
+    }
+    const int64_t new_cursor = base + offset;
 
     // End auto-batch if seek call happens (even no-op seeks)
     end_auto_batch_if_active(file);
@@ -1853,6 +1863,10 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
     }
 
     if (size == 0) {
+        return 0;
+    }
+    if (size > max_file_size - file->cursor) {
+        errno = EFBIG;
         return 0;
     }
 
@@ -2540,6 +2554,10 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) {
     }
 
     if (size == 0) {
+        return 0;
+    }
+    if (size > max_file_size - file->size) {
+        errno = EFBIG;
         return 0;
     }
 
