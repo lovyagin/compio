@@ -598,7 +598,7 @@ block_allocator::block_allocator(compio_archive *archive, WalManager *wal)
     // and will be set properly when save_state() is called
 
     // Ensure we reserve space for double-buffered header
-    if (!(archive_->mode_b & mode_bit::r)) {
+    if (!archive_->is_readonly()) {
         uint64_t reserved_size = readonly(archive_->header, header)->reserved_size();
         if (readonly(archive_->header, header)->file_size < reserved_size) {
             archive_->header->file_size = reserved_size;

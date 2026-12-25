@@ -259,6 +259,9 @@ typedef enum {
  * | NORMAL | every committed operation                | operations since the last flush, batch end or close may be lost |
  * | OFF    | operations since the last flush, batch end or close may be lost | as SIGKILL |
  *
+ * compio_open_file() does not commit the creation of a file by itself: it becomes durable with
+ * the operation, flush or close that follows.
+ *
  * A new archive has a header on disk from its creation only in ALWAYS mode; in the other
  * modes a crash before its first flush or close can leave it unopenable.
  *

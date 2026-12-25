@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -1726,6 +1727,116 @@ TEST(WalDirectory, JournalEntryIsSyncedAfterItIsCreated) {
 }
 
 // A lost operation record cannot be journaled later: nothing changes until a flush.
+namespace {
+
+// Paths synced while the action runs.
+std::vector<std::string> synced_during(const std::function<void()> &action) {
+    trace = {};
+    trace.on = true;
+    action();
+    trace.on = false;
+    std::vector<std::string> paths;
+    for (const auto &entry : trace.entries) paths.push_back(entry.first);
+    return paths;
+}
+
+} // namespace
+
+// What a process that died had written but not synced is still in the page cache: it must not be
+// taken for durable by the next one.
+TEST(OpenAfterKill, OpeningForWritingSyncsWhatWasLeft) {
+    char fn[256];
+    generate_tmp_fn(fn, sizeof(fn));
+    const std::string path = std::filesystem::canonical(std::filesystem::path(fn).parent_path()) / std::filesystem::path(fn).filename();
+    const std::string dir = std::filesystem::path(path).parent_path();
+    compio_config config;
+    compio_build_default_config(&config);
+    auto open_and_close = [&](const char *mode) {
+        compio_archive *archive = compio_open_archive(path.c_str(), mode, &config);
+        ASSERT_NE(archive, nullptr);
+        trace.on = false;
+        ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    };
+    open_and_close("w");
+
+    auto paths = synced_during([&] { open_and_close("r+"); });
+    EXPECT_EQ(std::count(paths.begin(), paths.end(), path), 1);
+    EXPECT_EQ(std::count(paths.begin(), paths.end(), dir), 1) << "an empty journal may lack its directory entry";
+    paths = synced_during([&] { open_and_close("r"); });
+    EXPECT_TRUE(paths.empty());
+
+    std::filesystem::resize_file(path, 0);
+    config.enable_wal = false;
+    paths = synced_during([&] { open_and_close("r+"); });
+    EXPECT_EQ(std::count(paths.begin(), paths.end(), dir), 1);
+    remove(path.c_str());
+    remove((path + ".wal").c_str());
+}
+
+TEST(TruncationAfterPublish, HappensOncePerCompactionOrAbort) {
+    char fn[256];
+    generate_tmp_fn(fn, sizeof(fn));
+    compio_config config;
+    compio_build_default_config(&config);
+    config.enable_wal = false;
+    config.auto_batch_size = 0;
+    compio_archive *archive = compio_open_archive(fn, "w", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("a", archive);
+    ASSERT_NE(file, nullptr);
+    auto syncs_of_a_flush = [&] {
+        EXPECT_EQ(compio_write("data", 4, file), 4u);
+        return synced_during([&] { compio_flush(archive); }).size();
+    };
+    const size_t before = syncs_of_a_flush();
+    ASSERT_EQ(compio_begin_transaction(archive), COMPIO_SUCCESS);
+    ASSERT_EQ(compio_abort_transaction(archive), COMPIO_SUCCESS);
+    syncs_of_a_flush(); // cuts off what the transaction appended
+    EXPECT_EQ(syncs_of_a_flush(), before);
+    ASSERT_EQ(compio_defragment(archive), COMPIO_SUCCESS);
+    syncs_of_a_flush();
+    EXPECT_EQ(syncs_of_a_flush(), before);
+    compio_close_file(file);
+    ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    remove(fn);
+}
+
+// The state a process leaves that is killed before its first flush.
+TEST(OpenEmptyFile, EveryWritableModeMakesACompleteArchive) {
+    char fn[256];
+    generate_tmp_fn(fn, sizeof(fn));
+    std::vector<uint8_t> data(20000);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i * i >> 5);
+    for (const bool wal : {false, true}) {
+        for (const char *mode : {"r+", "a", "w"}) {
+            fclose(fopen(fn, "wb"));
+            compio_config config;
+            compio_build_default_config(&config);
+            config.enable_wal = wal;
+            compio_archive *archive = compio_open_archive(fn, mode, &config);
+            ASSERT_NE(archive, nullptr) << mode;
+            compio_file *file = compio_open_file("a", archive);
+            ASSERT_NE(file, nullptr) << mode;
+            ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size()) << mode;
+            compio_close_file(file);
+            EXPECT_EQ(compio_defragment(archive), COMPIO_SUCCESS) << mode;
+            ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS) << mode;
+
+            archive = compio_open_archive(fn, "r", &config);
+            ASSERT_NE(archive, nullptr) << mode;
+            file = compio_open_file("a", archive);
+            ASSERT_NE(file, nullptr) << mode;
+            std::vector<uint8_t> back(data.size());
+            EXPECT_EQ(compio_read(back.data(), back.size(), file), back.size()) << mode;
+            EXPECT_TRUE(back == data) << mode;
+            compio_close_file(file);
+            compio_close_archive(archive);
+        }
+    }
+    remove(fn);
+    remove((std::string(fn) + ".wal").c_str());
+}
+
 TEST(OperationJournalTest, LogFailureStopsWritesUntilFlush) {
     char path[256];
     generate_tmp_fn(path, sizeof(path));

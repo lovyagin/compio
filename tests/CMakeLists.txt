@@ -117,4 +117,20 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cl
     target_link_options(header_publication_tests PRIVATE
         -Wl,--wrap=fseeko -Wl,--wrap=fwrite -Wl,--wrap=fflush -Wl,--wrap=fsync -Wl,--wrap=ftruncate)
     add_test(NAME header_publication_tests COMMAND header_publication_tests)
+
+    # Builds the disk images a power cut may leave and opens them.
+    add_executable(power_loss crash/power_loss.cpp)
+    target_link_libraries(power_loss PRIVATE compio)
+    target_link_options(power_loss PRIVATE
+        -Wl,--wrap=fopen -Wl,--wrap=fclose -Wl,--wrap=fwrite -Wl,--wrap=fflush -Wl,--wrap=fseeko
+        -Wl,--wrap=fsync -Wl,--wrap=ftruncate -Wl,--wrap=fallocate)
+    add_test(NAME power_loss_mixed COMMAND power_loss --seeds=8 --cuts=100)
+    add_test(NAME power_loss_no_journal COMMAND power_loss --seeds=10 --sync=nowal --cuts=100)
+    # Every cut of short workloads: some gaps are a single change wide.
+    add_test(NAME power_loss_every_cut COMMAND power_loss --seeds=9 --sync=always --ops=4 --cuts=0 --images=5)
+    foreach (fault no-data-sync no-journal-sync no-directory-sync late-data)
+        add_test(NAME power_loss_notices_${fault} COMMAND power_loss --seeds=4 --sync=always --cuts=60 --fault=${fault})
+        set_tests_properties(power_loss_notices_${fault} PROPERTIES PASS_REGULAR_EXPRESSION "failed [1-9]" TIMEOUT 120)
+    endforeach()
+    set_tests_properties(power_loss_mixed power_loss_no_journal power_loss_every_cut PROPERTIES TIMEOUT 120)
 endif()
