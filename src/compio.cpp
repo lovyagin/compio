@@ -1117,6 +1117,21 @@ static bool publication_deferred(const compio_archive *archive) {
     return archive->in_transaction || archive->replaying || (archive->wal && archive->wal->get_batch_depth() > 0);
 }
 
+// Before work that needs a publication. Batches opened for sequential writes end here; one
+// that the caller opened, or a transaction, is in the way.
+static bool close_batches(compio_archive *archive) {
+    if (!end_auto_batches(archive)) {
+        if (errno == 0) errno = EIO;
+        return false;
+    }
+    if (publication_deferred(archive)) {
+        WARNING_PRINT("warning: a batch or a transaction is open\n");
+        errno = EBUSY;
+        return false;
+    }
+    return true;
+}
+
 // Space freed since the last publication stays reserved until the next one,
 // and overwrites reuse it in the interval after that. Only space that stayed
 // unused over a whole interval counts: compacting freshly freed space would
@@ -1382,13 +1397,10 @@ static int check_transaction_archive(compio_archive *archive) {
 int compio_begin_transaction(compio_archive *archive) {
     if (check_transaction_archive(archive) != COMPIO_SUCCESS) return COMPIO_ERROR;
     change_lock lock(archive);
-    if (publication_deferred(archive)) {
-        errno = EBUSY;
-        return COMPIO_ERROR;
-    }
+    if (!close_batches(archive)) return COMPIO_ERROR;
     // An abort returns to the published state, so everything before the
     // transaction is published first.
-    if (!end_auto_batches(archive) || !publish(archive)) {
+    if (!publish(archive)) {
         if (errno == 0) errno = EIO;
         return COMPIO_ERROR;
     }
@@ -1449,11 +1461,7 @@ int compio_defragment(compio_archive *archive) {
         return COMPIO_ERROR;
     }
 
-    if (publication_deferred(archive)) {
-        WARNING_PRINT("warning: compio_defragment called inside a batch or a transaction\n");
-        errno = EBUSY;
-        return COMPIO_ERROR;
-    }
+    if (!close_batches(archive)) return COMPIO_ERROR;
 
     // Write out pending changes first, so that the compaction works on the
     // final layout and the files table is not rewritten behind it afterwards.
@@ -1506,10 +1514,7 @@ int compio_recompress(compio_archive *archive, uint64_t *rewritten) {
         return COMPIO_ERROR;
     }
     if (!archive->index || !archive->block_reader || !archive->file) return COMPIO_ERROR;
-    if (publication_deferred(archive)) {
-        errno = EBUSY;
-        return COMPIO_ERROR;
-    }
+    if (!close_batches(archive)) return COMPIO_ERROR;
 
     // Every block is on disk and in the index, so the loop sees final addresses.
     if (!flush_impl(archive)) return COMPIO_ERROR;
