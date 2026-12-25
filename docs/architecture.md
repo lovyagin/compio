@@ -60,6 +60,23 @@ its codec does not shrink is stored and brings the next probe forward; while blo
 without trying, at least every 9th one is a probe. No clock is read, so the same writes with the
 same number of compression threads give the same archive.
 
+#### Shuffled blocks
+Compressors look for repeated byte strings, and arrays of binary numbers have few: the slowly
+changing bytes of neighbouring values are separated by bytes that look random. With `byte_shuffle`
+set, a probe also packs a rearranged copy of the block with every codec of the goal. The block is
+seen as rows of `width` bytes; each byte is replaced by its difference (modulo 256) to the byte one
+row above, and the bytes of each column are stored together, first column first. Bytes after the
+last whole row stay as they are.
+
+The width is the distance from 2 to 64 at which the bytes of a 2 KiB sample repeat most often. If
+fewer than one byte in eight repeats, as in most text and machine code, the rearranged copy is not
+tried. Between probes the width of the last probe is used, and a block that does not repeat at that
+distance is packed without shuffling and brings the next probe forward.
+
+The price: blocks packed with LZ4 take up to twice as long to unpack, a probe takes longer, and the
+archive cannot be opened by versions that do not know the feature. For that reason the option is
+off by default.
+
 ### 3. Storage System
 
 #### Block-based Storage
@@ -231,7 +248,8 @@ Plain form: one record per file
 
 [Storage Block]
   - signature (1 byte, 175 = FNV-1a checksums, 176 = CRC32C checksums)
-  - codec (4 bytes, 0 = stored as is, otherwise a compression_type)
+  - codec (4 bytes, 0 = stored as is, otherwise a compression_type; for a built-in type
+    bits 8-15 hold the row width of a shuffled block, 0 = not shuffled)
   - size (8 bytes, stored), original_size (8 bytes)
   - owning key (16 bytes: file id and position), lets the index be rebuilt from blocks
   - checksum (4 bytes, over the owning key and the stored bytes)
@@ -258,15 +276,18 @@ archive; the `COMPIO_*_SUPPORTED` masks in `compio.h` list the bits a build unde
 The checksum covers the reserved bytes, and a rewrite carries them over unchanged, so a field
 defined there later survives an older version's read-write open.
 
-The format of this release is the base format: every feature it has is always present and has
-no flag, so all three words are zero and the masks are empty. A feature added later:
+One optional feature exists, `COMPIO_INCOMPAT_SHUFFLED_BLOCKS` (bit 1 of `incompat_flags`, see
+[Shuffled blocks](#shuffled-blocks)). It is set in the header that publishes the first shuffled block
+and cleared by a `compio_recompress` without `byte_shuffle`, which leaves no such block. Everything
+else is the base format, which has no flags. A feature:
 
 1. takes the next free bit of the word that matches its failure mode;
 2. is set only in archives that use it, so an archive that does not stays readable by older versions;
 3. in the version that adds it, an archive without the bit keeps working and only the functions
    that need the feature fail (`errno = ENOTSUP`);
-4. is switched on for an existing archive by an explicit migration, which converts the data and
-   sets the bit in one published header; it is never done silently by an open.
+4. is switched on for an existing archive by an explicit choice, a config option or a migration,
+   and the bit is published in the same header as the first data that needs it; an open alone never
+   sets it.
 
 An incompatible change to the header slot itself is not possible by design; it would need a
 new signature, that is a different format.

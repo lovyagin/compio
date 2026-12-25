@@ -3,8 +3,11 @@
 #include <cerrno>
 #include <cstdint>
 #include <map>
+#include <vector>
 
 #include "compio.h"
+#include "compio/byte_shuffle.hpp"
+#include "compio/file.hpp"
 
 namespace compio {
 
@@ -64,6 +67,38 @@ public:
         if (found != by_type_.end()) return &found->second;
         errno = ENOTSUP;
         return nullptr;
+    }
+
+    /** @brief Whether decode() knows the codec of a compressed block; sets errno = ENOTSUP if not */
+    bool knows(uint32_t codec) const {
+        const unsigned width = storage_block::shuffle_width(codec);
+        if (width != 0 && (width < byte_shuffle::min_width || width > byte_shuffle::max_width)) {
+            errno = ENOTSUP;
+            return false;
+        }
+        return find(storage_block::compression_type(codec)) != nullptr;
+    }
+
+    /**
+     * @brief Unpack the data of a compressed block
+     *
+     * @param out Receives original_size bytes
+     * @return false with errno = ENOTSUP for an unknown codec, EIO for data that does not unpack
+     */
+    bool decode(const storage_block &b, uint8_t *out) const {
+        if (!knows(b.codec)) return false;
+        const compio_compressor *compressor = find(storage_block::compression_type(b.codec));
+        const unsigned width = storage_block::shuffle_width(b.codec);
+        thread_local std::vector<uint8_t> shuffled;
+        if (width != 0 && shuffled.size() < b.original_size) shuffled.resize(b.original_size);
+        uint64_t size = b.original_size;
+        if (compressor->decompress(compressor, width != 0 ? shuffled.data() : out, &size, b.data.get(), b.size) != 0 ||
+            size != b.original_size) {
+            errno = EIO;
+            return false;
+        }
+        if (width != 0) byte_shuffle::undo(shuffled.data(), size, width, out);
+        return true;
     }
 };
 

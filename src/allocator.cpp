@@ -625,6 +625,13 @@ uint64_t block_allocator::reserved_bytes() const {
     return blocks_manager_.deferred_bytes_;
 }
 
+void block_allocator::require_feature(uint64_t incompat_flag) {
+    std::unique_lock<std::shared_mutex> lock(archive_->allocator_mutex);
+    if ((readonly(archive_->header, header)->incompat_flags & incompat_flag) == 0) {
+        archive_->header->incompat_flags |= incompat_flag;
+    }
+}
+
 bool block_allocator::settled() const {
     if (!archive_) return true;
     std::shared_lock<std::shared_mutex> lock(archive_->allocator_mutex);

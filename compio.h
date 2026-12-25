@@ -76,13 +76,15 @@ extern "C" {
  * - RO_COMPAT: opens the archive read-only; opening for writing fails with errno = EROFS.
  * - INCOMPAT: refuses to open it; compio_open_archive fails with errno = ENOTSUP.
  *
- * The *_SUPPORTED masks are the bits this version understands. Every feature of the
- * current format is part of the base format and has no bit, so the masks are empty.
+ * The *_SUPPORTED masks are the bits this version understands.
  * @{
  */
+/** Some blocks were rearranged before compression (compio_config::byte_shuffle). Set with the first such
+ * block, cleared by a compio_recompress() that leaves none. */
+#define COMPIO_INCOMPAT_SHUFFLED_BLOCKS 2ULL
 #define COMPIO_COMPAT_SUPPORTED 0ULL
 #define COMPIO_RO_COMPAT_SUPPORTED 0ULL
-#define COMPIO_INCOMPAT_SUPPORTED 0ULL
+#define COMPIO_INCOMPAT_SUPPORTED COMPIO_INCOMPAT_SHUFFLED_BLOCKS
 /** @} */
 
 /**
@@ -302,6 +304,15 @@ typedef struct {
                                        and is the one checked on open. Any reader can open the
                                        archive: every block names its codec. Not stored in the
                                        archive. */
+    bool byte_shuffle; /**< Let compression_goal also try every codec on rearranged data (default: false;
+                            needs a goal). The bytes of an array of numbers or records are grouped by
+                            their place in a row and replaced by differences between rows, which
+                            shrinks measurements, coordinates and images that no codec shrinks as
+                            they are. The row width, 2 to 64 bytes, is found from the data; text and
+                            programs are recognised and packed as before. Unpacking LZ4 blocks takes
+                            up to twice as long. The first such block sets
+                            COMPIO_INCOMPAT_SHUFFLED_BLOCKS in the archive: versions without this
+                            option refuse to open it. */
     bool allow_compressor_change; /**< Opening an archive written with another compressor (default:
                                        false, the open fails with EINVAL). When true, the compressor
                                        above compresses the blocks written from now on and is recorded
@@ -806,7 +817,8 @@ int compio_register_compressor(compio_archive *archive, const compio_compressor 
  * Compresses every such block again with the compressor set by compio_set_compressor() (or given
  * at open) and publishes the result. Blocks stored uncompressed stay as they are. With a
  * compio_config::compression_goal every block is packed again with the codec chosen for it. The old copies
- * are reclaimed by the next compaction. Open files stay usable; no WAL batch may be active
+ * are reclaimed by the next compaction. Without compio_config::byte_shuffle no shuffled block is left and
+ * COMPIO_INCOMPAT_SHUFFLED_BLOCKS is cleared. Open files stay usable; no WAL batch may be active
  * (errno = EBUSY).
  *
  * @param archive opened archive (write mode)

@@ -38,6 +38,7 @@ void compio_build_default_config(compio_config *result) {
     result->b_tree_degree = 16;
     compio_build_lz4_compressor(&result->compressor);
     result->compression_goal = COMPIO_GOAL_NONE;
+    result->byte_shuffle = false;
     result->allow_compressor_change = false;
     result->fill_holes_with_zeros = false;
     result->block_size = 1 << 14;        // 16KB - balanced for performance and fragmentation
@@ -372,6 +373,10 @@ static bool validate_config(const compio_config *c, bool allow_zeros = false) {
         WARNING_PRINT("warning: unknown compression_goal=%d\n", static_cast<int>(c->compression_goal));
         return false;
     }
+    if (c->byte_shuffle && c->compression_goal == COMPIO_GOAL_NONE) {
+        WARNING_PRINT("warning: byte_shuffle needs a compression_goal\n");
+        return false;
+    }
     if (c->b_tree_degree <= 0 && !allow_zeros) {
         WARNING_PRINT("warning: b_tree_degree=%d <= 0\n", c->b_tree_degree);
         return false;
@@ -688,7 +693,8 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
     archive->block_reader = new compio::storage_block_reader(
         file, archive->allocator, archive->index,
         &archive->compressors, archive->config.cache_size__blocks, &archive->io_mutex,
-        archive->config.checksum_type, archive->compression_goal, compression_threads(archive->config));
+        archive->config.checksum_type, archive->compression_goal, compression_threads(archive->config),
+        archive->config.byte_shuffle);
     if (!archive->block_reader) {
         WARNING_PRINT("warning: failed to allocate memory for storage_block_reader\n");
         goto no_block_reader;
@@ -1425,7 +1431,7 @@ static bool reload_published_state(compio_archive *archive) {
     archive->block_reader = new compio::storage_block_reader(
         archive->file, archive->allocator, archive->index, &archive->compressors, archive->config.cache_size__blocks,
         &archive->io_mutex, archive->config.checksum_type, archive->compression_goal,
-        compression_threads(archive->config));
+        compression_threads(archive->config), archive->config.byte_shuffle);
 
     const auto &table = readonly(archive->header, header)->ftable;
     for (compio_file *file : archive->open_files) {
@@ -1603,7 +1609,13 @@ int compio_recompress(compio_archive *archive, uint64_t *rewritten) {
         ++count;
     }
     drop_file_caches(archive);
+    // Every shuffled block was among the rewritten ones, so older versions can read the result.
+    const uint64_t features = readonly(archive->header, header)->incompat_flags;
+    const bool shuffles = archive->compression_goal != COMPIO_GOAL_NONE && archive->config.byte_shuffle;
+    const bool drops_feature = ok && !shuffles && (features & COMPIO_INCOMPAT_SHUFFLED_BLOCKS) != 0;
+    if (drops_feature) archive->header->incompat_flags = features & ~static_cast<uint64_t>(COMPIO_INCOMPAT_SHUFFLED_BLOCKS);
     const bool flushed = flush_impl(archive);
+    if (!flushed && drops_feature) archive->header->incompat_flags = features;
     if (rewritten) *rewritten = count;
     return ok && flushed ? COMPIO_SUCCESS : COMPIO_ERROR;
 }
@@ -3407,7 +3419,7 @@ int compio_repair(const char *path, const char *output_dir) {
                     uint64_t saved_pos = ftell64(f);
                     storage_block sb;
                     if (sb.read_from(f, current_addr)) {
-                        if (sb.is_compressed() && !compressors.find(sb.codec)) {
+                        if (sb.is_compressed() && !compressors.knows(sb.codec)) {
                             WARNING_PRINT("error: block at %" PRIu64 " uses codec %u, which is not built in; cannot decode blocks\n",
                                           current_addr, sb.codec);
                             return COMPIO_ERROR;
@@ -3448,8 +3460,7 @@ int compio_repair(const char *path, const char *output_dir) {
             storage_block sb;
             if (sb.read_from(f, addr)) {
                  if (sb.is_compressed()) {
-                    const compio_compressor *compressor = compressors.find(sb.codec);
-                    if (!compressor) {
+                    if (!compressors.knows(sb.codec)) {
                          WARNING_PRINT("warning: block at %" PRIu64 " uses codec %u, which is not built in\n", addr, sb.codec);
                          return;
                     }
@@ -3459,7 +3470,7 @@ int compio_repair(const char *path, const char *output_dir) {
                          return;
                     }
                     std::vector<uint8_t> decomp_buf(decomp_size);
-                    if (compressor->decompress(compressor, decomp_buf.data(), &decomp_size, sb.data.get(), sb.size) == 0 &&
+                    if (compressors.decode(sb, decomp_buf.data()) &&
                         storage_block::compute_data_checksum(sb.checksum_type, decomp_buf.data(), decomp_size) == sb.data_checksum) {
                         fseek64(out_f, file_pos, SEEK_SET);
                         fwrite(decomp_buf.data(), 1, decomp_size, out_f);

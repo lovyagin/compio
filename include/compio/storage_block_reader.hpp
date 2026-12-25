@@ -178,7 +178,7 @@ public:
      * @param how The codec chooser's decision; ignored without a chooser
      * @return What the chooser has to learn from the block
      */
-    codec_chooser::outcome pack(storage_block &packed, const tree_key &key, codec_chooser::choice how) const;
+    codec_chooser::outcome pack(storage_block &packed, const tree_key &key, codec_chooser::plan how) const;
 
     /**
      * @brief The rest of write_back(): place a block made by pack() and index it
@@ -347,14 +347,16 @@ public:
      * @param compressors Compressors for block compression/decompression
      * @param max_size Maximum number of blocks to keep in the LRU cache
      * @param goal What the codecs of new blocks are chosen for
+     * @param byte_shuffle Whether the choice includes codecs after byte_shuffle
      */
     storage_block_reader(FILE *file, block_allocator *allocator, btree *index,
                          compressor_set *compressors, int max_size, std::mutex *io_mutex,
                          compio_checksum_type checksum_type,
-                         compio_compression_goal goal = COMPIO_GOAL_NONE, unsigned compression_threads = 1);
+                         compio_compression_goal goal = COMPIO_GOAL_NONE, unsigned compression_threads = 1,
+                         bool byte_shuffle = false);
 
     /** @brief Change what the codecs of new blocks are chosen for; the caller holds the archive exclusively */
-    void set_goal(compio_compression_goal goal);
+    void set_goal(compio_compression_goal goal, bool byte_shuffle = false);
 
     storage_block_reader(const storage_block_reader &) = delete;
     storage_block_reader &operator=(const storage_block_reader &) = delete;

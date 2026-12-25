@@ -323,6 +323,9 @@ public:
     /** Bytes of old copies that wait for the next publication. */
     [[nodiscard]] uint64_t reserved_bytes() const;
 
+    /** @brief Set an INCOMPAT flag of the archive before the first block that needs it is published */
+    void require_feature(uint64_t incompat_flag);
+
     /** True while a budgeted compaction has more to move at the next publication. */
     bool compaction_unfinished() const { return compaction_unfinished_; }
 

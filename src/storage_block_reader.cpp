@@ -84,19 +84,16 @@ void block::load(storage_block &b) {
 
     // A dummy payload is the plain data, which the block checksum has just verified.
     if (b.is_compressed() && !(b.codec == COMPIO_COMPRESS_DUMMY && b.size == b.original_size)) {
-        const compio_compressor *compressor = context.compressors->find(b.codec);
-        if (!compressor) {
+        if (!context.compressors->knows(b.codec)) {
             WARNING_PRINT("warning: no compressor registered for codec %u of the block at addr %" PRIu64 "\n",
                           b.codec, _addr);
             _is_valid = false;
             return;
         }
         _data.reset(new uint8_t[_size]);
-        int ret = compressor->decompress(compressor, _data.get(), &_size, b.data.get(), b.size);
-        if (ret != 0 || _size != b.original_size) {
+        if (!context.compressors->decode(b, _data.get())) {
             WARNING_PRINT("warning: block at addr %" PRIu64 " does not decompress to %" PRIu64 " bytes\n", _addr,
                           b.original_size);
-            errno = EIO;
             _is_valid = false;
             return;
         }
@@ -138,13 +135,13 @@ bool block::write_back() {
     if (!needs_write_back()) return true;
     storage_block packed;
     const tree_key key = this->key();
-    const auto how = context.chooser ? context.chooser->next(key.hash) : codec_chooser::stored;
+    const auto how = context.chooser ? context.chooser->next(key.hash) : codec_chooser::plan{};
     const auto result = pack(packed, key, how);
     if (context.chooser) context.chooser->learn(key.hash, how, result);
     return store(packed);
 }
 
-codec_chooser::outcome block::pack(storage_block &b, const tree_key &key, codec_chooser::choice how) const {
+codec_chooser::outcome block::pack(storage_block &b, const tree_key &key, codec_chooser::plan how) const {
     if (context.chooser) {
         b = storage_block();
         b.original_size = _size;
@@ -183,6 +180,9 @@ uint64_t block::place(const storage_block &b) {
 #endif
     const uint64_t addr = context.allocator->allocate(STORAGE_BLOCK_METASIZE + b.size);
     if (addr == UINT64_MAX && !errno) errno = ENOSPC;
+    if (addr != UINT64_MAX && storage_block::shuffle_width(b.codec) != 0) {
+        context.allocator->require_feature(COMPIO_INCOMPAT_SHUFFLED_BLOCKS);
+    }
     return addr;
 }
 
@@ -305,7 +305,7 @@ storage_block_reader::storage_block_reader(FILE *file, block_allocator *allocato
                                            compressor_set *compressors, int max_size,
                                            std::mutex *io_mutex,
                                            compio_checksum_type checksum_type,
-                                           compio_compression_goal goal, unsigned compression_threads)
+                                           compio_compression_goal goal, unsigned compression_threads, bool byte_shuffle)
     : context{file, allocator, index, compressors, io_mutex, checksum_type},
       cache(max_size, shard_by_hash{},
             [this](const std::shared_ptr<block> &b) { return prepare_eviction(b); },
@@ -313,11 +313,11 @@ storage_block_reader::storage_block_reader(FILE *file, block_allocator *allocato
       coders(compression_threads),
       max_blocks(max_size > 0 ? static_cast<size_t>(max_size) : 0) {
     context.cache = &cache;
-    set_goal(goal);
+    set_goal(goal, byte_shuffle);
 }
 
-void storage_block_reader::set_goal(compio_compression_goal goal) {
-    context.chooser = goal == COMPIO_GOAL_NONE ? nullptr : std::make_unique<codec_chooser>(goal);
+void storage_block_reader::set_goal(compio_compression_goal goal, bool byte_shuffle) {
+    context.chooser = goal == COMPIO_GOAL_NONE ? nullptr : std::make_unique<codec_chooser>(goal, byte_shuffle);
 }
 
 std::shared_ptr<block> storage_block_reader::read_block(uint64_t addr, tree_key key) {
@@ -378,6 +378,8 @@ bool storage_block_reader::decodes_in_parallel() const {
 // Time to decompress a block, in bytes of LZ4 output: LZ4 decompresses several
 // times faster than zstd, and zstd faster than zlib and brotli.
 static uint64_t decode_cost(uint32_t codec, uint64_t size) {
+    // Shuffling back takes about as long as LZ4.
+    if (storage_block::shuffle_width(codec) != 0) return size + decode_cost(storage_block::compression_type(codec), size);
     switch (codec) {
     case storage_block::codec_stored:
     case COMPIO_COMPRESS_DUMMY: return 0;
@@ -536,7 +538,7 @@ std::shared_ptr<block> storage_block_reader::create_block(uint64_t size, tree_ke
 struct write_back_item {
     block *b;
     tree_key key;
-    codec_chooser::choice how = codec_chooser::stored;  // decided before the block is packed
+    codec_chooser::plan how{};                          // decided before the block is packed
     codec_chooser::outcome result{};                    // what packing it showed
 };
 

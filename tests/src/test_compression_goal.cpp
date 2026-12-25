@@ -77,7 +77,7 @@ TEST(CodecChooserTest, NoiseIsStoredForEveryGoal) {
         EXPECT_EQ(count(codecs, compio::storage_block::codec_stored), codecs.size()) << goal;
         // Known to be noise: of the next blocks only every ninth is tried at all.
         size_t untried = 0;
-        for (int i = 0; i < 18; ++i) untried += chooser.next(1) == codec_chooser::stored;
+        for (int i = 0; i < 18; ++i) untried += chooser.next(1).how == codec_chooser::stored;
         EXPECT_EQ(untried, 16u) << goal;
     }
 }

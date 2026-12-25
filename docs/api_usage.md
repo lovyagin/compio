@@ -30,6 +30,8 @@ compio_build_lz4_compressor(&config.compressor);      // LZ4 (default)
 
 // Or let the library choose the codec of each block by its data:
 // config.compression_goal = COMPIO_GOAL_BALANCED;    // FAST, BALANCED or SMALL
+// config.byte_shuffle = true;                        // with a goal: arrays of numbers shrink more,
+//                                                    // but older versions cannot open the archive
 
 // Create archive with selected compressor
 compio_archive* archive = compio_open_archive("archive.cmp", "w+", &config);
