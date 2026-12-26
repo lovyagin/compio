@@ -144,3 +144,33 @@ jobs:
 
       - name: Run tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --parallel 4 -E "power_loss|out_of_memory"
+
+  # The compiler makes programs that the runner can execute, only the libraries differ.
+  i386:
+    name: 32-bit (i386)
+    runs-on: ubuntu-latest
+    container: debian:trixie
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install the cross compiler and libraries
+        run: |
+          dpkg --add-architecture i386
+          apt-get update
+          apt-get install -y --no-install-recommends cmake ninja-build g++-i686-linux-gnu \
+            libstdc++6:i386 zlib1g-dev:i386 liblz4-dev:i386 libzstd-dev:i386 libbrotli-dev:i386 libgtest-dev:i386
+
+      - name: Configure
+        run: >
+          cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=i686
+          -DCMAKE_C_COMPILER=i686-linux-gnu-gcc -DCMAKE_CXX_COMPILER=i686-linux-gnu-g++
+          -DCOMPIO_BUILD_BENCHMARKS=OFF -DCOMPIO_BUILD_EXAMPLES=OFF -DCOMPIO_INSTALL=OFF
+
+      - name: Build
+        run: cmake --build build --parallel 4
+
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error --parallel 4
