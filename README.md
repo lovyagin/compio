@@ -30,7 +30,8 @@ cmake --build build --config Release --parallel
 ctest --test-dir build --build-config Release
 ```
 
-To use your own dependencies pass `-DCMAKE_TOOLCHAIN_FILE=...` or `-DCMAKE_PREFIX_PATH=...`.
+To use the libraries of the system instead (zlib, lz4, zstd, brotli; GoogleTest and Google Benchmark for the tests
+and benchmarks), pass an empty `-DCMAKE_TOOLCHAIN_FILE=`. `-DCMAKE_PREFIX_PATH=...` adds other places to look in.
 
 ### Using it from another project
 
@@ -42,7 +43,7 @@ target_link_libraries(app PRIVATE compio::compio)
 ```
 
 Or add the sources with `add_subdirectory(compio)`; only the library is built then. Both need the dependencies
-(zlib, lz4, zstd, brotli) where `find_package` sees them. The project has to enable C++, even if it only
+(zlib, lz4, zstd, brotli) where CMake finds them. The project has to enable C++, even if it only
 calls the C API.
 
 `COMPIO_BUILD_TESTS`, `COMPIO_BUILD_BENCHMARKS`, `COMPIO_BUILD_EXAMPLES` and `COMPIO_BUILD_TOOLS` turn the other parts

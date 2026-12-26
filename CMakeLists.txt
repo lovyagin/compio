@@ -155,36 +155,19 @@ target_compile_definitions(compio PRIVATE
 
 # --- Dependencies
 
-set(THREADS_PREFER_PTHREAD_FLAG ON)
-find_package(Threads REQUIRED)
-target_link_libraries(compio PRIVATE Threads::Threads)
-
-find_package(ZLIB REQUIRED)
-target_link_libraries(compio PRIVATE ZLIB::ZLIB)
-
-find_package(lz4 CONFIG REQUIRED)
-target_link_libraries(compio PRIVATE lz4::lz4)
-
-find_package(zstd CONFIG REQUIRED)
-target_link_libraries(compio PRIVATE $<IF:$<TARGET_EXISTS:zstd::libzstd_shared>,zstd::libzstd_shared,zstd::libzstd_static>)
-
-find_package(unofficial-brotli CONFIG QUIET)
-set(COMPIO_BROTLI_PACKAGE brotli)
-if(unofficial-brotli_FOUND)
-    set(COMPIO_BROTLI_PACKAGE unofficial-brotli)
-    target_link_libraries(compio PRIVATE 
-        unofficial::brotli::brotlienc 
-        unofficial::brotli::brotlidec 
-        unofficial::brotli::brotlicommon
-    )
-else()
-    find_package(brotli CONFIG REQUIRED)
-    target_link_libraries(compio PRIVATE 
-        brotli::brotlienc 
-        brotli::brotlidec 
-        brotli::brotlicommon
-    )
+include(cmake/compio-dependencies.cmake)
+if (COMPIO_MISSING_DEPENDENCIES)
+    message(FATAL_ERROR "compio: libraries not found: ${COMPIO_MISSING_DEPENDENCIES}")
 endif()
+target_link_libraries(compio PRIVATE
+    Threads::Threads
+    ZLIB::ZLIB
+    compio_dependency::lz4
+    compio_dependency::zstd
+    compio_dependency::brotlienc
+    compio_dependency::brotlidec
+    compio_dependency::brotlicommon
+)
 
 # --- Subdirectories
 
@@ -221,5 +204,5 @@ if (COMPIO_INSTALL)
     write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/compio-config-version.cmake
         COMPATIBILITY SameMajorVersion)
     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/compio-config.cmake ${CMAKE_CURRENT_BINARY_DIR}/compio-config-version.cmake
-        DESTINATION ${COMPIO_CMAKE_DIR})
+        cmake/compio-dependencies.cmake DESTINATION ${COMPIO_CMAKE_DIR})
 endif()
