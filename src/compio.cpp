@@ -75,31 +75,23 @@ void compio_build_default_config(compio_config *result) {
     result->enable_wal = true;
 }
 
+static int select_header_slot(FILE *file, header &out, bool quiet);
+
 int compio_get_compression_type(const char *fp, compio_compression_type *t) try {
     if (!fp || !t) {
-        return -1;
+        errno = EINVAL;
+        return COMPIO_ERROR;
     }
-    FILE *file = fopen(fp, "rb");
-    if (file == nullptr) {
-        return -1;
-    }
-
-    if (is_file_empty(file)) {
-        fclose(file);
-        return -2;
-    }
+    const std::unique_ptr<FILE, int (*)(FILE *)> file(fopen(fp, "rb"), fclose);
+    if (!file) return COMPIO_ERROR;
 
     header h;
-    if (!h.load_and_validate(file, 0)) {
-        // Slot 1 is not consulted here; fail gracefully instead of asserting.
-        WARNING_PRINT("warning: compio_get_compression_type: header at slot 0 is invalid/corrupted.\n");
-        fclose(file);
-        return -3; // Corruption error
+    if (is_file_empty(file.get()) || select_header_slot(file.get(), h, false) < 0) {
+        errno = EINVAL;
+        return COMPIO_ERROR;
     }
-    *t = (compio_compression_type)h.compression_type;
-
-    fclose(file);
-    return 0;
+    *t = static_cast<compio_compression_type>(h.compression_type);
+    return COMPIO_SUCCESS;
 } catch (...) {
     interrupted(nullptr);
     return COMPIO_ERROR;
