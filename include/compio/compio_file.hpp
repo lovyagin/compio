@@ -73,6 +73,8 @@ struct compio_archive {
     uint64_t published_changes = 0;
     // Between compio_begin_transaction and its commit or abort: no header is published.
     bool in_transaction = false;
+    compio_compression_goal compression_goal = COMPIO_GOAL_NONE; /**< Of the config until compio_set_compressor() clears it */
+    compio_compression_goal goal_before_transaction = COMPIO_GOAL_NONE; /**< Restored by an abort */
     // The journal is being re-executed on open: nothing is logged or published until it is done.
     bool replaying = false;
     // Set by a failed sync of the archive file. Linux reports a lost write once and then

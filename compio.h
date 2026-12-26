@@ -86,6 +86,20 @@ extern "C" {
 /** @} */
 
 /**
+ * @brief What the codec of new blocks is chosen for
+ *
+ * With a goal other than COMPIO_GOAL_NONE every file is probed now and then: one block is packed
+ * with several built-in codecs, and the one that suits the goal best packs the blocks that follow.
+ * Data that no codec shrinks enough is stored as is.
+ */
+typedef enum {
+    COMPIO_GOAL_NONE = 0,     /**< Use compio_config::compressor for every block (default) */
+    COMPIO_GOAL_FAST = 1,     /**< Speed first: stored, LZ4 or Zstandard 1 */
+    COMPIO_GOAL_BALANCED = 2, /**< Size for a moderate price: stored, LZ4 or Zstandard 1 */
+    COMPIO_GOAL_SMALL = 3     /**< Size first: stored, Zstandard 1 or 5, or zlib 6 */
+} compio_compression_goal;
+
+/**
  * @brief Checksum algorithm types
  */
 typedef enum {
@@ -282,6 +296,12 @@ typedef enum {
  */
 typedef struct {
     compio_compressor compressor; /**< Compressor for data blocks */
+    compio_compression_goal compression_goal; /**< Choose the codec of new blocks by their data instead
+                                       of using compressor for all of them (default:
+                                       COMPIO_GOAL_NONE). The compressor still packs the files table
+                                       and is the one checked on open. Any reader can open the
+                                       archive: every block names its codec. Not stored in the
+                                       archive. */
     bool allow_compressor_change; /**< Opening an archive written with another compressor (default:
                                        false, the open fails with EINVAL). When true, the compressor
                                        above compresses the blocks written from now on and is recorded
@@ -760,7 +780,7 @@ int compio_defragment(compio_archive *archive);
  * written with and stay readable as long as the codec is built in or registered with
  * compio_register_compressor(). The archive records the compressor's compression_type, so that it
  * has to be passed again when the archive is reopened. Cached blocks that are not written yet
- * are packed with the new compressor too.
+ * are packed with the new compressor too. Turns compio_config::compression_goal off.
  *
  * @param archive opened archive (write mode)
  * @param compressor compressor to use; its type must be built in or >= COMPIO_COMPRESS_CUSTOM
@@ -784,7 +804,8 @@ int compio_register_compressor(compio_archive *archive, const compio_compressor 
  * @brief Rewrite blocks that use another codec than the current compressor
  *
  * Compresses every such block again with the compressor set by compio_set_compressor() (or given
- * at open) and publishes the result. Blocks stored uncompressed stay as they are. The old copies
+ * at open) and publishes the result. Blocks stored uncompressed stay as they are. With a
+ * compio_config::compression_goal every block is packed again with the codec chosen for it. The old copies
  * are reclaimed by the next compaction. Open files stay usable; no WAL batch may be active
  * (errno = EBUSY).
  *

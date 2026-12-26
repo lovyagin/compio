@@ -11,6 +11,7 @@
 
 #include "compio/allocator.hpp"
 #include "compio/btree.hpp"
+#include "compio/codec_chooser.hpp"
 #include "compio/compressor_set.hpp"
 #include "compio/detail/work_pool.hpp"
 #include "compio/tree_types.hpp"
@@ -42,6 +43,8 @@ struct context_t {
     compressor_set *compressors;
     std::mutex *io_mutex;
     compio_checksum_type checksum_type;
+    // Null while every block uses the active compressor.
+    std::unique_ptr<codec_chooser> chooser;
     // Cached blocks read their position from it: a shift moves the keys there
     // without visiting the blocks.
     const block_cache *cache = nullptr;
@@ -172,8 +175,10 @@ public:
      * so blocks may be packed on several threads at once
      *
      * @param key The block's key, taken by the caller before packing
+     * @param how The codec chooser's decision; ignored without a chooser
+     * @return What the chooser has to learn from the block
      */
-    void pack(storage_block &packed, const tree_key &key) const;
+    codec_chooser::outcome pack(storage_block &packed, const tree_key &key, codec_chooser::choice how) const;
 
     /**
      * @brief The rest of write_back(): place a block made by pack() and index it
@@ -341,10 +346,15 @@ public:
      * @param index B-tree index for block lookup and management
      * @param compressors Compressors for block compression/decompression
      * @param max_size Maximum number of blocks to keep in the LRU cache
+     * @param goal What the codecs of new blocks are chosen for
      */
     storage_block_reader(FILE *file, block_allocator *allocator, btree *index,
                          compressor_set *compressors, int max_size, std::mutex *io_mutex,
-                         compio_checksum_type checksum_type, unsigned compression_threads = 1);
+                         compio_checksum_type checksum_type,
+                         compio_compression_goal goal = COMPIO_GOAL_NONE, unsigned compression_threads = 1);
+
+    /** @brief Change what the codecs of new blocks are chosen for; the caller holds the archive exclusively */
+    void set_goal(compio_compression_goal goal);
 
     storage_block_reader(const storage_block_reader &) = delete;
     storage_block_reader &operator=(const storage_block_reader &) = delete;

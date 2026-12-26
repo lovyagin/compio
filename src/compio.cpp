@@ -37,6 +37,7 @@ namespace fs = std::filesystem;
 void compio_build_default_config(compio_config *result) {
     result->b_tree_degree = 16;
     compio_build_lz4_compressor(&result->compressor);
+    result->compression_goal = COMPIO_GOAL_NONE;
     result->allow_compressor_change = false;
     result->fill_holes_with_zeros = false;
     result->block_size = 1 << 14;        // 16KB - balanced for performance and fragmentation
@@ -367,6 +368,10 @@ static bool validate_config(const compio_config *c, bool allow_zeros = false) {
             return false;
         }
     }
+    if (c->compression_goal < COMPIO_GOAL_NONE || c->compression_goal > COMPIO_GOAL_SMALL) {
+        WARNING_PRINT("warning: unknown compression_goal=%d\n", static_cast<int>(c->compression_goal));
+        return false;
+    }
     if (c->b_tree_degree <= 0 && !allow_zeros) {
         WARNING_PRINT("warning: b_tree_degree=%d <= 0\n", c->b_tree_degree);
         return false;
@@ -679,10 +684,11 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
     }
 
     if (!archive->compressors.activate(archive->config.compressor)) goto no_block_reader;
+    archive->compression_goal = archive->config.compression_goal;
     archive->block_reader = new compio::storage_block_reader(
         file, archive->allocator, archive->index,
         &archive->compressors, archive->config.cache_size__blocks, &archive->io_mutex,
-        archive->config.checksum_type, compression_threads(archive->config));
+        archive->config.checksum_type, archive->compression_goal, compression_threads(archive->config));
     if (!archive->block_reader) {
         WARNING_PRINT("warning: failed to allocate memory for storage_block_reader\n");
         goto no_block_reader;
@@ -1415,9 +1421,10 @@ static bool reload_published_state(compio_archive *archive) {
     const compio_compressor *active =
         archive->compressors.find(static_cast<compio_compression_type>(readonly(archive->header, header)->compression_type));
     if (active) archive->compressors.activate(*active);
+    archive->compression_goal = archive->goal_before_transaction;
     archive->block_reader = new compio::storage_block_reader(
         archive->file, archive->allocator, archive->index, &archive->compressors, archive->config.cache_size__blocks,
-        &archive->io_mutex, archive->config.checksum_type,
+        &archive->io_mutex, archive->config.checksum_type, archive->compression_goal,
         compression_threads(archive->config));
 
     const auto &table = readonly(archive->header, header)->ftable;
@@ -1457,6 +1464,7 @@ int compio_begin_transaction(compio_archive *archive) {
     }
     begin_batch_impl(archive);
     archive->in_transaction = true;
+    archive->goal_before_transaction = archive->compression_goal;
     return COMPIO_SUCCESS;
 }
 
@@ -1540,6 +1548,8 @@ int compio_set_compressor(compio_archive *archive, const compio_compressor *comp
         return COMPIO_ERROR;
     }
     if (!archive->compressors.activate(*compressor)) return COMPIO_ERROR;
+    archive->compression_goal = COMPIO_GOAL_NONE;
+    if (archive->block_reader) archive->block_reader->set_goal(COMPIO_GOAL_NONE);
     // The header records the codec of new blocks; the check on open compares it with the config.
     archive->header->compression_type = static_cast<uint32_t>(compressor->compression_type);
     return COMPIO_SUCCESS;
@@ -1587,7 +1597,8 @@ int compio_recompress(compio_archive *archive, uint64_t *rewritten) {
             break;
         }
         // A stored block stays stored: it did not shrink with its former codec either.
-        if (block->codec() == target || block->codec() == storage_block::codec_stored) continue;
+        if (archive->compression_goal == COMPIO_GOAL_NONE &&
+            (block->codec() == target || block->codec() == storage_block::codec_stored)) continue;
         block->rewrite();
         ++count;
     }

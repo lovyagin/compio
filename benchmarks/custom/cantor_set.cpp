@@ -21,6 +21,7 @@
 // Usage: cantor_set [--key=value ...]
 //   --backend=NAME      stdio | zstd-stream | ram | compio (default compio)
 //   --compressor=NAME   lz4 | zlib | zstd | brotli | none, compio only (default none)
+//   --goal=0..3         compression_goal, compio only (default 0: use the compressor)
 //   --wal=0|1           enable_wal, compio only (default 1)
 //   --fsync=0|1         stdio and zstd-stream: fsync every file once it is complete (default 0)
 //   --n=N --m=N         dimension and split factor (default 3, 4)
@@ -330,10 +331,11 @@ struct compio_store : store {
     compio_archive *archive = nullptr;
     std::map<std::string, compio_file *> files;
 
-    compio_store(std::string path, const std::string &compressor, bool wal) : archive_path(std::move(path)) {
+    compio_store(std::string path, const std::string &compressor, uint32_t goal, bool wal) : archive_path(std::move(path)) {
         compio_config cfg;
         compio_build_default_config(&cfg);
         cfg.enable_wal = wal;
+        cfg.compression_goal = static_cast<compio_compression_goal>(goal);
         if (compressor == "none") compio_build_dummy_compressor(&cfg.compressor);
         else if (compressor == "lz4") compio_build_compressor_by_type(&cfg.compressor, COMPIO_COMPRESS_LZ4);
         else if (compressor == "zlib") compio_build_compressor_by_type(&cfg.compressor, COMPIO_COMPRESS_ZLIB);
@@ -387,6 +389,7 @@ struct options {
     uint32_t m = 4;
     double p = 0.1;
     uint32_t k = 6;
+    uint32_t goal = 0;
     bool keep = false;
     bool wal = true;
     bool fsync = false;
@@ -409,6 +412,7 @@ options parse(int argc, char **argv) {
         else if (key == "m") o.m = static_cast<uint32_t>(std::stoul(v));
         else if (key == "p") o.p = std::stod(v);
         else if (key == "k") o.k = static_cast<uint32_t>(std::stoul(v));
+        else if (key == "goal") o.goal = static_cast<uint32_t>(std::stoul(v));
         else if (key == "keep") o.keep = v != "0";
         else if (key == "wal") o.wal = v != "0";
         else if (key == "fsync") o.fsync = v != "0";
@@ -481,7 +485,7 @@ int main(int argc, char **argv) {
             st = std::make_unique<zstd_stream_store>(o.dir, o.fsync);
         } else if (o.backend == "compio") {
             st = std::make_unique<compio_store>(o.dir + "/cantor_" + std::to_string(process_id()) + ".compio",
-                                                o.compressor, o.wal);
+                                                o.compressor, o.goal, o.wal);
         } else {
             throw std::runtime_error("unknown backend " + o.backend);
         }
@@ -493,9 +497,9 @@ int main(int argc, char **argv) {
             o.p >= 1.0 ? UINT64_MAX : static_cast<uint64_t>(static_cast<long double>(o.p) * 18446744073709551616.0L);
         splitmix64 rng{o.seed};
 
-        std::printf("# backend=%s compressor=%s wal=%d fsync=%d n=%u m=%u p=%g k=%u keep=%d chunk=%zu seed=%" PRIu64
+        std::printf("# backend=%s compressor=%s goal=%u wal=%d fsync=%d n=%u m=%u p=%g k=%u keep=%d chunk=%zu seed=%" PRIu64
                     "\n",
-                    o.backend.c_str(), o.backend == "compio" ? o.compressor.c_str() : "-", o.wal ? 1 : 0, o.fsync ? 1 : 0,
+                    o.backend.c_str(), o.backend == "compio" ? o.compressor.c_str() : "-", o.goal, o.wal ? 1 : 0, o.fsync ? 1 : 0,
                     o.n, o.m, o.p, o.k, o.keep ? 1 : 0, o.chunk, o.seed);
         std::printf("generation,cubes,logical_bytes,seconds\n");
 

@@ -28,6 +28,9 @@ compio_build_lz4_compressor(&config.compressor);      // LZ4 (default)
 // compio_build_zlib_compressor(&config.compressor);  // ZLIB
 // compio_build_dummy_compressor(&config.compressor); // No compression
 
+// Or let the library choose the codec of each block by its data:
+// config.compression_goal = COMPIO_GOAL_BALANCED;    // FAST, BALANCED or SMALL
+
 // Create archive with selected compressor
 compio_archive* archive = compio_open_archive("archive.cmp", "w+", &config);
 ```
