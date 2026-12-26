@@ -469,7 +469,12 @@ typedef struct compio_file compio_file;
  * @par WAL Recovery:
  * If a .wal file exists alongside the archive, recovery is attempted automatically.
  * Committed operations are executed again, which needs the same compressors as
- * writing them did; uncommitted ones are dropped.
+ * writing them did; uncommitted ones are dropped. That needs write access: with mode "r" the
+ * call fails with EROFS while there is something to recover.
+ *
+ * The .wal file lies beside the archive itself, also when the archive is opened through a symbolic
+ * link. Do not rename or move an open archive, and do not open it through different hard links:
+ * the journal is found by the name of the archive.
  *
  * @par Smart Open (auto-detection):
  * When config->block_size or config->b_tree_degree are 0, they are taken from the header of the

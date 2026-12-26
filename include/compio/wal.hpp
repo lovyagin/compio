@@ -330,6 +330,13 @@ public:
     bool failed() const { return failed_; }
 
     /**
+     * @brief Whether the journal can be opened for writing; changes nothing but may create it
+     *
+     * @return false with errno of the failed open
+     */
+    bool is_writable() const;
+
+    /**
      * @brief Checks if WAL has pending recovery work
      *
      * @return true if WAL file exists and contains records needing replay

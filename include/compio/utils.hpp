@@ -195,6 +195,34 @@ bool sync_parent_directory(const std::string &path);
 bool lock_file(FILE *file, bool exclusive);
 
 /**
+ * @brief Release the lock although a child process still holds a copy of the descriptor
+ * @param file File locked with lock_file(), with nothing left to write
+ */
+void unlock_file(FILE *file);
+
+/**
+ * @brief Keep an open file from the programs this process starts
+ *
+ * They would hold its lock for as long as they run.
+ * @param file Open file
+ */
+void close_on_exec(FILE *file);
+
+/**
+ * @brief Whether an open file can hold an archive, unlike a directory or a device
+ * @param file Open file
+ * @return false with errno EISDIR or EINVAL
+ */
+bool is_regular_file(FILE *file);
+
+/**
+ * @brief The path of an existing file without symbolic links, independent of the working directory
+ * @param path Path of the file
+ * @return path itself if it cannot be resolved
+ */
+std::string resolved_path(const std::string &path);
+
+/**
  * @brief Cut or extend an open file
  */
 bool resize_file(FILE *file, uint64_t size);
