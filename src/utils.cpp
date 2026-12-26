@@ -35,7 +35,7 @@
 #include <sys/param.h>
 #endif
 
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 #include <immintrin.h>
 #elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
@@ -115,7 +115,7 @@ static uint32_t crc32c_sw(uint32_t crc, const uint8_t *data, size_t size) {
     return ~c;
 }
 
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
     #define COMPIO_HAVE_HW_CRC 1
     #define COMPIO_HAVE_VPCLMUL 1
     #define COMPIO_HW_CRC_TARGET __attribute__((target("sse4.2")))
@@ -501,6 +501,7 @@ int fseek64(FILE *file, int64_t offset, int whence) {
 #ifdef _WIN32
     return _fseeki64(file, offset, whence);
 #else
+    static_assert(sizeof(off_t) == sizeof(int64_t), "files past 2 GiB need _FILE_OFFSET_BITS=64");
     return fseeko(file, static_cast<off_t>(offset), whence);
 #endif
 }

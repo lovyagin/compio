@@ -49,6 +49,11 @@ option(COMPIO_BENCHMARK_BLOCKS_COUNTER "compio: enable blocks counting for bench
 option(COMPIO_BENCHMARK_COMPRESSION_BYTES "compio: enable compression bytes counting" OFF)
 option(COMPIO_DISABLE_INSERT_ERASE "compio: disable insert/erase operations" OFF)
 
+# 32-bit systems keep file offsets in 32 bits unless told otherwise.
+if (CMAKE_SIZEOF_VOID_P EQUAL 4 AND NOT WIN32)
+    add_compile_definitions(_FILE_OFFSET_BITS=64)
+endif()
+
 if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     add_compile_options(-Wall -Wextra -Wpedantic)
 endif()

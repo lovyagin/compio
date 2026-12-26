@@ -83,7 +83,7 @@ target_compile_definitions(compio_gtest PRIVATE COMPIO_GOLDEN_DIR="${CMAKE_CURRE
 if (UNIX)
     add_executable(crash_consistency crash/crash_consistency.cpp)
     target_link_libraries(crash_consistency PRIVATE compio)
-    if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_definitions(crash_consistency PRIVATE COMPIO_CRASH_HEADER_CUT)
         target_link_options(crash_consistency PRIVATE -Wl,--wrap=fseeko -Wl,--wrap=fsync)
     endif()
@@ -160,8 +160,9 @@ foreach (scenario operations threads damage failures failures_in_threads)
     set_tests_properties(stress_${scenario} PROPERTIES TIMEOUT 120)
 endforeach()
 
-# Link-time I/O faults stay confined to this executable and out of the library.
-if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+# Link-time I/O faults stay confined to this executable and out of the library. The wrapped names are
+# those of 64-bit systems: with 32 bits and large files fseeko is fseeko64.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_executable(header_publication_tests src/test_header_publication.cpp)
     target_link_libraries(header_publication_tests PRIVATE compio GTest::GTest GTest::Main)
     target_include_directories(header_publication_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
