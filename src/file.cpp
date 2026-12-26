@@ -13,8 +13,6 @@
 
 using namespace compio;
 
-#define lendian_fread_member(memb, file) lendian_fread(&(memb), sizeof(memb), 1, (file))
-#define lendian_fwrite_member(memb, file) lendian_fwrite(&(memb), sizeof(memb), 1, (file))
 
 static const uint8_t index_node_signature = 68; // 67: nodes without a checksum
 

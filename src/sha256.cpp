@@ -7,7 +7,6 @@
  */
 
 #include "compio/sha256.hpp"
-#include <cstdio>
 
 namespace compio {
 
@@ -138,23 +137,6 @@ void SHA256::finalize(uint8_t *hash) {
         hash[i + 24] = (state_[6] >> (24 - i * 8)) & 0x000000ff;
         hash[i + 28] = (state_[7] >> (24 - i * 8)) & 0x000000ff;
     }
-}
-
-std::string SHA256::hash_to_string(const uint8_t *hash) {
-    char hex_str[65];
-    for (size_t i = 0; i < 32; ++i) {
-        snprintf(hex_str + i * 2, 3, "%02x", hash[i]);
-    }
-    hex_str[64] = '\0';
-    return std::string(hex_str);
-}
-
-std::string SHA256::compute(const uint8_t *data, size_t length) {
-    SHA256 sha;
-    uint8_t hash[32];
-    sha.update(data, length);
-    sha.finalize(hash);
-    return hash_to_string(hash);
 }
 
 } // namespace compio

@@ -45,7 +45,6 @@ endif()
 
 option(COMPIO_DEBUG_PRINT "compio: enable DEBUG prints" OFF)
 option(COMPIO_WARNING_PRINT "compio: enable WARNING prints" ON)
-option(COMPIO_BENCHMARK_FILE_OPERATIONS_COUNTER "compio: enable filesystem operations counting for benchmarking" OFF)
 option(COMPIO_BENCHMARK_BLOCKS_COUNTER "compio: enable blocks counting for benchmarking" OFF)
 option(COMPIO_BENCHMARK_COMPRESSION_BYTES "compio: enable compression bytes counting" OFF)
 option(COMPIO_DISABLE_INSERT_ERASE "compio: disable insert/erase operations" OFF)
@@ -62,11 +61,6 @@ endif()
 if (COMPIO_DEBUG_PRINT)
     message("Building with COMPIO_DEBUG_PRINT")
     add_compile_definitions(COMPIO_DEBUG_PRINT)
-endif()
-
-if (COMPIO_BENCHMARK_FILE_OPERATIONS_COUNTER)
-    message("Building with COMPIO_BENCHMARK_FILE_OPERATIONS_COUNTER")
-    add_compile_definitions(COMPIO_BENCHMARK_FILE_OPERATIONS_COUNTER)
 endif()
 
 if (COMPIO_BENCHMARK_BLOCKS_COUNTER)
@@ -124,7 +118,6 @@ add_library(compio STATIC
     src/compressor.cpp
     src/file.cpp
     src/flat_map.cpp
-    src/infile_object.cpp
     src/repair.cpp
     src/sha256.cpp
     src/storage_block_reader.cpp
@@ -147,7 +140,6 @@ target_include_directories(compio PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(compio PRIVATE
     $<$<BOOL:${COMPIO_DEBUG_PRINT}>:COMPIO_DEBUG_PRINT=1>
     $<$<BOOL:${COMPIO_WARNING_PRINT}>:COMPIO_WARNING_PRINT=1>
-    $<$<BOOL:${COMPIO_BENCHMARK_FILE_OPERATIONS_COUNTER}>:COMPIO_BENCHMARK_FILE_OPERATIONS_COUNTER=1>
     $<$<BOOL:${COMPIO_BENCHMARK_BLOCKS_COUNTER}>:COMPIO_BENCHMARK_BLOCKS_COUNTER=1>
     $<$<BOOL:${COMPIO_BENCHMARK_COMPRESSION_BYTES}>:COMPIO_BENCHMARK_COMPRESSION_BYTES=1>
     $<$<BOOL:${COMPIO_DISABLE_INSERT_ERASE}>:COMPIO_DISABLE_INSERT_ERASE=1>
