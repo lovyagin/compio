@@ -2,6 +2,8 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 #include "compio.h"
@@ -166,4 +168,53 @@ TEST(CompressionTypeTest, RepairRefusesCustomCompressor) {
 
     std::filesystem::remove_all(out);
     remove_archive(fn);
+}
+
+// The header has two slots, and the first one is not always the current one.
+TEST(CompressionTypeTest, ComesFromTheHeaderThatOpenUses) {
+    const std::string fn = tmp_name();
+    const std::string copy = tmp_name();
+    compio_config config;
+    compio_build_default_config(&config);
+    compio_archive *archive = compio_open_archive(fn.c_str(), "w", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("data", archive);
+    ASSERT_NE(file, nullptr);
+    // Consecutive publications go to different slots, so both of them are the current one in turn.
+    for (int i = 0; i < 4; ++i) {
+        compio_compressor compressor;
+        const auto type = i % 2 ? COMPIO_COMPRESS_LZ4 : COMPIO_COMPRESS_ZSTD;
+        ASSERT_EQ(compio_build_compressor_by_type(&compressor, type), COMPIO_SUCCESS);
+        ASSERT_EQ(compio_set_compressor(archive, &compressor), COMPIO_SUCCESS);
+        ASSERT_EQ(compio_write("data", 4, file), 4u);
+        ASSERT_EQ(compio_flush(archive), COMPIO_SUCCESS);
+
+        std::filesystem::copy_file(fn, copy, std::filesystem::copy_options::overwrite_existing);
+        compio_compression_type found{};
+        ASSERT_EQ(compio_get_compression_type(copy.c_str(), &found), COMPIO_SUCCESS);
+        EXPECT_EQ(found, type) << i;
+        ASSERT_EQ(compio_build_compressor_by_type(&config.compressor, found), COMPIO_SUCCESS);
+        compio_archive *opened = compio_open_archive(copy.c_str(), "r", &config);
+        EXPECT_NE(opened, nullptr) << i;
+        if (opened) compio_close_archive(opened);
+    }
+    compio_close_file(file);
+    ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+}
+
+TEST(CompressionTypeTest, FailuresHaveOneReturnValue) {
+    const std::string fn = tmp_name();
+    compio_compression_type type{};
+    errno = 0;
+    EXPECT_EQ(compio_get_compression_type((fn + ".missing").c_str(), &type), COMPIO_ERROR);
+    EXPECT_EQ(errno, ENOENT);
+    errno = 0;
+    EXPECT_EQ(compio_get_compression_type(fn.c_str(), &type), COMPIO_ERROR);
+    EXPECT_EQ(errno, EINVAL);
+    std::ofstream(fn, std::ios::binary) << std::string(10000, 'x');
+    errno = 0;
+    EXPECT_EQ(compio_get_compression_type(fn.c_str(), &type), COMPIO_ERROR);
+    EXPECT_EQ(errno, EINVAL);
+    EXPECT_EQ(compio_get_compression_type(nullptr, &type), COMPIO_ERROR);
+    EXPECT_EQ(compio_get_compression_type(fn.c_str(), nullptr), COMPIO_ERROR);
 }

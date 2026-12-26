@@ -410,9 +410,11 @@ void compio_build_default_config(compio_config *result);
 /**
  * @brief Get compression type from header of existing archive
  *
+ * The header is the one compio_open_archive() would use, so the archive opens with this type.
+ *
  * @param fp Path to archive file
  * @param t Pointer to compression_type to receive the result
- * @return COMPIO_SUCCESS on success, COMPIO_ERROR on failure
+ * @return COMPIO_SUCCESS on success, COMPIO_ERROR on failure (errno = EINVAL: empty or not an archive)
  */
 int compio_get_compression_type(const char *fp, compio_compression_type *t);
 
