@@ -92,6 +92,16 @@ void codec_chooser::learn(uint64_t file_hash, plan p, const outcome &result) {
     file.until_probe = std::min(file.until_probe, first_interval);
 }
 
+bool codec_chooser::produces(uint32_t codec) const {
+    const uint32_t type = storage_block::compression_type(codec);
+    const bool shuffled = storage_block::shuffle_width(codec) != 0;
+    for (size_t i = 1; i < candidates_.size(); ++i) {
+        if (static_cast<uint32_t>(candidates_[i].compressor.compression_type) == type &&
+            shuffles(static_cast<choice>(i)) == shuffled) return true;
+    }
+    return false;
+}
+
 codec_chooser::outcome codec_chooser::pack(plan p, const uint8_t *data, uint64_t size, storage_block &b) const {
     outcome result;
     const bool probing = p.how == probe;

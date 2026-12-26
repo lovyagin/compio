@@ -87,6 +87,28 @@ every block between `block_size__minimum` and `block_size__maximum`. Each block 
 - Stored with metadata (codec, stored size, original size, owner back-reference, checksums)
 - Indexed in B-Tree by (file id, position)
 
+#### Shared blocks
+With `deduplicate` set, equal blocks are stored once and several index entries point at the same
+address. Two things make this work:
+- **Cutting by content.** Appended data is cut where a rolling hash of the last 64 bytes has a
+  certain pattern, into blocks of 1/4 to 4 times `block_size` (within the minimum and maximum).
+  After an insertion or a removal the cuts fall into the same places again, so only the blocks
+  around the change differ. Blocks of a fixed size would all differ from there on.
+- **Sharing.** Before a block is written, its content is looked up by hash among the blocks
+  written since the archive was opened. The found block is read back and compared, so a hash
+  collision costs time but no data. Its codec must be one the block would be stored with.
+
+The number of entries that point at a block is kept in memory only. It is counted from the index
+when an archive with shared blocks is opened, and the space of a
+block is freed when its last entry goes. Compaction moves a shared block once and updates every
+entry. The journal needs no records of its own: replayed writes find their duplicates again. The
+owner key inside a shared block names the entry that wrote it, so in such an archive a block of
+another file is not reported as misplaced, and `compio_repair` can give a shared block to all its
+owners only while the index is readable.
+
+The first shared block sets `COMPIO_INCOMPAT_SHARED_BLOCKS` in the header. An archive that has never
+shared a block stays readable by earlier versions, even if it was written with `deduplicate`.
+
 #### Block Allocator
 Manages free space in the archive file with strategies:
 - **First-fit** - Use first suitable block
@@ -276,10 +298,11 @@ archive; the `COMPIO_*_SUPPORTED` masks in `compio.h` list the bits a build unde
 The checksum covers the reserved bytes, and a rewrite carries them over unchanged, so a field
 defined there later survives an older version's read-write open.
 
-One optional feature exists, `COMPIO_INCOMPAT_SHUFFLED_BLOCKS` (bit 1 of `incompat_flags`, see
-[Shuffled blocks](#shuffled-blocks)). It is set in the header that publishes the first shuffled block
-and cleared by a `compio_recompress` without `byte_shuffle`, which leaves no such block. Everything
-else is the base format, which has no flags. A feature:
+Two optional features exist, each set in the header that publishes the first block that needs it:
+`COMPIO_INCOMPAT_SHARED_BLOCKS` (bit 0 of `incompat_flags`, see [Shared blocks](#shared-blocks)) and
+`COMPIO_INCOMPAT_SHUFFLED_BLOCKS` (bit 1, see [Shuffled blocks](#shuffled-blocks)), which a
+`compio_recompress` without `byte_shuffle` clears, as it leaves no such block. Everything else is the
+base format, which has no flags. A feature:
 
 1. takes the next free bit of the word that matches its failure mode;
 2. is set only in archives that use it, so an archive that does not stays readable by older versions;

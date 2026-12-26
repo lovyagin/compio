@@ -112,6 +112,7 @@ endif()
 
 add_library(compio STATIC
     src/allocator.cpp
+    src/block_sharing.cpp
     src/btree.cpp
     src/byte_shuffle.cpp
     src/codec_chooser.cpp

@@ -709,6 +709,7 @@ void block_allocator::deallocate(uint64_t offset, uint64_t size, bool perform_ma
     if (size == 0 || size > UINT64_MAX - offset || !archive_ || !archive_->header) {
         return;
     }
+    if (sharing_.drop_reference(offset)) return;
 
     bool run_maintenance = false;
     {
@@ -1029,6 +1030,30 @@ bool block_allocator::block_footprint(uint64_t addr, uint64_t seekable_end, uint
     return true;
 }
 
+bool block_allocator::count_references() {
+    if ((readonly(archive_->header, header)->incompat_flags & COMPIO_INCOMPAT_SHARED_BLOCKS) == 0) return true;
+    sharing_.set_possible();
+    const auto blocks = archive_->index->get_range(tree_key{}, tree_key{UINT64_MAX, UINT64_MAX});
+    if (!blocks) {
+        errno = EIO;
+        return false;
+    }
+    std::vector<uint64_t> addrs;
+    addrs.reserve(blocks->size());
+    for (const auto &entry : *blocks) addrs.push_back(entry.second.addr);
+    std::sort(addrs.begin(), addrs.end());
+    for (size_t i = 1; i < addrs.size(); ++i) {
+        if (addrs[i] == addrs[i - 1]) sharing_.add_reference(addrs[i]);
+    }
+    return true;
+}
+
+void block_allocator::allow_shared_blocks() {
+    if (sharing_.possible()) return;
+    require_feature(COMPIO_INCOMPAT_SHARED_BLOCKS);
+    sharing_.set_possible();
+}
+
 bool block_allocator::rebuild_from_index() {
     const auto &hdr = *readonly(archive_->header, header);
     const uint64_t container_end = hdr.file_size;
@@ -1147,6 +1172,7 @@ bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, b
         tree_key key;
         tree_val val;
         uint64_t size;
+        std::vector<tree_key> sharers; // other entries that point at the block
     };
     std::vector<source> sources;
     sources.reserve(used_blocks.size());
@@ -1156,6 +1182,11 @@ bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, b
     for (const auto &[key, val] : used_blocks) {
         const uint64_t src = val.addr;
         constexpr uint64_t prefix_size = 2 + sizeof(uint64_t);
+        if (sharing_.possible() && !sources.empty() && sources.back().val.addr == src &&
+            sources.back().val.size == val.size) {
+            sources.back().sharers.push_back(key);
+            continue;
+        }
         if (src < previous_end || src > seekable_end || prefix_size > seekable_end - src) {
             WARNING_PRINT("warning: perform_defragmentation: invalid block address %" PRIu64 "\n", src);
             errno = EIO;
@@ -1180,7 +1211,7 @@ bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, b
             return false;
         }
         previous_end = src + block_size;
-        sources.push_back({key, val, block_size});
+        sources.push_back({key, val, block_size, {}});
     }
 
     if (validate_only) return true;
@@ -1212,12 +1243,27 @@ bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, b
             dst_cursor += chunk;
             remaining -= chunk;
         }
-        if (!copied || !archive_->index->update(key, tree_val{target, val.size})) {
+        size_t repointed = 0; // of the block's own entry and those of its sharers
+        const size_t owners = 1 + it->sharers.size();
+        auto owner = [&](size_t i) -> const tree_key & { return i == 0 ? key : it->sharers[i - 1]; };
+        while (copied && repointed < owners && archive_->index->update(owner(repointed), tree_val{target, val.size})) {
+            ++repointed;
+        }
+        if (repointed < owners) {
             WARNING_PRINT("warning: perform_defragmentation: failed to move block at %" PRIu64 "\n", src);
-            deallocate(target, block_size, false);
-            if (errno == 0) errno = EIO;
+            const int error = errno ? errno : EIO;
+            while (repointed > 0 && archive_->index->update(owner(repointed - 1), tree_val{src, val.size})) --repointed;
+            if (repointed == 0) {
+                deallocate(target, block_size, false);
+            } else {
+                // Both copies stay, each with the entries that point at it now.
+                for (size_t i = 0; i < repointed; ++i) sharing_.drop_reference(src);
+                for (size_t i = 1; i < repointed; ++i) sharing_.add_reference(target);
+            }
+            errno = error;
             return false;
         }
+        sharing_.moved(src, target);
         // The old copy stays reserved until the header that no longer references it is durable.
         deallocate(src, block_size, false);
         if (budget_left) *budget_left -= std::min(*budget_left, block_size);

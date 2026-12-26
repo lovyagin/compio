@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "compio.h"
+#include "compio/block_sharing.hpp"
 
 namespace compio {
 
@@ -326,6 +327,18 @@ public:
     /** @brief Set an INCOMPAT flag of the archive before the first block that needs it is published */
     void require_feature(uint64_t incompat_flag);
 
+    /** Blocks with several owners and contents to share. deallocate() only drops a reference while there are others. */
+    block_sharing &sharing() { return sharing_; }
+
+    /**
+     * @brief Count the index entries that share a block, for an archive just opened
+     * @return False if the index cannot be read
+     */
+    bool count_references();
+
+    /** @brief Record in the header that blocks may be shared, before the first one is */
+    void allow_shared_blocks();
+
     /** True while a budgeted compaction has more to move at the next publication. */
     bool compaction_unfinished() const { return compaction_unfinished_; }
 
@@ -368,6 +381,7 @@ private:
     compio_archive *archive_;            /**< Associated archive */
     WalManager *wal_;                    /**< WAL manager for ensuring durability */
     free_blocks_manager blocks_manager_; /**< Free blocks manager */
+    block_sharing sharing_;              /**< References to shared blocks */
     uint8_t last_fragmentation_;         /**< Last measured fragmentation */
     bool compaction_unfinished_ = false; /**< A budgeted compaction stopped before it was done */
     uint64_t mutations_ = 0;             /**< Changes to the free space, counted */

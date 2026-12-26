@@ -205,3 +205,10 @@ Writers have a 30-second deadline in boundary and control modes. Verifiers have
 a 10-second deadline and reject sizes larger than the generated model permits.
 Exit codes: `0` all consistent, `1` a writer or consistency failure, `2` invalid
 arguments or a harness setup error.
+
+## Shared blocks
+
+`dedup_kill <trials> <wal_sync_mode> <max_delay_ms>` kills a writer that stores edited versions of
+one file with `deduplicate` on, removes old ones, compacts and aborts transactions. Every file left
+must hold a prefix of its version, also after a compaction and after half of the files are removed,
+and the archive must shrink once all of them are gone.

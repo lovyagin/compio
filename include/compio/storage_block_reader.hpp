@@ -10,6 +10,7 @@
 #include <memory>
 
 #include "compio/allocator.hpp"
+#include "compio/block_sharing.hpp"
 #include "compio/btree.hpp"
 #include "compio/codec_chooser.hpp"
 #include "compio/compressor_set.hpp"
@@ -45,6 +46,7 @@ struct context_t {
     compio_checksum_type checksum_type;
     // Null while every block uses the active compressor.
     std::unique_ptr<codec_chooser> chooser;
+    bool deduplicate = false;
     // Cached blocks read their position from it: a shift moves the keys there
     // without visiting the blocks.
     const block_cache *cache = nullptr;
@@ -180,10 +182,27 @@ public:
      */
     codec_chooser::outcome pack(storage_block &packed, const tree_key &key, codec_chooser::plan how) const;
 
+    /** @brief Pack this block alone: ask the codec chooser, if any, and let it learn from the result */
+    void pack_as_planned(storage_block &packed) const;
+
     /**
      * @brief The rest of write_back(): place a block made by pack() and index it
      */
     bool store(storage_block &packed);
+
+    /** @brief Hash of the data to look a duplicate up by */
+    uint64_t content() const { return content_hash(_data.get(), _size); }
+
+    /**
+     * @brief Instead of storing the block, index a stored block with the same data
+     *
+     * The data is compared, so equal hashes of different blocks do no harm.
+     * @return False if there is none; the block still has to be stored
+     */
+    bool share_duplicate(uint64_t content);
+
+    /** @brief Offer the block, just stored, to later duplicates */
+    void offer(uint64_t content) const;
 
     /** @brief Allocate file space for a block made by pack(); UINT64_MAX on failure */
     uint64_t place(const storage_block &packed);
@@ -376,6 +395,9 @@ public:
      * @return Shared pointer to the block, or nullptr if the block is invalid
      */
     std::shared_ptr<block> read_block(uint64_t addr, tree_key key);
+
+    /** @brief Store blocks with equal data once; the caller holds the archive exclusively */
+    void set_deduplicate(bool enabled) { context.deduplicate = enabled; }
 
     /** @brief Whether a read-ahead window is decompressed on several threads */
     bool decodes_in_parallel() const;

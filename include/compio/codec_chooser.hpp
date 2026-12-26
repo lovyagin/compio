@@ -61,6 +61,9 @@ public:
      */
     outcome pack(plan p, const uint8_t *data, uint64_t size, storage_block &b) const;
 
+    /** @brief Whether pack() may give a block this codec, other than leaving it stored */
+    bool produces(uint32_t codec) const;
+
     /** @brief Take the result of pack() into account for the blocks that follow */
     void learn(uint64_t file_hash, plan p, const outcome &result);
 
