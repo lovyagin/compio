@@ -528,11 +528,29 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
         return NULL;
     }
     cleanup.file = file;
+    compio::close_on_exec(file);
+    if (!compio::is_regular_file(file)) {
+        const int error = errno;
+        fclose(file);
+        errno = error;
+        return NULL;
+    }
     // A second writer would publish over the first one, and a reader would lose the blocks it reads.
     if (!compio::lock_file(file, can_write_file)) {
         WARNING_PRINT("warning: the archive is open elsewhere\n");
         fclose(file);
         errno = EBUSY;
+        return NULL;
+    }
+    // Whatever path leads to the archive, now or later, its journal is the same file. What the
+    // journal cannot be kept in is found out before "w" empties the archive.
+    const std::string path = compio::resolved_path(fp);
+    auto wal = std::make_unique<compio::WalManager>(path);
+    if (can_write_file && (c->enable_wal || wal->has_pending_recovery()) && !wal->is_writable()) {
+        const int error = errno;
+        WARNING_PRINT("warning: the journal cannot be written\n");
+        fclose(file);
+        errno = error;
         return NULL;
     }
     if ((mode_b & mode_bit::w) && !compio::resize_file(file, 0)) {
@@ -548,7 +566,7 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
     // whole archive with it. An empty file may come from a process that died before that.
     // A header it had written but not synced looks published, yet a power cut would bring
     // back the previous one: sync it before anything reuses the space it released.
-    if (can_write_file && !(is_file_empty(file) ? compio::sync_parent_directory(fp) : compio::sync_file(file))) {
+    if (can_write_file && !(is_file_empty(file) ? compio::sync_parent_directory(path) : compio::sync_file(file))) {
         fclose(file);
         errno = EIO;
         return NULL;
@@ -558,10 +576,8 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
     // WalManager at all: writers receive a null wal pointer and skip logging. A journal
     // left by an earlier session is dealt with even then: it holds committed operations, or it
     // would be taken for the journal of the archive that replaces its own.
-    std::unique_ptr<compio::WalManager> wal;
     std::vector<uint8_t> wal_meta;
     std::vector<compio::WalOp> wal_ops;
-    wal = std::make_unique<compio::WalManager>(fp);
     if (c->enable_wal || wal->has_pending_recovery()) {
         wal->set_sync_mode(c->wal_sync_mode);
 
@@ -1884,6 +1900,8 @@ int compio_close_archive(compio_archive *archive) {
     archive->header.unmodify();
     archive->header = {};
 
+    // The stream has no buffer, so nothing is written after this.
+    compio::unlock_file(archive->file);
     const bool closed = fclose(archive->file) == 0;
     if (!closed && close_error == 0) close_error = errno ? errno : EIO;
     delete archive;

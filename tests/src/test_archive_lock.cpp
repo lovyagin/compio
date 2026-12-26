@@ -8,6 +8,7 @@
 
 #ifndef _WIN32
 #include <csignal>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -147,5 +148,57 @@ TEST_F(ArchiveLockTest, AnotherProcessIsRefusedUntilTheWriterDies) {
     EXPECT_EQ(compio_close_archive(archive), 0);
     close(ready[0]);
     close(ready[1]);
+}
+
+// A copy of the descriptor in a child, forked or running another program, holds no lock.
+TEST_F(ArchiveLockTest, ChildOfTheWriterDoesNotKeepTheArchive) {
+    for (const bool runs_a_program : {false, true}) {
+        compio_archive *writer = open("r+");
+        ASSERT_NE(writer, nullptr);
+        const pid_t child = fork();
+        ASSERT_GE(child, 0);
+        if (child == 0) {
+            if (runs_a_program) execlp("sleep", "sleep", "30", static_cast<char *>(nullptr));
+            pause();
+            _exit(0);
+        }
+        EXPECT_EQ(compio_close_archive(writer), 0);
+        writer = open("r+");
+        EXPECT_NE(writer, nullptr) << runs_a_program;
+        if (writer) {
+            EXPECT_EQ(compio_close_archive(writer), 0);
+        }
+        kill(child, SIGKILL);
+        waitpid(child, nullptr, 0);
+    }
+}
+
+// The writer dies, so only the closing of its files at exec can free the archive.
+TEST_F(ArchiveLockTest, ProgramStartedByADeadWriterDoesNotKeepTheArchive) {
+    int started[2];
+    ASSERT_EQ(pipe(started), 0);
+    const pid_t writer = fork();
+    ASSERT_GE(writer, 0);
+    if (writer == 0) {
+        if (!compio_open_archive(fn, "r+", &config)) _exit(1);
+        const pid_t program = fork();
+        if (program == 0) {
+            // The end of the pipe closes at exec too, which tells the test that it happened.
+            fcntl(started[1], F_SETFD, FD_CLOEXEC);
+            execlp("sleep", "sleep", "5", static_cast<char *>(nullptr));
+            _exit(1);
+        }
+        kill(getpid(), SIGKILL);
+    }
+    close(started[1]);
+    waitpid(writer, nullptr, 0);
+    char nothing;
+    EXPECT_EQ(read(started[0], &nothing, 1), 0);
+    close(started[0]);
+    compio_archive *archive = open("r+");
+    EXPECT_NE(archive, nullptr);
+    if (archive) {
+        EXPECT_EQ(compio_close_archive(archive), 0);
+    }
 }
 #endif

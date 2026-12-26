@@ -173,6 +173,7 @@ bool WalManager::abandon_record(uint64_t start) {
         fclose(f);
     }
     if (cut) wal_file_ = fopen(wal_path_.c_str(), "ab+");
+    if (wal_file_) close_on_exec(wal_file_);
     if (!wal_file_) failed_ = true;
     return false;
 }
@@ -228,6 +229,7 @@ bool WalManager::open() {
         // Maybe try to create it? "ab+" should create if not exists.
         return false;
     }
+    close_on_exec(wal_file_);
     if (!existed && !compio::sync_parent_directory(wal_path_)) {
         fclose(wal_file_);
         wal_file_ = nullptr;
@@ -423,6 +425,13 @@ bool WalManager::clear() {
     // Reopen in append mode
     lock.unlock();
     return open();
+}
+
+bool WalManager::is_writable() const {
+    FILE* file = fopen(wal_path_.c_str(), "ab");
+    if (!file) return false;
+    fclose(file);
+    return true;
 }
 
 bool WalManager::has_pending_recovery() const {

@@ -3,7 +3,9 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
+#include <system_error>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -15,6 +17,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <io.h>
+#include <sys/stat.h>
 #include <intrin.h>
 #else
 #include <fcntl.h>
@@ -562,6 +565,46 @@ bool lock_file(FILE *file, bool exclusive) {
 #endif
     errno = EBUSY;
     return false;
+}
+
+void unlock_file(FILE *file) {
+#ifdef _WIN32
+    (void)file; // a child process does not inherit the lock
+#else
+    flock(fileno(file), LOCK_UN);
+#endif
+}
+
+void close_on_exec(FILE *file) {
+#ifdef _WIN32
+    (void)file;
+#else
+    fcntl(fileno(file), F_SETFD, FD_CLOEXEC);
+#endif
+}
+
+bool is_regular_file(FILE *file) {
+#ifdef _WIN32
+    struct _stat64 st;
+    const bool known = _fstat64(_fileno(file), &st) == 0;
+    const bool directory = known && (st.st_mode & _S_IFMT) == _S_IFDIR;
+    const bool regular = known && (st.st_mode & _S_IFMT) == _S_IFREG;
+#else
+    struct stat st;
+    const bool known = fstat(fileno(file), &st) == 0;
+    const bool directory = known && S_ISDIR(st.st_mode);
+    const bool regular = known && S_ISREG(st.st_mode);
+#endif
+    if (!regular) errno = directory ? EISDIR : EINVAL;
+    return regular;
+}
+
+std::string resolved_path(const std::string &path) {
+    try {
+        return std::filesystem::canonical(path).string();
+    } catch (const std::system_error &) {
+        return path;
+    }
 }
 
 bool resize_file(FILE *file, uint64_t size) {
