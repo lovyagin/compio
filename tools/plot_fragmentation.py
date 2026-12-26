@@ -1,31 +1,27 @@
 #!/usr/bin/env python3
 
+import sys
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from pathlib import Path
 
-csv_file = Path(__file__).parent.parent / 'build' / 'benchmarks' / 'fragmentation_results.csv'
+csv_file = Path(sys.argv[1]) if len(sys.argv) > 1 else \
+    Path(__file__).parent.parent / 'build' / 'benchmarks' / 'fragmentation_results.csv'
+if not csv_file.exists():
+    sys.exit(f'{csv_file} not found: run fragmentation_benchmark first or pass the path of its CSV file')
 
-if csv_file.exists():
-    df = pd.read_csv(csv_file)
-    strategy_stats = df.groupby('Strategy')['OverheadPercent'].agg(['mean', 'std']).reset_index()
-    strategies = strategy_stats['Strategy'].tolist()
-    avg_overhead = strategy_stats['mean'].tolist()
-    std_overhead = strategy_stats['std'].tolist()
+df = pd.read_csv(csv_file)
+strategy_stats = df.groupby('Strategy')['OverheadPercent'].agg(['mean', 'std']).reset_index()
+strategies = strategy_stats['Strategy'].tolist()
+avg_overhead = strategy_stats['mean'].tolist()
+std_overhead = strategy_stats['std'].tolist()
 
-    block_stats = df.groupby('BlockSize')['OverheadPercent'].agg(['mean', 'std']).reset_index()
-    block_sizes = [f"{int(bs)}B" if bs < 1024 else f"{int(bs//1024)}KB" for bs in block_stats['BlockSize']]
-    block_overhead = block_stats['mean'].tolist()
-    block_std = block_stats['std'].tolist()
-else:
-    strategies = ['FIRST_FIT', 'BEST_FIT', 'WORST_FIT', 'NEXT_FIT']
-    avg_overhead = [18.5, 12.3, 22.8, 24.1]
-    std_overhead = [4.2, 3.8, 5.1, 5.4]
-
-    block_sizes = ['512B', '1KB', '2KB', '4KB', '8KB', '16KB']
-    block_overhead = [22.3, 20.8, 16.5, 11.2, 10.8, 12.4]
-    block_std = [3.5, 3.2, 2.8, 2.1, 2.0, 2.5]
+block_stats = df.groupby('BlockSize')['OverheadPercent'].agg(['mean', 'std']).reset_index()
+block_sizes = [f"{int(bs)}B" if bs < 1024 else f"{int(bs//1024)}KB" for bs in block_stats['BlockSize']]
+block_overhead = block_stats['mean'].tolist()
+block_std = block_stats['std'].tolist()
 
 plt.rcParams['font.family'] = 'DejaVu Sans'
 
@@ -64,14 +60,14 @@ ax1.text(best_idx, avg_overhead[best_idx] - 1.5, 'Оптимально',
 
 # Plot 2: Block size impact (with error bars)
 x2 = np.arange(len(block_sizes))
-colors2 = ['#06A77D' if bs in ['4KB', '8KB'] else '#F18F01' for bs in block_sizes]
+colors2 = ['#06A77D' if overhead == min(block_overhead) else '#F18F01' for overhead in block_overhead]
 
 bars2 = ax2.bar(x2, block_overhead, yerr=block_std, color=colors2, alpha=0.8, width=0.6,
                 capsize=5, error_kw={'linewidth': 2, 'ecolor': 'black', 'alpha': 0.6})
 
 ax2.set_xlabel('Размер блока', fontsize=12, fontweight='bold')
 ax2.set_ylabel('Средний Overhead (%)', fontsize=12, fontweight='bold')
-ax2.set_title('Влияние размера блока\n(оптимум: 4-8 КБ)', fontsize=13, fontweight='bold')
+ax2.set_title('Влияние размера блока\n(меньше = лучше)', fontsize=13, fontweight='bold')
 ax2.set_xticks(x2)
 ax2.set_xticklabels(block_sizes, fontsize=10)
 ax2.grid(axis='y', alpha=0.3, linestyle='--')
