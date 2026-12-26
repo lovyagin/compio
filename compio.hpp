@@ -45,6 +45,11 @@ public:
         return *this;
     }
 
+    Config& set_byte_shuffle(bool enable) {
+        config_.byte_shuffle = enable;
+        return *this;
+    }
+
     Config& set_allow_compressor_change(bool allow) {
         config_.allow_compressor_change = allow;
         return *this;

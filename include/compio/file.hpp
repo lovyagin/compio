@@ -242,7 +242,18 @@ struct storage_block : public infile_object {
     /** @brief Largest block, stored or unpacked; a damaged size must not make a reader allocate more */
     static constexpr uint64_t max_size = 256ULL * 1024 * 1024;
 
-    uint32_t codec;                  /**< codec_stored or the compression_type that packed the data */
+    /** @brief Codec of a block packed by a built-in type, after byte_shuffle with this row width unless it is 0 */
+    static constexpr uint32_t make_codec(uint32_t type, unsigned width) { return type | (width << 8); }
+    /** @brief Row width that byte_shuffle has to undo, 0 for none; external types have none */
+    static constexpr unsigned shuffle_width(uint32_t codec) {
+        return codec < COMPIO_COMPRESS_CUSTOM ? codec >> 8 : 0;
+    }
+    /** @brief The compression_type part of a codec */
+    static constexpr uint32_t compression_type(uint32_t codec) {
+        return codec < COMPIO_COMPRESS_CUSTOM ? codec & 0xff : codec;
+    }
+
+    uint32_t codec;                  /**< codec_stored or what make_codec() gave for the data */
     uint64_t size;                   /**< Size of data array */
     uint64_t original_size;          /**< Original size (size of uncompressed data) */
     std::unique_ptr<uint8_t[]> data; /**< Data block */
