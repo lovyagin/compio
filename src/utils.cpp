@@ -361,18 +361,21 @@ static crc32c_fold_width crc32c_fold_support() {
 }
 #endif
 
-COMPIO_HW_CRC_TARGET static uint32_t crc32c_hw(uint32_t crc, const uint8_t *data, size_t size) {
+#if defined(COMPIO_HAVE_VPCLMUL)
+template <uint64_t (*fold)(uint64_t, const uint8_t *&, size_t &)>
+COMPIO_HW_CRC_TARGET static uint32_t crc32c_folded(uint32_t crc, const uint8_t *data, size_t size) {
     uint64_t c = ~crc;
     const uint8_t *p = data;
-#if defined(COMPIO_HAVE_VPCLMUL)
-    const crc32c_fold_width width = size >= crc32c_fold_min ? crc32c_fold_support() : crc32c_fold_width::none;
-    if (width != crc32c_fold_width::none) {
-        c = width == crc32c_fold_width::zmm ? crc32c_vpclmul512(c, p, size) : crc32c_vpclmul256(c, p, size);
-        for (; size >= sizeof(uint64_t); size -= sizeof(uint64_t), p += sizeof(uint64_t)) c = crc32c_u64(c, p);
-        for (; size > 0; --size) c = crc32c_u8(c, *p++);
-        return ~static_cast<uint32_t>(c);
-    }
+    if (size >= crc32c_fold_min) c = fold(c, p, size);
+    for (; size >= sizeof(uint64_t); size -= sizeof(uint64_t), p += sizeof(uint64_t)) c = crc32c_u64(c, p);
+    for (; size > 0; --size) c = crc32c_u8(c, *p++);
+    return ~static_cast<uint32_t>(c);
+}
 #endif
+
+COMPIO_HW_CRC_TARGET static uint32_t crc32c_laned(uint32_t crc, const uint8_t *data, size_t size) {
+    uint64_t c = ~crc;
+    const uint8_t *p = data;
     init_crc32c_shift();
     while (size > 0 && (reinterpret_cast<uintptr_t>(p) & 7) != 0) {
         c = crc32c_u8(c, *p++);
@@ -384,28 +387,50 @@ COMPIO_HW_CRC_TARGET static uint32_t crc32c_hw(uint32_t crc, const uint8_t *data
     for (; size > 0; --size) c = crc32c_u8(c, *p++);
     return ~static_cast<uint32_t>(c);
 }
+
+static uint32_t crc32c_hw(uint32_t crc, const uint8_t *data, size_t size) {
+#if defined(COMPIO_HAVE_VPCLMUL)
+    const crc32c_fold_width width = size >= crc32c_fold_min ? crc32c_fold_support() : crc32c_fold_width::none;
+    if (width == crc32c_fold_width::zmm) return crc32c_folded<crc32c_vpclmul512>(crc, data, size);
+    if (width == crc32c_fold_width::ymm) return crc32c_folded<crc32c_vpclmul256>(crc, data, size);
+#endif
+    return crc32c_laned(crc, data, size);
+}
+
+static bool has_hw_crc() {
+#if defined(__aarch64__)
+    return true; // built for a target that has the crc32 instructions (__ARM_FEATURE_CRC32)
+#elif defined(_MSC_VER) && !defined(__clang__)
+    int info[4];
+    __cpuid(info, 1);
+    return (info[2] & (1 << 20)) != 0; // SSE4.2 is bit 20 of ECX
+#else
+    return __builtin_cpu_supports("sse4.2");
+#endif
+}
 #endif
 
 uint32_t crc32c_continue(uint32_t crc, const uint8_t *data, size_t size) {
 #if defined(COMPIO_HAVE_HW_CRC)
-    #if defined(__aarch64__)
-    // Built for a target that has the crc32 instructions (__ARM_FEATURE_CRC32).
-    return crc32c_hw(crc, data, size);
-    #elif defined(__GNUC__) || defined(__clang__)
-    // Runtime check for SSE4.2 support
-    if (__builtin_cpu_supports("sse4.2")) {
-        return crc32c_hw(crc, data, size);
-    }
-    #elif defined(_MSC_VER)
-    // Runtime check for SSE4.2 support on MSVC
-    int cpuInfo[4];
-    __cpuid(cpuInfo, 1);
-    if (cpuInfo[2] & (1 << 20)) { // SSE4.2 bit is 20 in ECX
-        return crc32c_hw(crc, data, size);
-    }
-    #endif
+    if (has_hw_crc()) return crc32c_hw(crc, data, size);
 #endif
     return crc32c_sw(crc, data, size);
+}
+
+std::vector<crc32c_variant> crc32c_variants() {
+    std::vector<crc32c_variant> found{{"table", crc32c_sw}};
+#if defined(COMPIO_HAVE_HW_CRC)
+    if (has_hw_crc()) found.push_back({"instruction", crc32c_laned});
+#endif
+#if defined(COMPIO_HAVE_VPCLMUL)
+    if (__builtin_cpu_supports("vpclmulqdq") && __builtin_cpu_supports("avx2")) {
+        found.push_back({"avx2", crc32c_folded<crc32c_vpclmul256>});
+    }
+    if (__builtin_cpu_supports("vpclmulqdq") && __builtin_cpu_supports("avx512f")) {
+        found.push_back({"avx512", crc32c_folded<crc32c_vpclmul512>});
+    }
+#endif
+    return found;
 }
 
 uint32_t crc32c(const uint8_t *data, size_t size) {

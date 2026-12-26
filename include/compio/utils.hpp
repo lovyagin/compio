@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace compio {
 
@@ -57,6 +58,19 @@ uint32_t crc32c(const uint8_t *data, size_t size);
  * @return Updated CRC32C checksum
  */
 uint32_t crc32c_continue(uint32_t crc, const uint8_t *data, size_t size);
+
+/**
+ * @brief One way to compute CRC32C; which one crc32c() takes depends on the CPU
+ */
+struct crc32c_variant {
+    const char *name;
+    uint32_t (*compute)(uint32_t crc, const uint8_t *data, size_t size);
+};
+
+/**
+ * @brief Every variant this CPU can run, so that tests can compare them
+ */
+std::vector<crc32c_variant> crc32c_variants();
 
 /**
  * @brief Portable 64-bit file seek

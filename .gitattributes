@@ -10,3 +10,7 @@ Doxyfile text eol=lf
 
 # Устанавливает окончания строк LF для самого файла .gitattributes
 *.gitattributes text eol=lf
+
+# Архивы не текст, даже если похожи на него
+tests/golden/* binary
+tests/golden/README.md text

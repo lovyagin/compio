@@ -123,3 +123,24 @@ TEST(Crc32cTest, MatchesBitwiseAcrossLanesAndAlignment) {
     const uint32_t head = compio::crc32c(buf.data(), 1000);
     EXPECT_EQ(compio::crc32c_continue(head, buf.data() + 1000, 30000), crc32c_bitwise(buf.data(), 31000));
 }
+
+// Which variant runs depends on the CPU, and an archive goes from one CPU to another.
+TEST(Crc32cTest, EveryVariantGivesTheSameSum) {
+    std::mt19937 rng(11);
+    std::vector<uint8_t> buf(3 * 8192 * 2 + 64);
+    for (auto &b : buf) b = static_cast<uint8_t>(rng());
+    const auto variants = compio::crc32c_variants();
+    ASSERT_FALSE(variants.empty());
+    for (const auto &variant : variants) {
+        for (size_t size = 0; size < 1200; ++size) {
+            const size_t offset = size % 9;
+            ASSERT_EQ(variant.compute(0, buf.data() + offset, size), crc32c_bitwise(buf.data() + offset, size))
+                << variant.name << " size " << size;
+        }
+        for (const size_t size : {size_t{8192}, size_t{24575}, size_t{24576}, size_t{24577}, size_t{49155}}) {
+            EXPECT_EQ(variant.compute(0, buf.data() + 1, size), crc32c_bitwise(buf.data() + 1, size)) << variant.name << " size " << size;
+        }
+        const uint32_t head = variant.compute(0, buf.data(), 1003);
+        EXPECT_EQ(variant.compute(head, buf.data() + 1003, 30000), crc32c_bitwise(buf.data(), 31003)) << variant.name;
+    }
+}
