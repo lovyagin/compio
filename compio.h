@@ -353,9 +353,9 @@ typedef struct {
                            by its content, 1/4 to 4 times block_size each, so that a copy of a file
                            with bytes inserted or removed still consists mostly of the same blocks.
                            A block is compared with the blocks written since the archive was opened;
-                           earlier ones are not searched. Pays off for versions and copies, not for a
-                           single file. Not stored in the archive, but the first shared block sets
-                           COMPIO_INCOMPAT_SHARED_BLOCKS in it. */
+                           earlier ones are not searched until compio_recompress() writes them again.
+                           Pays off for versions and copies, not for a single file. Not stored in the
+                           archive, but the first shared block sets COMPIO_INCOMPAT_SHARED_BLOCKS in it. */
     compio_allocation_strategy allocation_strategy; /**< Free block selection strategy (default: best fit) */
     bool fill_holes_with_zeros;      /**< Give the storage under freed regions back to the filesystem
                                           (default: false). A hole is punched (Linux: fallocate,
@@ -827,7 +827,8 @@ int compio_register_compressor(compio_archive *archive, const compio_compressor 
  *
  * Compresses every such block again with the compressor set by compio_set_compressor() (or given
  * at open) and publishes the result. Blocks stored uncompressed stay as they are. With a
- * compio_config::compression_goal every block is packed again with the codec chosen for it. The old copies
+ * compio_config::compression_goal every block is packed again with the codec chosen for it, and with
+ * compio_config::deduplicate every block is written again so that equal ones are stored once. The old copies
  * are reclaimed by the next compaction. Without compio_config::byte_shuffle no shuffled block is left and
  * COMPIO_INCOMPAT_SHUFFLED_BLOCKS is cleared. Open files stay usable; no WAL batch may be active
  * (errno = EBUSY).

@@ -1706,7 +1706,8 @@ int compio_recompress(compio_archive *archive, uint64_t *rewritten) try {
             break;
         }
         // A stored block stays stored: it did not shrink with its former codec either.
-        if (archive->compression_goal == COMPIO_GOAL_NONE &&
+        // Only blocks written since the open are searched for duplicates, so sharing needs them all.
+        if (archive->compression_goal == COMPIO_GOAL_NONE && !archive->config.deduplicate &&
             (block->codec() == target || block->codec() == storage_block::codec_stored)) continue;
         block->rewrite();
         ++count;

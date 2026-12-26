@@ -107,6 +107,10 @@ owner key inside a shared block names the entry that wrote it, so in such an arc
 another file is not reported as misplaced, and `compio_repair` can give a shared block to all its
 owners only while the index is readable.
 
+An archive written without `deduplicate` is converted by opening it with the option and calling
+`compio_recompress`, which writes every block again. The blocks keep their cuts, so equal files are
+shared, and shifted copies are not.
+
 The first shared block sets `COMPIO_INCOMPAT_SHARED_BLOCKS` in the header. An archive that has never
 shared a block stays readable by earlier versions, even if it was written with `deduplicate`.
 

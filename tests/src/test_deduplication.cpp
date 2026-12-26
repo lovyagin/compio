@@ -341,6 +341,42 @@ TEST_F(DeduplicationTest, SharesWhateverCodecTheGoalChose) {
     }
 }
 
+TEST_F(DeduplicationTest, RecompressSharesTheBlocksOfAnExistingArchive) {
+    compio_compressor none, lz4;
+    compio_build_dummy_compressor(&none);
+    compio_build_lz4_compressor(&lz4);
+    const auto text = make_data(200000, 24);
+    for (const auto &codec : {none, lz4}) {
+        for (const int threads : {1, 4}) {
+            SCOPED_TRACE(std::to_string(codec.compression_type) + " " + std::to_string(threads));
+            config.compressor = codec;
+            config.compression_threads = threads;
+            config.deduplicate = false;
+            open("w+");
+            for (const char *name : {"a", "b", "c"}) write(name, text);
+            const auto before = check_layout();
+            EXPECT_EQ(before.blocks, before.entries);
+            EXPECT_EQ(incompat(), 0u);
+            close();
+
+            config.deduplicate = true;
+            open("r+");
+            EXPECT_EQ(incompat(), 0u);
+            for (int pass = 0; pass < 2; ++pass) {
+                ASSERT_EQ(compio_recompress(archive, nullptr), COMPIO_SUCCESS);
+                const auto after = check_layout();
+                EXPECT_EQ(after.entries, before.entries);
+                EXPECT_EQ(after.blocks * 3, before.blocks);
+                EXPECT_EQ(incompat(), COMPIO_INCOMPAT_SHARED_BLOCKS);
+            }
+            close();
+            open("r+");
+            for (const char *name : {"a", "b", "c"}) check(name, text);
+            close();
+        }
+    }
+}
+
 TEST_F(DeduplicationTest, RecompressLeavesNoShuffledBlockToShare) {
     config.compression_goal = COMPIO_GOAL_SMALL;
     config.byte_shuffle = true;
