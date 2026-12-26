@@ -451,7 +451,8 @@ typedef struct compio_file compio_file;
  *   - "a+":  Append (create if not exists)
  * @param[in] c Configuration pointer (see compio_config). If NULL, defaults are used.
  *            For auto-detection of block_size and b_tree_degree, set to 0 (Smart Open).
- * @return Pointer to compio_archive on success, NULL on error (check errno)
+ * @return Pointer to compio_archive on success, NULL on error (check errno). An invalid
+ *         configuration (EINVAL) leaves an existing archive as it is in every mode.
  *
  * @par Thread Safety:
  * The returned archive handle should be protected by external synchronization
@@ -693,7 +694,7 @@ int compio_flush(compio_archive *archive);
  *
  * @par Error Codes (check errno):
  * - ENOENT: File does not exist
- * - EACCES: File is currently open or permission denied
+ * - EROFS: The archive is open for reading only
  * - EIO: I/O error
  *
  * @par Thread Safety:
