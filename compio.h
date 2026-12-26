@@ -461,6 +461,11 @@ typedef struct compio_file compio_file;
  * - Multiple threads can write different files simultaneously
  * - A single file cannot be read/written by multiple threads concurrently
  *
+ * @par One Writer or Many Readers:
+ * An archive open for writing cannot be opened again, by this process or another one, and an
+ * archive open for reading cannot be opened for writing: the call fails with EBUSY. The lock goes
+ * away with the process. Filesystems without locks do not have this protection.
+ *
  * @par WAL Recovery:
  * If a .wal file exists alongside the archive, recovery is attempted automatically.
  * Committed operations are executed again, which needs the same compressors as

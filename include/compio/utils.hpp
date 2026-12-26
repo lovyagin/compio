@@ -184,6 +184,22 @@ bool sync_file(FILE *file);
  */
 bool sync_parent_directory(const std::string &path);
 
+/**
+ * @brief Lock an open file against other opens, also from other processes, until it is closed
+ *
+ * The lock only stops those who ask for it, so the file can still be copied. It dies with the process.
+ *
+ * @param exclusive true to be the only one, false to share the file with others that share it
+ * @return false with errno EBUSY if somebody holds a lock that excludes this one; true also where
+ *         the filesystem does not support locks
+ */
+bool lock_file(FILE *file, bool exclusive);
+
+/**
+ * @brief Cut or extend an open file
+ */
+bool resize_file(FILE *file, uint64_t size);
+
 } // namespace compio
 
 #endif // UTILS_HEADER_

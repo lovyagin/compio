@@ -64,6 +64,7 @@ add_executable(compio_gtest
     src/test_repair.cpp
     src/test_wal_sync_mode.cpp
     src/test_dynamic_files_table.cpp
+    src/test_archive_lock.cpp
     src/test_auto_batching.cpp
     src/test_range_cache.cpp
     src/test_cpp_wrapper.cpp

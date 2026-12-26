@@ -18,6 +18,7 @@
 #include <intrin.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -529,6 +530,35 @@ bool sync_parent_directory(const std::string &path) {
     const bool ok = fsync(fd) == 0;
     close(fd);
     return ok;
+#endif
+}
+
+bool lock_file(FILE *file, bool exclusive) {
+#ifdef _WIN32
+    const HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file)));
+    // Locked bytes cannot be read through other handles, so the byte is one no archive reaches.
+    OVERLAPPED where{};
+    where.OffsetHigh = 0x7FFFFFFF;
+    const DWORD flags = LOCKFILE_FAIL_IMMEDIATELY | (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0);
+    if (LockFileEx(handle, flags, 0, 1, 0, &where)) return true;
+    const DWORD error = GetLastError();
+    if (error != ERROR_LOCK_VIOLATION && error != ERROR_IO_PENDING) return true;
+#else
+    int result = 0;
+    do {
+        result = flock(fileno(file), (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB);
+    } while (result != 0 && errno == EINTR);
+    if (result == 0 || errno != EWOULDBLOCK) return true;
+#endif
+    errno = EBUSY;
+    return false;
+}
+
+bool resize_file(FILE *file, uint64_t size) {
+#ifdef _WIN32
+    return _chsize_s(_fileno(file), static_cast<int64_t>(size)) == 0;
+#else
+    return ftruncate(fileno(file), static_cast<off_t>(size)) == 0;
 #endif
 }
 
