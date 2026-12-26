@@ -469,6 +469,9 @@ typedef struct compio_file compio_file;
  * @par Smart Open (auto-detection):
  * When config->block_size or config->b_tree_degree are 0, they are auto-detected
  * from the archive header. Useful when opening archives with non-default parameters.
+ * The configuration itself is not changed. For an existing archive, block size limits that do
+ * not fit its block size are extended: the minimum to at most block_size, the maximum to at
+ * least twice block_size.
  *
  * @see compio_close_archive()
  * @see compio_open_file()

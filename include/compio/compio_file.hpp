@@ -38,7 +38,7 @@ struct compio_archive {
     uint64_t published_allocator_state_size = 0;
     uint64_t published_file_size = 0;
     FILE *file;
-    const compio_config config;
+    compio_config config;
     smart_infile_object<compio::header> header;
     compio::btree *index;
     compio::compressor_set compressors; // outlives the block reader, whose blocks use it
