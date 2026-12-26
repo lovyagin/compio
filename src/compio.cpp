@@ -497,6 +497,17 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
         return NULL;
     }
 
+    // A new archive takes nothing from the file, so its configuration is judged before "w" empties
+    // the file: a mistake must not cost the archive that is there.
+    if (mode_b & mode_bit::w) {
+        compio_config complete = *c;
+        if (complete.max_files == 0) complete.max_files = COMPIO_MAX_FILES;
+        if (!validate_config(&complete, false)) {
+            errno = EINVAL;
+            return NULL;
+        }
+    }
+
     // The library manages file positions itself via fseek+fread/fwrite, so the
     // underlying FILE* must NOT have POSIX O_APPEND semantics (which would force
     // every write to EOF regardless of fseek). That rules out fopen("a"/"a+").
@@ -993,14 +1004,15 @@ struct WalTransactionGuard {
 };
 
 int compio_remove_file(compio_archive *archive, const char *name) try {
-    if (!archive) {
-        return -1;
-    }
-    if (!name) {
+    if (!archive || !name) {
         errno = EINVAL;
-        return -1;
+        return COMPIO_ERROR;
     }
     change_lock lock(archive);
+    if (archive->is_readonly()) {
+        errno = EROFS;
+        return COMPIO_ERROR;
+    }
     if (!accepts_changes(archive)) {
         errno = EIO;
         return -1;
@@ -1008,7 +1020,7 @@ int compio_remove_file(compio_archive *archive, const char *name) try {
     size_t name_len = strlen(name);
     if (name_len >= COMPIO_FNAME_MAX_SIZE) {
         errno = ENAMETOOLONG;
-        return -2;
+        return COMPIO_ERROR;
     }
 
     // Find file in file table
@@ -1548,12 +1560,14 @@ int compio_abort_transaction(compio_archive *archive) try {
 int compio_defragment(compio_archive *archive) try {
     if (!archive) {
         WARNING_PRINT("warning: passed nullptr into compio_defragment\n");
+        errno = EINVAL;
         return COMPIO_ERROR;
     }
     change_lock lock(archive);
 
     if (archive->is_readonly()) {
         WARNING_PRINT("warning: compio_defragment called on read-only archive\n");
+        errno = EROFS;
         return COMPIO_ERROR;
     }
 

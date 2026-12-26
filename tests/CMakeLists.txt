@@ -69,6 +69,7 @@ add_executable(compio_gtest
     src/test_auto_batching.cpp
     src/test_range_cache.cpp
     src/test_cpp_wrapper.cpp
+    src/test_refused_calls.cpp
 )
 
 target_link_libraries(compio_gtest PRIVATE compio GTest::GTest GTest::Main)
