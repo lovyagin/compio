@@ -3441,10 +3441,18 @@ static bool flush_archive_impl(compio_archive *archive, bool skip_unchanged) {
     return publish(archive);
 }
 
-void compio_flush(compio_archive *archive) try {
-    if (archive) flush_archive_impl(archive, true);
+int compio_flush(compio_archive *archive) try {
+    if (!archive) {
+        errno = EINVAL;
+        return COMPIO_ERROR;
+    }
+    errno = 0;
+    if (flush_archive_impl(archive, true)) return COMPIO_SUCCESS;
+    if (errno == 0) errno = EIO;
+    return COMPIO_ERROR;
 } catch (...) {
     interrupted(archive);
+    return COMPIO_ERROR;
 }
 
 // Auto-batching accessor functions for testing

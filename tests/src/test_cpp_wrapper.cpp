@@ -3,6 +3,11 @@
 #include <cstdio>
 #include <string>
 
+#ifndef _WIN32
+#include <csignal>
+#include <sys/resource.h>
+#endif
+
 #include "compio.hpp"
 #include "test_util.hpp"
 
@@ -82,3 +87,33 @@ TEST_F(CppWrapperTest, FileMayOutliveTheArchive) {
     compio::File g = again.open_file("data");
     EXPECT_EQ(read_all(g), "data");
 }
+
+#ifndef _WIN32
+// A limit on the file size stands in for a full disk.
+TEST_F(CppWrapperTest, FlushThrowsWhenNothingCanBeWritten) {
+    compio::Archive ar(fn, "w");
+    compio::File f = ar.open_file("data");
+    ASSERT_EQ(f.write("data", 4), 4u);
+    EXPECT_NO_THROW(ar.flush());
+    ASSERT_EQ(f.write("more", 4), 4u);
+
+    rlimit saved{};
+    ASSERT_EQ(getrlimit(RLIMIT_FSIZE, &saved), 0);
+    const rlimit full{0, saved.rlim_max};
+    auto *const handler = std::signal(SIGXFSZ, SIG_IGN);
+    ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &full), 0);
+    EXPECT_THROW(ar.flush(), compio::Exception);
+    ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &saved), 0);
+    std::signal(SIGXFSZ, handler);
+
+    f.close();
+    try {
+        ar.close();
+    } catch (const compio::Exception &) {
+    }
+    compio::Archive again(fn, "r+");
+    compio::File g = again.open_file("data");
+    const std::string left = read_all(g);
+    EXPECT_TRUE(left == "data" || left == "datamore") << left;
+}
+#endif

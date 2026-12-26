@@ -41,7 +41,7 @@ RAII archive management:
 compio::Archive archive("file.compio", "w+", config);
 auto file = archive.open_file("name.bin");
 archive.remove_file("old.bin");
-archive.flush();
+archive.flush();  // throws if the changes could not be made durable
 ```
 
 ### File

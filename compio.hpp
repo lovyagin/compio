@@ -333,7 +333,7 @@ public:
      */
     void flush() {
         if (!archive_) throw Exception("Archive is not open");
-        compio_flush(archive_);
+        if (compio_flush(archive_) != 0) throw Exception("Failed to flush archive");
     }
 
     /**
