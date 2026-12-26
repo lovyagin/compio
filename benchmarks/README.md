@@ -90,7 +90,7 @@ Advanced parametric grid testing for memory fragmentation under realistic worklo
 - 4 allocation strategies (FIRST_FIT, BEST_FIT, WORST_FIT, NEXT_FIT)
 - 6 block sizes (512B - 16KB)
 - 5 compression ratios (10% - 90% compressible data)
-- 6 deletion patterns (aggressive small/large/mixed, random/middle)
+- 6 deletion patterns (which sizes are deleted, from the middle or at random)
 - **Total: 720 test configurations**
 
 **Key metrics:**
@@ -111,18 +111,18 @@ cd build/benchmarks
 - `fragmentation_results_report.txt` - human-readable summary with rankings
 
 **Key findings:**
-- **BEST_FIT** shows lowest fragmentation
-
-- **Deletion pattern matters**: Random deletion creates more fragmentation
-- **Optimal block size**: 4-8 KB gives best balance
+- The allocation strategies differ by a few tenths of a percent of overhead, **BEST_FIT** has the lowest
+- Blocks of 2-16 KB have the lowest overhead, blocks of 512 bytes about twice as much
 
 ### 3. **File Size Benchmark** (`fsize_benchmark`)
-Tests archive size efficiency across different configurations.
+Size of the archive and of a plain file after each of `n_blocks` writes of `block_size` bytes, as CSV.
+Type 0 appends, type 1 writes at random positions inside `filesize` bytes. The caches are as small as possible.
 
 **Run:**
 ```bash
 cd build/benchmarks
-./fsize_benchmark
+./fsize_benchmark 0 1000 4096 0 sizes.csv          # appends
+./fsize_benchmark 1 1000 4096 1000000 sizes.csv    # random positions
 ```
 
 ### 4. **Random Usage Benchmark** (`random_usage`)

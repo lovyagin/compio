@@ -237,23 +237,29 @@ void drop_page_cache([[maybe_unused]] const std::string &path) {
 #endif
 }
 
-// Both measurements start cold: the archive is synchronised and then read
-// through a separate read-only handle, which has caches of its own.
+// Both measurements start cold: the archive is synchronised and a copy of it is read, with caches
+// of its own. The archive itself cannot be opened a second time while it is open for writing.
 void report_read_speed(const char *label, compio_archive *archive, const std::string &path,
                        const compio_config &cfg, uint64_t seed, bool cold) {
     compio_flush(archive);
+    const std::string copy = path + ".copy";
+    std::filesystem::copy_file(path, copy, std::filesystem::copy_options::overwrite_existing);
 
     double speeds[2] = {0.0, 0.0};
     for (int kind = 0; kind < 2; kind++) {
-        if (cold) drop_page_cache(path);
-        compio_archive *reader = compio_open_archive(path.c_str(), "r", &cfg);
+        if (cold) drop_page_cache(copy);
+        compio_archive *reader = compio_open_archive(copy.c_str(), "r", &cfg);
         compio_file *file = reader ? compio_open_file("data", reader) : nullptr;
-        if (file) {
-            speeds[kind] = kind == 0 ? sequential_read_speed(file) : random_read_speed(file, 4096, 20000, seed);
-            compio_close_file(file);
+        if (!file) {
+            fprintf(stderr, "cannot read %s\n", copy.c_str());
+            exit(1);
         }
-        if (reader) compio_close_archive(reader);
+        speeds[kind] = kind == 0 ? sequential_read_speed(file) : random_read_speed(file, 4096, 20000, seed);
+        compio_close_file(file);
+        compio_close_archive(reader);
     }
+    remove(copy.c_str());
+    remove((copy + ".wal").c_str());
     printf("# %s: sequential read %.1f MiB/s, random 4 KiB read %.0f ops/s\n", label, speeds[0], speeds[1]);
 }
 

@@ -85,3 +85,10 @@ if (EXISTS ${BASELINES}/zstdseek_compress.c)
     endif()
 endif()
 endif()
+
+if (COMPIO_BUILD_TESTS)
+    # That they still run and find what they measure, not how fast.
+    add_test(NAME benchmark_random_modification
+        COMMAND random_modification --file-mb=2 --ops=200 --window=100 --insert=20 --erase=20 --dir=.)
+    add_test(NAME benchmark_fsize COMMAND fsize_benchmark 1 50 4096 100000 fsize.csv)
+endif()
