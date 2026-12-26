@@ -956,11 +956,6 @@ compio_file *compio_open_file(const char *name, compio_archive *archive) try {
     file->last_operation_end = UINT64_MAX; // Invalid end to start
     file->is_auto_batching = false;
 
-    // Initialize range cache state
-    file->cached_range.clear();
-    file->cached_range_min = 0;
-    file->cached_range_max = 0;
-
     archive->open_files.insert(file);
 
     return created.release();
@@ -1246,19 +1241,9 @@ static void end_auto_batch_if_active(compio_file *file) {
     }
 }
 
-/**
- * Invalidate range cache (called on write/insert/erase operations)
- */
-static void invalidate_range_cache(compio_file *file) {
-    file->cached_range.clear();
-    file->cached_range_min = 0;
-    file->cached_range_max = 0;
-}
-
 static void drop_file_caches(compio_archive *archive) {
     for (compio_file *file : archive->open_files) {
         file->cached_leaf = {};
-        invalidate_range_cache(file);
     }
 }
 
@@ -1333,79 +1318,6 @@ static void checkpoint_if_due(compio_archive *archive) {
     if (!(wal && wal_limit != 0 && wal->get_size() >= wal_limit) && !reserved_space_over_threshold(archive)) return;
     if (archive->block_reader->has_write_error() || archive->index->has_write_error()) return;
     publish(archive);
-}
-
-/**
- * Check if a range is covered by the cached range
- */
-static bool is_range_cached(compio_file *file, uint64_t offset_min, uint64_t offset_max) {
-    return !file->cached_range.empty() && 
-           offset_min >= file->cached_range_min && 
-           offset_max <= file->cached_range_max;
-}
-
-/**
- * Get blocks from cache for the given range
- */
-static std::vector<std::pair<compio::tree_key, compio::tree_val>> get_cached_range_blocks(
-    compio_file *file, uint64_t offset_min, uint64_t offset_max) {
-    
-    std::vector<std::pair<compio::tree_key, compio::tree_val>> result;
-    
-    for (const auto& kv : file->cached_range) {
-        const auto& key = kv.first;
-        const auto& val = kv.second;
-        
-        // Skip blocks from other files
-        if (key.hash != file->hash) continue;
-        
-        // Check if block overlaps with requested range
-        uint64_t block_start = key.pos;
-        uint64_t block_end = key.pos + val.size;
-        
-        if (block_start < offset_max && block_end > offset_min) {
-            result.push_back(kv);
-        }
-    }
-    
-    return result;
-}
-
-/**
- * Cache range results and update cache bounds
- */
-static void cache_range_results(compio_file *file, 
-                               const std::vector<std::pair<compio::tree_key, compio::tree_val>>& range_results,
-                               uint64_t /*offset_min*/, uint64_t /*offset_max*/) {
-    
-    file->cached_range = range_results;
-
-    if (range_results.empty()) {
-        file->cached_range_min = 0;
-        file->cached_range_max = 0;
-        return;
-    }
-
-    uint64_t min_pos = range_results.front().first.pos;
-    uint64_t max_pos = range_results.front().first.pos + range_results.front().second.size;
-
-    for (const auto &kv : range_results) {
-        const auto &key = kv.first;
-        const auto &val = kv.second;
-
-        uint64_t block_start = key.pos;
-        uint64_t block_end = key.pos + val.size;
-
-        if (block_start < min_pos) {
-            min_pos = block_start;
-        }
-        if (block_end > max_pos) {
-            max_pos = block_end;
-        }
-    }
-
-    file->cached_range_min = min_pos;
-    file->cached_range_max = max_pos;
 }
 
 // Caller must hold archive->mutex so a batch cannot start during publication.
@@ -2096,7 +2008,6 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
     // But we need it for correctness on successful writes.
     if (file) {
         file->cached_leaf = {};
-        // Note: range cache invalidation moved to end after successful operations
     }
 
     const auto archive = file->archive;
@@ -2156,24 +2067,15 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
     // if write-range intersects existing blocks, we need to modify them
     std::vector<std::pair<tree_key, tree_val>> range;
     if (write_start < last_block_end) {
-        // Try to use cached range first
-        if (is_range_cached(file, write_start, write_end)) {
-            range = get_cached_range_blocks(file, write_start, write_end);
-        } else {
-            // Cache miss - get blocks range from b-tree
-            const tree_key key_min = {file->hash, write_start};
-            const tree_key key_max = {file->hash, write_end};
-            auto range_opt = archive->index->get_range(key_min, key_max);
-            if (!range_opt) {
-                WARNING_PRINT("error: failed to read index range during write\n");
-                errno = EIO;
-                return 0;
-            }
-            range = *range_opt;
-            
-            // Cache the results for future operations
-            cache_range_results(file, range, write_start, write_end);
+        const tree_key key_min = {file->hash, write_start};
+        const tree_key key_max = {file->hash, write_end};
+        auto range_opt = archive->index->get_range(key_min, key_max);
+        if (!range_opt) {
+            WARNING_PRINT("error: failed to read index range during write\n");
+            errno = EIO;
+            return 0;
         }
+        range = std::move(*range_opt);
         // Gaps are allowed now, we will fill them
     }
 
@@ -2187,7 +2089,6 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
     auto stop_early = [&]() {
         const int error = errno;
         file->cached_leaf = {};
-        invalidate_range_cache(file);
         if (ptr_bytes_written > 0 && journal_op(archive, compio::WalRecordType::WRITE, file->name, write_start,
                                                 ptr_bytes_written, ptr)) {
             wal_tx_guard.commit();
@@ -2470,9 +2371,6 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
     file->archive->block_reader->write_back_if_crowded();
     checkpoint_if_due(file->archive);
 
-    // Invalidate range cache after successful write operations
-    invalidate_range_cache(file);
-
     return size;
 }
 
@@ -2551,7 +2449,6 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) try {
     bool retried_global_cache = false;
 
     while (file->cursor < read_end) {
-        // fprintf(stderr, "compio_read: cursor=%" PRIu64 ", read_end=%" PRIu64 "\n", file->cursor, read_end);
         const tree_key search_key = {file->hash, file->cursor};
         
         int block_idx = -1;
@@ -2895,13 +2792,15 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) try {
         assert(left_key.pos <= file->cursor);
         const uint64_t left_size = file->cursor - left_key.pos;
         const uint64_t old_size = left_b->size();
+        if (left_size >= old_size) {
+            WARNING_PRINT("warning: the block at addr=%" PRIu64 " is not the one the index describes\n", left_val.addr);
+            errno = EIO;
+            return 0;
+        }
         const uint64_t right_size = old_size - left_size;
-        // A cursor on the first byte of the block counts as inside it: the data is
-        // prepended to that block. Creating a separate block for an insert that
-        // lands on a block boundary would leave arbitrarily small blocks behind.
-        const bool is_inside_block = (left_size < old_size);
-
-        if (is_inside_block && old_size + size <= block_size__maximum) {
+        // A cursor on the first byte of the block prepends to it. A separate block for an insert
+        // that lands on a block boundary would leave arbitrarily small blocks behind.
+        if (old_size + size <= block_size__maximum) {
             const tree_key old_block_end_key{file->hash, left_key.pos + old_size};
             archive->index->add_to_range(size, old_block_end_key, file_end_key);
             block_reader->add_to_range(size, old_block_end_key, file_end_key);
@@ -2917,7 +2816,7 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) try {
             file->size += size;
             file_table_item->size = file->size;
             inserted_into_existing = true;
-        } else if (is_inside_block) {
+        } else {
             const tree_key old_block_end_key{file->hash, left_key.pos + old_size};
             archive->index->add_to_range(size, old_block_end_key, file_end_key);
             block_reader->add_to_range(size, old_block_end_key, file_end_key);
@@ -2985,33 +2884,7 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) try {
         }
     }
 
-    if (!inserted_into_existing) {
-        std::shared_ptr<block> right_b;
-
-        if (key_val.has_value()) {
-            const auto &[left_key, left_val] = key_val.value();
-            const auto left_b = block_reader->read_block(left_val.addr, left_key);
-            if (!left_b) {
-                WARNING_PRINT("warning: failed to decompress data (compressed block is corrupted)\n");
-                errno = EIO;
-                return 0;
-            }
-            assert(left_b->size() == left_val.size);
-
-            assert(left_key.pos <= file->cursor);
-            const uint64_t left_size = file->cursor - left_key.pos;
-            if (left_size > 0 && left_size < left_b->size()) {
-                assert(left_key.pos + left_b->size() > file->cursor);
-                const uint64_t right_size = left_b->size() - left_size;
-                right_b = block_reader->create_block(right_size, cursor_key);
-                if (right_size > 0) {
-                    std::copy(left_b->data() + left_size, left_b->data() + left_size + right_size,
-                              right_b->data());
-                }
-                left_b->shrink(left_size);
-            }
-        }
-
+    if (!inserted_into_existing) { // into a hole
         archive->index->add_to_range(size, cursor_key, file_end_key);
         block_reader->add_to_range(size, cursor_key, file_end_key);
 
@@ -3042,7 +2915,6 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) try {
     }
     
     file->cached_leaf = smart_infile_object<compio::index_node>();
-    invalidate_range_cache(file);
 
     if (archive->is_broken()) {
         errno = EIO;
@@ -3240,7 +3112,6 @@ uint64_t compio_erase(uint64_t size, compio_file *file) try {
     }
 
     file->cached_leaf = smart_infile_object<compio::index_node>();
-    invalidate_range_cache(file);
 
     if (right_to_merge.has_value() && left_to_merge.has_value()) {
         DEBUG_PRINT("[CE]---postmerge left={%lu, %lu}, right={%lu, %lu}, shift=%ld\n",

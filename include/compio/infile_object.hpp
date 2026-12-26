@@ -22,6 +22,8 @@
 #include <memory>
 #include <mutex>
 
+#include "compio/debug_print.hpp"
+
 /**
  * @brief Macro to create a const reference to a smart_infile_object
  *
@@ -212,8 +214,7 @@ private:
 
                 // Log the failure; callers that can should still perform their own
                 // validity checks, but this at least records the corruption event.
-                std::fprintf(stderr,
-                             "smart_infile_object::storage: failed to read object at address %llu from FILE %p\n",
+                WARNING_PRINT("smart_infile_object::storage: failed to read object at address %llu from FILE %p\n",
                              static_cast<unsigned long long>(addr),
                              static_cast<void*>(file));
             }

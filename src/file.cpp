@@ -154,20 +154,6 @@ bool files_table::read_from(FILE *file, uint64_t addr, uint64_t size, uint64_t c
     return true;
 }
 
-bool files_table::write_to(FILE *file, uint64_t addr) const {
-    if (fseek64(file, addr, SEEK_SET) != 0) {
-        WARNING_PRINT("warning: fseek failed in files_table::write_to\n");
-        return false;
-    }
-    const std::vector<uint8_t> data = serialize();
-    if (fwrite(data.data(), 1, data.size(), file) != data.size()) {
-        WARNING_PRINT("warning: short write in files table\n");
-        if (!errno) errno = EIO;
-        return false;
-    }
-    return true;
-}
-
 header::header() : header(COMPIO_MAX_FILES) {}
 
 header::header(uint32_t expected_files)
@@ -342,7 +328,7 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
 
     uint8_t signature = header_buf[0];
     if (signature != index_node_signature) {
-        WARNING_PRINT("warning: index_node signature does not match\n");
+        if (!quiet) WARNING_PRINT("warning: index_node signature does not match\n");
         return false;
     }
     is_leaf = header_buf[1];
@@ -355,13 +341,13 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
 
     // Sanity check num_keys
     if (num_keys > 2 * (uint32_t)tree_degree - 1) {
-        WARNING_PRINT("error: index_node num_keys %u exceeds max %u (degree=%d)\n", 
+        if (!quiet) WARNING_PRINT("error: index_node num_keys %u exceeds max %u (degree=%d)\n", 
                       num_keys, 2 * tree_degree - 1, tree_degree);
         return false;
     }
 
     if (is_leaf > 1) {
-        WARNING_PRINT("error: index_node is_leaf invalid (%u) at addr=%" PRIu64 "\n", is_leaf, addr);
+        if (!quiet) WARNING_PRINT("error: index_node is_leaf invalid (%u) at addr=%" PRIu64 "\n", is_leaf, addr);
         return false;
     }
 
@@ -379,7 +365,7 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
     const uint32_t stored_crc = static_cast<uint32_t>(crc_buf[0]) | (static_cast<uint32_t>(crc_buf[1]) << 8) |
                                 (static_cast<uint32_t>(crc_buf[2]) << 16) | (static_cast<uint32_t>(crc_buf[3]) << 24);
     if (stored_crc != crc32c_continue(crc32c(header_buf, 6), body_data, body_size)) {
-        WARNING_PRINT("warning: index_node checksum mismatch at addr=%" PRIu64 "\n", addr);
+        if (!quiet) WARNING_PRINT("warning: index_node checksum mismatch at addr=%" PRIu64 "\n", addr);
         return false;
     }
 
@@ -577,7 +563,7 @@ bool storage_block::read_meta(const uint8_t *meta_buffer, uint64_t addr) {
     } else if (sig == storage_block::signature_crc32c) {
         checksum_type = COMPIO_CHECKSUM_CRC32C;
     } else {
-        WARNING_PRINT("warning: storage_block signature does not match (got %d)\n", sig);
+        if (!quiet) WARNING_PRINT("warning: storage_block signature does not match (got %d)\n", sig);
         return false;
     }
 
@@ -585,12 +571,12 @@ bool storage_block::read_meta(const uint8_t *meta_buffer, uint64_t addr) {
 
     size = read_u64();
     if (size == 0) {
-        WARNING_PRINT("error: storage_block size is 0 at addr=%" PRIu64 "\n", addr);
+        if (!quiet) WARNING_PRINT("error: storage_block size is 0 at addr=%" PRIu64 "\n", addr);
         return false;
     }
 
     if (size > max_size) {
-        WARNING_PRINT("warning: storage_block size %llu exceeds limit at addr=%llu\n",
+        if (!quiet) WARNING_PRINT("warning: storage_block size %llu exceeds limit at addr=%llu\n",
                       (unsigned long long)size, (unsigned long long)addr);
         size = 0;
         return false;
@@ -599,7 +585,7 @@ bool storage_block::read_meta(const uint8_t *meta_buffer, uint64_t addr) {
     original_size = read_u64();
     // No checksum covers this field. A stored block has only one size.
     if (original_size == 0 || original_size > max_size || (!is_compressed() && original_size != size)) {
-        WARNING_PRINT("warning: storage_block original size %llu is impossible at addr=%llu\n",
+        if (!quiet) WARNING_PRINT("warning: storage_block original size %llu is impossible at addr=%llu\n",
                       (unsigned long long)original_size, (unsigned long long)addr);
         return false;
     }
@@ -644,7 +630,7 @@ bool storage_block::read_from(FILE *file, uint64_t addr) {
     }
 
     if (!verify_checksum()) {
-        WARNING_PRINT("warning: storage_block checksum verification failed at addr=%llu\n", (unsigned long long)addr);
+        if (!quiet) WARNING_PRINT("warning: storage_block checksum verification failed at addr=%llu\n", (unsigned long long)addr);
         return false;
     }
     return true;
@@ -655,7 +641,7 @@ bool storage_block::read_from(const uint8_t *bytes, uint64_t addr) {
     data = std::unique_ptr<uint8_t[]>(new uint8_t[size]);
     std::memcpy(data.get(), bytes + STORAGE_BLOCK_METASIZE, size);
     if (!verify_checksum()) {
-        WARNING_PRINT("warning: storage_block checksum verification failed at addr=%llu\n", (unsigned long long)addr);
+        if (!quiet) WARNING_PRINT("warning: storage_block checksum verification failed at addr=%llu\n", (unsigned long long)addr);
         return false;
     }
     return true;

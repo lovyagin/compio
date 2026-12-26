@@ -210,14 +210,6 @@ void free_blocks_manager::defragment() {
     fragmentation_dirty_ = true;
 }
 
-void free_blocks_manager::print_list() const {
-    for (const auto &[offset, size] : by_offset_) {
-        DEBUG_PRINT("Block: %" PRIu64 ", %" PRIu64 "\n", offset, size);
-        UNUSED(offset);
-        UNUSED(size);
-    }
-}
-
 uint8_t free_blocks_manager::get_cached_fragmentation() const {
     // The value depends on the container size as well, which changes without
     // touching the free list, so it is recomputed on every call (it is O(1)).
@@ -242,10 +234,6 @@ free_blocks_manager::fragmentation_stats free_blocks_manager::get_fragmentation_
     stats.fragmentation_percent = calculate_fragmentation();
 
     return stats;
-}
-
-void free_blocks_manager::update_fragmentation() {
-    fragmentation_dirty_ = true;
 }
 
 bool free_blocks_manager::is_region_free(uint64_t offset, uint64_t size) const {

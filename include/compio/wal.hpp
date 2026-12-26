@@ -222,17 +222,6 @@ public:
     void rollback_transaction();
 
     /**
-     * @brief Syncs WAL to disk
-     *
-     * Forces fsync of the WAL file to ensure durability.
-     *
-     * @return true if sync successful, false on I/O error
-     *
-     * @note Usually not needed - sync is automatic on commit_transaction
-     */
-    bool sync();
-
-    /**
      * @brief Clears (truncates) the WAL file
      *
      * Removes all records. Called internally after checkpoint.

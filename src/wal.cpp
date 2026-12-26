@@ -1,4 +1,5 @@
 #include "compio/wal.hpp"
+#include "compio/debug_print.hpp"
 #include "compio/compio_file.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -359,18 +360,6 @@ void WalManager::rollback_transaction() {
     }
 }
 
-bool WalManager::sync() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!wal_file_) return false;
-    
-    if (transaction_depth_ > 0) {
-        // Defer sync until outermost commit
-        return true;
-    }
-    
-    return sync_wal();
-}
-
 bool WalManager::checkpoint() {
     std::unique_lock<std::mutex> lock(mutex_);
     
@@ -458,7 +447,7 @@ bool WalManager::recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t
     // A journal that cannot be read is not an empty one.
     const int64_t size = fseek64(wal_in, 0, SEEK_END) == 0 ? ftell64(wal_in) : -1;
     if (size < 0 || fseek64(wal_in, 0, SEEK_SET) != 0) {
-        fprintf(stderr, "[WAL] Failed to seek during recovery.\n");
+        WARNING_PRINT("[WAL] Failed to seek during recovery.\n");
         fclose(wal_in);
         return false;
     }
@@ -489,7 +478,7 @@ bool WalManager::recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t
         // The header this journal extends was published and is unreadable now. The previous one
         // refers to space that was free to be reused since.
         if (rec.epoch > epoch && valid_limit == 0) {
-            fprintf(stderr, "[WAL] The journal belongs to a newer header than the archive has.\n");
+            WARNING_PRINT("[WAL] The journal belongs to a newer header than the archive has.\n");
             fclose(wal_in);
             return false;
         }
@@ -502,7 +491,7 @@ bool WalManager::recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t
 
     // Pass 2: Replay up to valid_limit
     bool success = readable && fseek64(wal_in, 0, SEEK_SET) == 0;
-    if (!success) fprintf(stderr, "[WAL] Failed to read the journal.\n");
+    if (!success) WARNING_PRINT("[WAL] Failed to read the journal.\n");
 
     // Buffer of pending records for the current transaction. These are only
     // applied to the archive when a COMMIT record is encountered.
@@ -516,7 +505,7 @@ bool WalManager::recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t
     while (success) {
         int64_t pos = ftell64(wal_in);
         if (pos < 0) {
-            fprintf(stderr, "[WAL] ftell64 failed during recovery.\n");
+            WARNING_PRINT("[WAL] ftell64 failed during recovery.\n");
             success = false;
             break;
         }
@@ -524,7 +513,7 @@ bool WalManager::recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t
             break;
         }
         if (!read_record(wal_in, size, &rec)) {
-            fprintf(stderr, "[WAL] Record changed between recovery passes at offset %" PRId64 ".\n", pos);
+            WARNING_PRINT("[WAL] Record changed between recovery passes at offset %" PRId64 ".\n", pos);
             success = false;
             break;
         }
@@ -534,13 +523,13 @@ bool WalManager::recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t
             for (const auto &pending : pending_records) {
                 const std::vector<uint8_t> &rec_data = pending.second;
                 if (fseek64(archive_file, pending.first, SEEK_SET) != 0) {
-                    fprintf(stderr, "[WAL] Failed to seek during recovery.\n");
+                    WARNING_PRINT("[WAL] Failed to seek during recovery.\n");
                     success = false;
                     break;
                 }
                 if (!rec_data.empty() &&
                     fwrite(rec_data.data(), 1, rec_data.size(), archive_file) != rec_data.size()) {
-                    fprintf(stderr, "[WAL] Failed to write recovered data to archive.\n");
+                    WARNING_PRINT("[WAL] Failed to write recovered data to archive.\n");
                     success = false;
                     break;
                 }
@@ -565,7 +554,7 @@ bool WalManager::recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t
         if (is_operation(rec.type)) {
             WalOp op;
             if (!ops || !parse_operation(rec, &op)) {
-                fprintf(stderr, "[WAL] Operation record cannot be recovered at offset %" PRId64 ".\n", pos);
+                WARNING_PRINT("[WAL] Operation record cannot be recovered at offset %" PRId64 ".\n", pos);
                 success = false;
                 break;
             }
@@ -585,7 +574,7 @@ bool WalManager::recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t
     fclose(wal_in);
     
     if (!success) {
-        fprintf(stderr, "[WAL] Recovery failed or incomplete. WAL file preserved.\n");
+        WARNING_PRINT("[WAL] Recovery failed or incomplete. WAL file preserved.\n");
         // Reopen for append? Or leave closed?
         // Open logic usually expects WAL to be ready if we return true.
         // Return false to signal failure.
