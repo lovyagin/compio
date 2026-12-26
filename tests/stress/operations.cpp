@@ -55,23 +55,50 @@ void operations(const std::string &path, uint64_t seed) {
         std::string name;
         compio_file *file;
         uint64_t position;
+        uint64_t id;
     };
     std::vector<handle> handles;
+    std::vector<handle> orphans;
     files model, saved;
     bool transaction = false, batch = false;
     const auto close_files = [&] {
         for (auto &h : handles) REQUIRE(compio_close_file(h.file) == 0);
+        for (auto &orphan : orphans) REQUIRE(compio_close_file(orphan.file) == 0);
         handles.clear();
+        orphans.clear();
+    };
+
+    // Handles whose file is gone: closed, or kept to see that they do not reach a file created later.
+    const auto detach = [&](const auto &gone) {
+        for (size_t i = handles.size(); i-- > 0;) {
+            if (!gone(handles[i])) continue;
+            if (one_in(r, 2)) REQUIRE(compio_close_file(handles[i].file) == 0);
+            else orphans.push_back(handles[i]);
+            handles.erase(handles.begin() + static_cast<ptrdiff_t>(i));
+        }
     };
 
     for (int step = 0; step < 300; ++step) {
+        if (!orphans.empty() && one_in(r, 4)) {
+            compio_file *orphan = orphans[below(r, orphans.size())].file;
+            uint8_t data[100] = {};
+            errno = 0;
+            switch (below(r, 5)) {
+            case 0: REQUIRE(compio_write(data, sizeof(data), orphan) == 0 && errno == ENOENT); break;
+            case 1: REQUIRE(compio_insert(data, sizeof(data), orphan) == 0 && errno == ENOENT); break;
+            case 2: REQUIRE(compio_erase(sizeof(data), orphan) == 0 && errno == ENOENT); break;
+            case 3: REQUIRE(compio_read(data, sizeof(data), orphan) == 0 && errno == ENOENT); break;
+            default: REQUIRE(compio_seek(orphan, static_cast<int64_t>(below(r, 5000)), COMPIO_SEEK_SET) == 0);
+            }
+            REQUIRE(compio_get_size(orphan) == 0);
+        }
         const uint64_t action = below(r, 100);
         if (handles.empty() || action < 6) {
             const std::string name(1, static_cast<char>('a' + below(r, 6)));
             compio_file *file = compio_open_file(name.c_str(), archive);
             REQUIRE(file);
             REQUIRE(compio_get_size(file) == model[name].size());
-            handles.push_back({name, file, compio_tell(file)});
+            handles.push_back({name, file, compio_tell(file), file->hash});
             continue;
         }
         const size_t chosen = below(r, handles.size());
@@ -112,11 +139,7 @@ void operations(const std::string &path, uint64_t seed) {
             handles.erase(handles.begin() + static_cast<ptrdiff_t>(chosen));
         } else if (action < 83) {
             const std::string name = h.name;
-            for (size_t i = handles.size(); i-- > 0;) {
-                if (handles[i].name != name) continue;
-                REQUIRE(compio_close_file(handles[i].file) == 0);
-                handles.erase(handles.begin() + static_cast<ptrdiff_t>(i));
-            }
+            detach([&](const handle &open) { return open.name == name; });
             REQUIRE(compio_remove_file(archive, name.c_str()) == 0);
             model.erase(name);
         } else if (action < 86) {
@@ -140,10 +163,23 @@ void operations(const std::string &path, uint64_t seed) {
                 REQUIRE(compio_commit_transaction(archive) == 0);
                 transaction = false;
             } else {
-                close_files();
+                if (one_in(r, 2)) close_files();
                 REQUIRE(compio_abort_transaction(archive) == 0);
                 model = saved;
                 transaction = false;
+                // Handles of files the transaction removed are back, those of files it created are not.
+                for (const handle &open : handles) orphans.push_back(open);
+                handles.clear();
+                for (size_t i = orphans.size(); i-- > 0;) {
+                    const auto *entry = readonly(archive->header, compio::header)->ftable.find(orphans[i].name.c_str());
+                    if (!entry || entry->file_id != orphans[i].id) continue;
+                    orphans[i].position = compio_tell(orphans[i].file);
+                    REQUIRE(compio_get_size(orphans[i].file) == model[orphans[i].name].size());
+                    handles.push_back(orphans[i]);
+                    orphans.erase(orphans.begin() + static_cast<ptrdiff_t>(i));
+                }
+                // The next file may get the id of one that is gone.
+                for (handle &orphan : orphans) orphan.id = UINT64_MAX;
             }
         } else if (action < 95) {
             if (transaction || !config.enable_wal) continue;
