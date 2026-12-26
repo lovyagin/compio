@@ -78,6 +78,8 @@ private:
     file_parts from_index();
     file_parts from_any_tree();
     static void place(std::vector<part> &known, std::vector<part> &loose, std::optional<uint64_t> file_size);
+    bool settle(storage_block &b, std::vector<uint8_t> &plain) const;
+    void check_blocks();
     bool codecs_known(const file_parts &files) const;
     fs::path create(const fs::path &out_dir, uint64_t id, file_ptr &out);
     bool write(const std::vector<part> &parts, FILE *out) const;
@@ -90,6 +92,7 @@ private:
     compressor_set compressors_;
     std::map<uint64_t, found_block> blocks_;
     std::map<uint64_t, index_node> nodes_;
+    uint64_t largest_block_ = 0; // that the index names
     std::map<uint64_t, std::string> names_;
     std::map<uint64_t, uint64_t> sizes_; // of files, empty if the current files table is lost
     std::set<std::string> used_names_;
@@ -137,16 +140,115 @@ void salvage::scan() {
         if (signature == index_node::signature) {
             index_node node(static_cast<int>(degree_));
             node.quiet = true;
-            if (node.read_from(file_, at)) nodes_.emplace(at, std::move(node));
+            if (node.read_from(file_, at)) {
+                // Nothing inside of a node is a block, though its bytes can look like one.
+                const uint64_t used = INDEX_NODE_METASIZE + node.num_keys * (sizeof(tree_key) + sizeof(tree_val)) +
+                                      (node.is_leaf ? 0 : (node.num_keys + uint64_t{1}) * 2 * sizeof(uint64_t));
+                nodes_.emplace(at, std::move(node));
+                at += used - 1;
+            }
         } else if (signature == storage_block::signature || signature == storage_block::signature_crc32c) {
             storage_block b;
-            b.quiet = true;
+            b.quiet = b.any_meta = true;
             if (b.read_from(file_, at)) {
                 const uint64_t stored_size = STORAGE_BLOCK_METASIZE + b.size;
                 blocks_.emplace(at, found_block{b.src_key, b.original_size, stored_size, b.codec});
                 // Its data may be an archive itself, whose blocks must not be mistaken for ones of this archive.
                 at += stored_size - 1;
             }
+        }
+    }
+}
+
+// The checksum of a block does not cover its codec and its unpacked size. Finds the ones that give the
+// data the block was made of, sets them and leaves the data in plain.
+bool salvage::settle(storage_block &b, std::vector<uint8_t> &plain) const {
+    static thread_local std::vector<uint8_t> packed; // still rearranged, if the codec says so
+    const auto decompress = [&](uint32_t type, uint64_t room) {
+        const compio_compressor *compressor = room == 0 || room > storage_block::max_size ? nullptr : compressors_.find(type);
+        if (!compressor) return false;
+        packed.resize(static_cast<size_t>(room));
+        uint64_t size = room;
+        if (compressor->decompress(compressor, packed.data(), &size, b.data.get(), b.size) != 0 || size == 0 || size > room) return false;
+        packed.resize(static_cast<size_t>(size));
+        return true;
+    };
+    const auto restore = [&](unsigned width) {
+        plain.resize(packed.size());
+        byte_shuffle::undo(packed.data(), packed.size(), width, plain.data());
+    };
+    const auto matches = [&](uint32_t type, unsigned width) {
+        if (width != 0) restore(width);
+        const std::vector<uint8_t> &data = width != 0 ? plain : packed;
+        if (storage_block::compute_data_checksum(b.checksum_type, data.data(), data.size()) != b.data_checksum) return false;
+        b.codec = storage_block::make_codec(type, width);
+        b.original_size = data.size();
+        if (width == 0) plain.swap(packed);
+        return true;
+    };
+    const uint32_t type = storage_block::compression_type(b.codec);
+    const unsigned width = storage_block::shuffle_width(b.codec);
+    const bool known = compressors_.knows(b.codec);
+    if (known && decompress(type, b.original_size) && matches(type, width)) return true;
+    // A stored block has no checksum of unpacked data.
+    if (b.data_checksum == 0 && (b.codec == storage_block::codec_stored || b.original_size == b.size)) {
+        plain.assign(b.data.get(), b.data.get() + b.size);
+        b.codec = storage_block::codec_stored;
+        b.original_size = b.size;
+        return true;
+    }
+    for (const uint64_t room : {std::max<uint64_t>(largest_block_, 1 << 16), uint64_t{1} << 22}) {
+        for (const uint32_t other : {COMPIO_COMPRESS_DUMMY, COMPIO_COMPRESS_ZLIB, COMPIO_COMPRESS_LZ4, COMPIO_COMPRESS_ZSTD,
+                                     COMPIO_COMPRESS_BROTLI}) {
+            if (!decompress(other, room)) continue;
+            if (matches(other, 0)) return true;
+            if (other == COMPIO_COMPRESS_DUMMY) continue; // nothing to gain from rearranging
+            for (unsigned w = byte_shuffle::min_width; w <= byte_shuffle::max_width; ++w) {
+                if (matches(other, w)) return true;
+            }
+        }
+    }
+    // The checksum of the packed bytes is right, so if they give as much as the block says they should,
+    // only the checksum of the data is damaged.
+    if (!known || !decompress(type, b.original_size) || packed.size() != b.original_size) return false;
+    if (width != 0) restore(width);
+    else plain.swap(packed);
+    return true;
+}
+
+// Corrects the blocks that the index contradicts, or does not know, before they are put in order.
+void salvage::check_blocks() {
+    std::map<uint64_t, std::set<uint64_t>> named; // sizes by address
+    for (const auto &[addr, node] : nodes_) {
+        for (const tree_val &val : node.values) {
+            named[val.addr].insert(val.size);
+            if (blocks_.count(val.addr) != 0) largest_block_ = std::max(largest_block_, val.size);
+        }
+    }
+    std::vector<uint8_t> plain;
+    for (auto it = blocks_.begin(); it != blocks_.end();) {
+        found_block &block = it->second;
+        const auto sizes = named.find(it->first);
+        const bool known = block.codec == storage_block::codec_stored || compressors_.knows(block.codec);
+        const bool agreed = sizes != named.end() && sizes->second.count(block.size) != 0;
+        const bool consistent = block.codec == storage_block::codec_stored
+                                    ? block.size == block.stored_size - STORAGE_BLOCK_METASIZE
+                                    : known && agreed;
+        storage_block b;
+        b.quiet = b.any_meta = true;
+        if (consistent || !b.read_from(file_, it->first)) {
+            ++it;
+        } else if (settle(b, plain)) {
+            block.codec = b.codec;
+            block.size = b.original_size;
+            ++it;
+        } else if (!known) {
+            ++it; // of an external compressor
+        } else if (sizes != named.end()) {
+            block.size = *sizes->second.rbegin(); // lost, but it leaves a hole of the right size
+            ++it;
+        } else {
+            it = blocks_.erase(it); // its size would only misplace what follows
         }
     }
 }
@@ -354,15 +456,17 @@ fs::path salvage::create(const fs::path &out_dir, uint64_t id, file_ptr &out) {
 }
 
 bool salvage::write(const std::vector<part> &parts, FILE *out) const {
+    std::vector<uint8_t> unpacked;
     for (const part &p : parts) {
         storage_block b;
+        b.any_meta = true;
         if (!b.read_from(file_, p.addr)) continue;
         const uint8_t *data = b.data.get();
-        std::vector<uint8_t> unpacked;
+        const found_block &checked = blocks_.at(p.addr);
+        b.codec = checked.codec;
+        b.original_size = checked.size;
         if (b.is_compressed()) {
-            unpacked.resize(b.original_size);
-            if (!compressors_.decode(b, unpacked.data()) ||
-                storage_block::compute_data_checksum(b.checksum_type, unpacked.data(), b.original_size) != b.data_checksum) {
+            if (!settle(b, unpacked) || unpacked.size() != p.size) {
                 WARNING_PRINT("warning: decompression failed for block at %" PRIu64 "\n", p.addr);
                 continue;
             }
@@ -389,6 +493,7 @@ int salvage::run(const fs::path &out_dir) {
     read_header();
     scan();
     drop_free_space();
+    check_blocks();
     file_parts files = has_header_ ? from_index() : from_any_tree();
     if (!codecs_known(files)) return COMPIO_ERROR;
 
@@ -410,8 +515,17 @@ int salvage::run(const fs::path &out_dir) {
             errno = error;
             return COMPIO_ERROR;
         }
-        const bool written = write(parts, out.get());
+        errno = 0;
+        const bool written = write(parts, out.get()) && fflush(out.get()) == 0;
         const int error = errno;
+        // A sparse file may be larger than this file system can hold; the others still fit.
+        if (!written && (error == EFBIG || error == EINVAL)) {
+            WARNING_PRINT("error: %s is too large for the file system\n", path.string().c_str());
+            out.reset();
+            std::error_code ignored;
+            fs::remove(path, ignored);
+            continue;
+        }
         if (fclose(out.release()) != 0 || !written) {
             if (!written) errno = error;
             WARNING_PRINT("error: failed to write %s (errno=%d)\n", path.string().c_str(), errno);

@@ -940,7 +940,8 @@ int compio_abort_transaction(compio_archive *archive);
  *
  * @param[in] path Path to the archive; it is not changed
  * @param[in] output_dir Directory for the recovered files, created if it does not exist
- * @return Number of recovered files (>= 0); a file whose blocks are lost in part counts
+ * @return Number of recovered files (>= 0); a file whose blocks are lost in part counts, one that is
+ *         too large for the file system is left out
  * @retval COMPIO_ERROR (-1) on fatal error: the archive cannot be read or uses an external
  *         compressor, or a file cannot be written (errno = ENOSPC on a full disk)
  *
