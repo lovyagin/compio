@@ -8,7 +8,20 @@ if (NOT DEFINED CMAKE_TOOLCHAIN_FILE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vcp
         CACHE STRING "CMake toolchain file")
 endif()
 
-project(compio LANGUAGES C CXX)
+project(compio VERSION 1.0.0 LANGUAGES C CXX)
+
+# Inside another project only the library is built unless asked otherwise.
+if (CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(COMPIO_TOP_LEVEL ON)
+else()
+    set(COMPIO_TOP_LEVEL OFF)
+endif()
+
+option(COMPIO_BUILD_TESTS      "compio: build the tests"                          ${COMPIO_TOP_LEVEL})
+option(COMPIO_BUILD_BENCHMARKS "compio: build the benchmarks"                     ${COMPIO_TOP_LEVEL})
+option(COMPIO_BUILD_EXAMPLES   "compio: build the examples"                       ${COMPIO_TOP_LEVEL})
+option(COMPIO_BUILD_TOOLS      "compio: build compio_unpack and compio_repair"    ${COMPIO_TOP_LEVEL})
+option(COMPIO_INSTALL          "compio: add the library to the install target"    ${COMPIO_TOP_LEVEL})
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -20,7 +33,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # --- Preconfiguration
 
 # build Release by default
-if (NOT MSVC AND NOT CMAKE_BUILD_TYPE)
+if (COMPIO_TOP_LEVEL AND NOT MSVC AND NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
     set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS "Debug" "Release" "MinSizeRel" "RelWithDebInfo")
 endif()
@@ -119,17 +132,17 @@ add_library(compio STATIC
     src/wal.cpp
 )
 
-set_target_properties(compio PROPERTIES PUBLIC_HEADER compio.h)
+add_library(compio::compio ALIAS compio)
 
-target_include_directories(compio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_include_directories(compio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_include_directories(compio PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+set_target_properties(compio PROPERTIES PUBLIC_HEADER "compio.h;compio.hpp")
 
 include(GNUInstallDirs)
-install(TARGETS compio
-    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-    PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-)
+# The headers in include/ are internal: the tests see them, an installed library does not have them.
+target_include_directories(compio PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_include_directories(compio PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 target_compile_definitions(compio PRIVATE
     $<$<BOOL:${COMPIO_DEBUG_PRINT}>:COMPIO_DEBUG_PRINT=1>
@@ -142,6 +155,10 @@ target_compile_definitions(compio PRIVATE
 
 # --- Dependencies
 
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+target_link_libraries(compio PRIVATE Threads::Threads)
+
 find_package(ZLIB REQUIRED)
 target_link_libraries(compio PRIVATE ZLIB::ZLIB)
 
@@ -152,7 +169,9 @@ find_package(zstd CONFIG REQUIRED)
 target_link_libraries(compio PRIVATE $<IF:$<TARGET_EXISTS:zstd::libzstd_shared>,zstd::libzstd_shared,zstd::libzstd_static>)
 
 find_package(unofficial-brotli CONFIG QUIET)
+set(COMPIO_BROTLI_PACKAGE brotli)
 if(unofficial-brotli_FOUND)
+    set(COMPIO_BROTLI_PACKAGE unofficial-brotli)
     target_link_libraries(compio PRIVATE 
         unofficial::brotli::brotlienc 
         unofficial::brotli::brotlidec 
@@ -169,9 +188,38 @@ endif()
 
 # --- Subdirectories
 
-enable_testing()
+if (COMPIO_BUILD_TOOLS)
+    add_subdirectory(util)
+endif()
+if (COMPIO_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
+if (COMPIO_BUILD_BENCHMARKS)
+    add_subdirectory(benchmarks)
+endif()
+if (COMPIO_BUILD_EXAMPLES)
+    add_subdirectory(examples)
+endif()
 
-add_subdirectory(tests)
-add_subdirectory(benchmarks)
-add_subdirectory(examples)
-add_subdirectory(util)
+# --- Installation
+
+if (COMPIO_INSTALL)
+    include(CMakePackageConfigHelpers)
+    set(COMPIO_CMAKE_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/compio)
+
+    install(TARGETS compio EXPORT compio-targets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    if (COMPIO_BUILD_TOOLS)
+        install(TARGETS compio_unpack compio_repair RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
+    install(EXPORT compio-targets NAMESPACE compio:: DESTINATION ${COMPIO_CMAKE_DIR})
+
+    configure_package_config_file(cmake/compio-config.cmake.in
+        ${CMAKE_CURRENT_BINARY_DIR}/compio-config.cmake INSTALL_DESTINATION ${COMPIO_CMAKE_DIR})
+    write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/compio-config-version.cmake
+        COMPATIBILITY SameMajorVersion)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/compio-config.cmake ${CMAKE_CURRENT_BINARY_DIR}/compio-config-version.cmake
+        DESTINATION ${COMPIO_CMAKE_DIR})
+endif()
