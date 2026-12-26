@@ -136,7 +136,7 @@ def dump(path):
               f'flags=({h["compat"]:#x},{h["ro_compat"]:#x},{h["incompat"]:#x})')
     valid = [s for s in slots if s['valid']]
     if not valid:
-        sys.exit(f'{path}: no valid header slot')
+        raise AssertionError('no valid header slot')
     h = max(valid, key=lambda s: s['sequence_id'])
     print(f' active header: seq={h["sequence_id"]}')
 
@@ -166,9 +166,11 @@ def dump(path):
         blk = read_block(buf, addr)
         width = blk['codec'] >> 8 if blk['codec'] < CODEC_CUSTOM else 0
         assert not width or h['incompat'] & SHUFFLED_BLOCKS, 'shuffled block without the flag'
-        assert blk['original'] == original, (blk, original)
-        assert blk['key'] == (file_id, pos) or h['incompat'] & SHARED_BLOCKS, (blk, file_id, pos)
-        assert blk['codec'] != 0 or blk['size'] == blk['original'], blk
+        assert blk['original'] == original, f'block at {addr} has another size than its index entry'
+        # The position in a block is the one it was written at: insertions and removals in front of
+        # it change only the index.
+        assert blk['key'][0] == file_id or h['incompat'] & SHARED_BLOCKS, f'block at {addr} belongs to another file'
+        assert blk['codec'] != 0 or blk['size'] == blk['original'], f'stored block at {addr} has two sizes'
         owners[addr] = owners.get(addr, 0) + 1
         if owners[addr] > 1:
             assert h['incompat'] & SHARED_BLOCKS, f'block at {addr} has several owners without the flag'
@@ -204,5 +206,11 @@ def dump(path):
 if __name__ == '__main__':
     if len(sys.argv) < 2:
         sys.exit(__doc__)
+    damaged = False
     for archive_path in sys.argv[1:]:
-        dump(archive_path)
+        try:
+            dump(archive_path)
+        except (AssertionError, struct.error, zlib.error) as error:
+            damaged = True
+            print(f'{archive_path}: damaged: {error}', file=sys.stderr)
+    sys.exit(damaged)

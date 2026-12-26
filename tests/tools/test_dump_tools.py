@@ -34,6 +34,13 @@ def main(sample, tools):
             entries, blocks = (int(part.split('=')[1]) for part in summary.split()[:2])
             check(entries > 60 and (blocks < entries) == bool(features), 'shared blocks', layout)
 
+            with open(path, 'r+b') as archive:
+                archive.truncate(os.path.getsize(path) // 2)
+            cut = subprocess.run([sys.executable, os.path.join(tools, 'dump_archive.py'), path],
+                                 capture_output=True, text=True)
+            check(cut.returncode == 1 and 'damaged: ' in cut.stderr and 'Traceback' not in cut.stderr,
+                  'half of an archive', cut.stdout + cut.stderr)
+
             journal = run(sys.executable, os.path.join(tools, 'dump_wal.py'), path + '.wal')
             check('checksum mismatches=0' in journal, 'journal checksums', journal)
             check(f'parsed {os.path.getsize(path + ".wal")} bytes' in journal, 'journal length', journal)
