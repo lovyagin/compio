@@ -16,6 +16,7 @@ add_executable(compio_gtest
     src/test_object_reads.cpp
     src/test_compression_type.cpp
     src/test_compressor.cpp
+    src/test_damaged_archive.cpp
     src/test_data_integrity.cpp
     src/test_deduplication.cpp
     src/test_defragmentation.cpp

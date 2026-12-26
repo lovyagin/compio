@@ -262,7 +262,9 @@ static bool remove_failed_header(compio_archive *archive) {
 // The free list cannot be read. It only speeds up allocation, so the archive stays usable: the list
 // is derived from the index, or else everything new is appended.
 static void restore_free_space(compio_archive *archive) {
-    WARNING_PRINT("warning: allocator state unreadable; reconstructing the free list\n");
+    if (readonly(archive->header, header)->allocator_state_size != 0) {
+        WARNING_PRINT("warning: allocator state unreadable; reconstructing the free list\n");
+    }
     archive->header->allocator_state_offset = 0;
     archive->header->allocator_state_size = 0;
     if (archive->is_readonly() || archive->allocator->rebuild_from_index()) return;
@@ -419,6 +421,22 @@ static bool validate_config(const compio_config *c, bool allow_zeros = false) {
                       COMPIO_MAX_FILES_LIMIT);
         return false;
     }
+    return true;
+}
+
+// Gives a new archive a header without a sync. It refers to nothing, not even to the root node, so
+// whatever part of the file a power cut keeps, a header that is there describes an empty archive.
+static bool write_first_header(compio_archive *archive) {
+    compio::header first(*readonly(archive->header, header));
+    first.index_root = 0;
+    first.file_size = first.reserved_size();
+    ++first.sequence_id;
+    const int slot = 1 - archive->current_header_slot;
+    if (!first.write_checked(archive->file, slot == 0 ? 0 : first.disk_size()) || fflush(archive->file) != 0) return false;
+    archive->header->sequence_id = first.sequence_id;
+    archive->current_header_slot = slot;
+    archive->published_file_size = first.file_size;
+    archive->wal->set_epoch(first.sequence_id);
     return true;
 }
 
@@ -638,9 +656,9 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
         // Validate that file is large enough to contain a complete header
         fseek64(file, 0, SEEK_END);
         int64_t actual_size = ftell64(file);
-        if (actual_size < static_cast<int64_t>(sizeof(compio::header))) {
+        if (actual_size < static_cast<int64_t>(compio::header::slot_bytes)) {
             WARNING_PRINT("warning: archive file truncated (size=%lld, need>=%" PRIu64 ")\n",
-                          (long long)actual_size, (uint64_t)sizeof(compio::header));
+                          (long long)actual_size, static_cast<uint64_t>(compio::header::slot_bytes));
             errno = EINVAL;
             goto no_allocator;
         }
@@ -778,13 +796,13 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
         }
     }
 
-    // A new archive has no header on disk yet, so a kill before its first flush leaves
-    // nothing to open. ALWAYS promises every committed operation: publish the empty header
-    // now, so the journal of every later operation has one to extend. The other modes keep
-    // the cheaper creation and gain the header with the first flush or close.
-    publish_at_creation =
-        is_new_file && !archive->is_readonly() && archive->wal && local_config.wal_sync_mode == COMPIO_WAL_SYNC_ALWAYS;
-    if (publish_at_creation && !flush_impl(archive)) {
+    // Without a header on disk a kill before the first flush would leave nothing the journal
+    // can extend. ALWAYS syncs it; NORMAL promises nothing after a power cut and only writes it.
+    publish_at_creation = is_new_file && !archive->is_readonly() && archive->wal &&
+                          local_config.wal_sync_mode == COMPIO_WAL_SYNC_ALWAYS;
+    if ((publish_at_creation && !flush_impl(archive)) ||
+        (is_new_file && !archive->is_readonly() && archive->wal &&
+         local_config.wal_sync_mode == COMPIO_WAL_SYNC_NORMAL && !write_first_header(archive))) {
         WARNING_PRINT("warning: failed to publish the header of a new archive\n");
         if (errno == 0) errno = EIO;
         archive->header.unmodify();

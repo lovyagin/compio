@@ -378,7 +378,7 @@ bool salvage::write(const std::vector<part> &parts, FILE *out) const {
 int salvage::run(const fs::path &out_dir) {
     if (fseek64(file_, 0, SEEK_END) != 0) return COMPIO_ERROR;
     const int64_t end = ftell64(file_);
-    if (end < static_cast<int64_t>(sizeof(header))) {
+    if (end < static_cast<int64_t>(header::slot_bytes)) {
         WARNING_PRINT("error: file too small to contain header\n");
         return COMPIO_ERROR;
     }

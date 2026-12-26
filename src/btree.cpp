@@ -144,6 +144,7 @@ btree::btree(uint64_t degree, bool is_readonly, smart_infile_object<header> arch
 
     shared_node root = create_node();
     archive_header->index_root = root.addr();
+    if (is_readonly) root.unmodify(); // exists in memory only
 }
 
 bool btree::needs_copy(uint64_t addr) {
