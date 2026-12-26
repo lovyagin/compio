@@ -141,3 +141,106 @@ TEST_F(DamagedArchiveTest, NewArchiveKilledAtOnceIsEmpty) {
     EXPECT_EQ(contents(archive).size(), 8u);
     compio_close_archive(archive);
 }
+
+// The previous header refers to space that later changes were free to reuse.
+TEST_F(DamagedArchiveTest, JournalOfADamagedHeaderIsNotIgnored) {
+    config.wal_sync_mode = COMPIO_WAL_SYNC_ALWAYS;
+    compio_archive *archive = compio_open_archive(path.c_str(), "w", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("a", archive);
+    ASSERT_NE(file, nullptr);
+    const bytes data = pattern(3000);
+    ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
+    ASSERT_EQ(compio_flush(archive), 0);
+    ASSERT_EQ(compio_write("more", 4, file), 4u);
+    kill();
+    const size_t slot = archive->current_header_slot == 0 ? 0 : readonly(archive->header, compio::header)->disk_size();
+    compio_close_file(file);
+    compio_close_archive(archive);
+
+    bytes archive_bytes = load(killed);
+    archive_bytes[slot + 100] ^= 0xFF;
+    save(killed, archive_bytes);
+    const bytes journal = load(killed + ".wal");
+    ASSERT_FALSE(journal.empty());
+    errno = 0;
+    EXPECT_EQ(compio_open_archive(killed.c_str(), "r+", &config), nullptr);
+    EXPECT_EQ(errno, EIO);
+    EXPECT_TRUE(load(killed) == archive_bytes);
+    EXPECT_TRUE(load(killed + ".wal") == journal);
+}
+
+// A copy of a node has a valid checksum wherever it is, and may lead back to a node above it. One whose
+// keys fit cannot be told from the right one, but nothing may crash or loop.
+TEST_F(DamagedArchiveTest, IndexNodeInThePlaceOfAnotherDoesNotLoop) {
+    const bytes data = pattern(20000);
+    create(data);
+    compio_archive *archive = compio_open_archive(path.c_str(), "r", &config);
+    ASSERT_NE(archive, nullptr);
+    uint64_t node_size = 0;
+    const auto nodes = archive->index->collect_node_addresses(node_size);
+    ASSERT_TRUE(nodes);
+    const uint64_t root = readonly(archive->header, compio::header)->index_root;
+    compio_close_archive(archive);
+    ASSERT_GT(nodes->size(), 5u);
+    const bytes whole = load(path);
+    int tried = 0, noticed = 0;
+
+    for (const uint64_t from : {root, (*nodes)[0], nodes->back()}) {
+        for (const uint64_t to : *nodes) {
+            if (to == from) continue;
+            bytes damaged = whole;
+            const size_t size = static_cast<size_t>(std::min<uint64_t>(node_size, whole.size() - std::max(from, to)));
+            std::copy_n(whole.begin() + static_cast<ptrdiff_t>(from), size, damaged.begin() + static_cast<ptrdiff_t>(to));
+            save(killed, damaged);
+            archive = compio_open_archive(killed.c_str(), "r+", &config);
+            if (!archive) continue;
+            compio_file *file = compio_open_file("a", archive);
+            ASSERT_NE(file, nullptr);
+            bytes back(data.size());
+            const uint64_t got = compio_read(back.data(), back.size(), file);
+            ++tried;
+            noticed += got < data.size();
+#ifdef NDEBUG // a debug build stops at an index that is out of order
+            for (uint64_t at = 0; at < data.size(); at += 1500) {
+                compio_seek(file, static_cast<int64_t>(at), COMPIO_SEEK_SET);
+                compio_insert("inserted", 8, file);
+                compio_erase(300, file);
+            }
+#endif
+            compio_close_file(file);
+            compio_close_archive(archive);
+        }
+    }
+    EXPECT_GT(noticed, tried / 2);
+}
+
+// A block shorter than the index says must not make the read loop forever.
+TEST_F(DamagedArchiveTest, BlockInThePlaceOfALongerOneIsNoticed) {
+    const bytes data = pattern(256 * 6 + 70);
+    create(data);
+    compio_archive *archive = compio_open_archive(path.c_str(), "r", &config);
+    ASSERT_NE(archive, nullptr);
+    const auto blocks = archive->index->get_range({0, 0}, {UINT64_MAX, UINT64_MAX});
+    ASSERT_TRUE(blocks);
+    compio_close_archive(archive);
+    const auto by_size = [](const auto &a, const auto &b) { return a.second.size < b.second.size; };
+    const auto shortest = std::min_element(blocks->begin(), blocks->end(), by_size)->second;
+    const auto longest = std::max_element(blocks->begin(), blocks->end(), by_size)->second;
+    ASSERT_LT(shortest.size, longest.size);
+
+    bytes damaged = load(path);
+    const size_t copied = static_cast<size_t>(std::min<uint64_t>(shortest.size + 64, damaged.size() - std::max(shortest.addr, longest.addr)));
+    std::copy_n(damaged.begin() + static_cast<ptrdiff_t>(shortest.addr), copied, damaged.begin() + static_cast<ptrdiff_t>(longest.addr));
+    save(killed, damaged);
+    archive = compio_open_archive(killed.c_str(), "r", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("a", archive);
+    ASSERT_NE(file, nullptr);
+    bytes back(data.size());
+    errno = 0;
+    EXPECT_LT(compio_read(back.data(), back.size(), file), data.size());
+    EXPECT_EQ(errno, EIO);
+    compio_close_file(file);
+    compio_close_archive(archive);
+}

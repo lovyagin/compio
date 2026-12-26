@@ -2595,6 +2595,11 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) try {
 
                 const uint64_t block_start = key.pos;
                 const uint64_t block_end = key.pos + b->size();
+                if (file->cursor < block_start || file->cursor >= block_end) {
+                    WARNING_PRINT("warning: the block at addr=%" PRIu64 " is not the one the index describes\n", b->addr());
+                    errno = EIO;
+                    break;
+                }
                 const uint64_t copy_end = std::min(read_end, block_end); // Clamped by read_end
                 
                 // We always copy starting from current cursor
@@ -2738,6 +2743,11 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) try {
 
         const uint64_t block_start = key.pos;
         const uint64_t block_end = key.pos + b->size();
+        if (file->cursor < block_start || file->cursor >= block_end) {
+            WARNING_PRINT("warning: the block at addr=%" PRIu64 " is not the one the index describes\n", b->addr());
+            errno = EIO;
+            break;
+        }
         const uint64_t copy_end = std::min(read_end, block_end); // Clamped by read_end
         
         // We always copy starting from current cursor
