@@ -1,4 +1,4 @@
-// Writes the archives that test_dump_tools.py reads: sample_archive <path> <compression type> <0|1: all block features>
+// Writes the archives that the scripts beside it read: sample_archive <path> <compression type> <0|1: all block features>
 // The process ends without closing the archive, so a journal is left beside it.
 #include <unistd.h>
 

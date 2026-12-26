@@ -22,6 +22,10 @@ int main(int argc, char **argv) {
 
     compio_config config;
     compio_build_default_config(&config);
+    // Take the parameters of the archive, whatever it was written with.
+    config.allow_compressor_change = true;
+    config.block_size = 0;
+    config.b_tree_degree = 0;
 
     compio_archive *archive = compio_open_archive(argv[1], "r", &config);
     if (!archive) {

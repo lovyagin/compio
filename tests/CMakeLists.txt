@@ -94,6 +94,9 @@ if (UNIX)
         add_test(NAME dump_tools
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_dump_tools.py
                     $<TARGET_FILE:sample_archive> ${CMAKE_SOURCE_DIR}/tools)
+        add_test(NAME utilities
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_utilities.py
+                    $<TARGET_FILE:sample_archive> $<TARGET_FILE:compio_unpack> $<TARGET_FILE:compio_repair>)
     endif()
 
     add_executable(mixed_kill crash/mixed_kill.cpp)
