@@ -88,6 +88,12 @@ if (UNIX)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/crash/test_crash_consistency.py
                     $<TARGET_FILE:crash_consistency>)
         set_tests_properties(crash_consistency_harness PROPERTIES TIMEOUT 120)
+
+        add_executable(sample_archive tools/sample_archive.cpp)
+        target_link_libraries(sample_archive PRIVATE compio)
+        add_test(NAME dump_tools
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_dump_tools.py
+                    $<TARGET_FILE:sample_archive> ${CMAKE_SOURCE_DIR}/tools)
     endif()
 
     add_executable(mixed_kill crash/mixed_kill.cpp)
