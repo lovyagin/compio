@@ -160,6 +160,9 @@ public:
      */
     size_t free_region_count() const;
 
+    /** @brief Whether the byte at this offset is free */
+    bool is_free(uint64_t offset) const;
+
     /**
      * @brief Serialize manager state to buffer
      * @param buffer Vector to store serialized data
