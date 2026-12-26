@@ -716,10 +716,7 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
 
         // 2. Block Size
         if (c->block_size == 0) {
-             // Auto-detect
-             // We cast away constness because compio_archive stores a local copy of config,
-             // and we need to update that copy to reflect the file's reality.
-             const_cast<compio_config&>(archive->config).block_size = hdr.block_size;
+             archive->config.block_size = static_cast<int>(hdr.block_size);
         } else if (hdr.block_size != static_cast<uint32_t>(c->block_size)) {
             errno = EINVAL;
             WARNING_PRINT("warning: block_size mismatch while opening archive (file=%u, config=%d)\n",
@@ -729,16 +726,25 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
 
         // 3. B-Tree Degree
         if (c->b_tree_degree == 0) {
-             // Auto-detect: adopt the degree from the file and update both the archive
-             // config and the local config pointer used later in this function.
-             const_cast<compio_config&>(archive->config).b_tree_degree = hdr.b_tree_degree;
-             const_cast<compio_config*>(c)->b_tree_degree = static_cast<int>(hdr.b_tree_degree);
+             archive->config.b_tree_degree = static_cast<int>(hdr.b_tree_degree);
         } else if (hdr.b_tree_degree != static_cast<uint32_t>(c->b_tree_degree)) {
             errno = EINVAL;
             WARNING_PRINT("warning: b_tree_degree mismatch while opening archive (file=%u, config=%d)\n",
                           hdr.b_tree_degree, c->b_tree_degree);
             goto no_allocator;
         }
+
+        // The limits are not stored, and the caller may not know the block size they have to fit.
+        compio_config &own = archive->config;
+        if (own.block_size <= 0 || own.b_tree_degree <= 0) {
+            errno = EINVAL;
+            WARNING_PRINT("warning: the header holds block_size=%u and b_tree_degree=%u\n", hdr.block_size,
+                          hdr.b_tree_degree);
+            goto no_allocator;
+        }
+        own.block_size__minimum = std::min(own.block_size__minimum, own.block_size);
+        own.block_size__maximum = std::max(own.block_size__maximum,
+                                           2 * std::min(own.block_size, static_cast<int>(storage_block::max_size / 2)));
     }
 
     archive->stored_table_crc = files_table_crc(*readonly(archive->header, header));
@@ -767,7 +773,7 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
                               !(mode_b & mode_bit::plus) &&
                               !(mode_b & mode_bit::w) &&
                               !(mode_b & mode_bit::a);
-    archive->index = new btree(c->b_tree_degree, btree_readonly, archive->header,
+    archive->index = new btree(archive->config.b_tree_degree, btree_readonly, archive->header,
                                archive->allocator, file, c->cache_size__nodes, &archive->io_mutex);
     }
     if (!archive->index) {

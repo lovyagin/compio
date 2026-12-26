@@ -1,4 +1,8 @@
 #include <gtest/gtest.h>
+
+#include <string>
+#include <tuple>
+
 #include "compio.h"
 #include "compio/file.hpp" // for header details (optional)
 #include "compio/compio_file.hpp"
@@ -116,4 +120,76 @@ TEST_F(HeaderValidationTest, SmartOpenAutoDetect) {
     EXPECT_EQ(archive->config.b_tree_degree, 8);
     
     if (archive) compio_close_archive(archive);
+}
+
+// One configuration used to take over the degree of the first archive it opened.
+TEST_F(HeaderValidationTest, OpeningLeavesTheConfigurationAlone) {
+    const std::string other = tmp_name();
+    compio_config config;
+    compio_build_default_config(&config);
+    for (const auto &[name, degree, block_size] : {std::tuple{filename, 5, 4096}, {other, 40, 8192}}) {
+        config.b_tree_degree = degree;
+        config.block_size = block_size;
+        compio_archive *archive = compio_open_archive(name.c_str(), "w", &config);
+        ASSERT_NE(archive, nullptr);
+        ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    }
+    config.b_tree_degree = 0;
+    config.block_size = 0;
+    for (const std::string &name : {filename, other, filename}) {
+        compio_archive *archive = compio_open_archive(name.c_str(), "r+", &config);
+        ASSERT_NE(archive, nullptr) << name;
+        EXPECT_EQ(config.b_tree_degree, 0);
+        EXPECT_EQ(config.block_size, 0);
+        ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    }
+}
+
+// Whoever lets the block size be found from the archive cannot set limits that fit it.
+TEST_F(HeaderValidationTest, BlockLimitsFollowTheArchive) {
+    for (const int block_size : {64, 1 << 18, 1 << 20}) {
+        for (const bool deduplicate : {false, true}) {
+            SCOPED_TRACE(std::to_string(block_size) + (deduplicate ? " deduplicated" : ""));
+            compio_config config;
+            compio_build_default_config(&config);
+            config.block_size = block_size;
+            config.block_size__minimum = 16;
+            config.block_size__maximum = 4 * block_size;
+            compio_archive *archive = compio_open_archive(filename.c_str(), "w", &config);
+            ASSERT_NE(archive, nullptr);
+            ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+
+            compio_build_default_config(&config);
+            config.block_size = 0;
+            config.deduplicate = deduplicate;
+            archive = compio_open_archive(filename.c_str(), "r+", &config);
+            ASSERT_NE(archive, nullptr);
+            EXPECT_LE(archive->config.block_size__minimum, block_size);
+            EXPECT_GE(archive->config.block_size__maximum, 2 * block_size);
+            compio_file *file = compio_open_file("data", archive);
+            ASSERT_NE(file, nullptr);
+            std::string expected(3 * block_size + 7, '\0');
+            for (size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<char>(i * i >> 7);
+            ASSERT_EQ(compio_write(expected.data(), expected.size(), file), expected.size());
+            const std::string inserted(block_size / 2, 'i');
+            ASSERT_EQ(compio_seek(file, block_size / 3, COMPIO_SEEK_SET), 0);
+            ASSERT_EQ(compio_insert(inserted.data(), inserted.size(), file), inserted.size());
+            expected.insert(block_size / 3, inserted);
+            ASSERT_EQ(compio_erase(block_size, file), static_cast<uint64_t>(block_size));
+            expected.erase(block_size / 3 + inserted.size(), block_size);
+            compio_close_file(file);
+            ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+
+            archive = compio_open_archive(filename.c_str(), "r", &config);
+            ASSERT_NE(archive, nullptr);
+            file = compio_open_file("data", archive);
+            ASSERT_NE(file, nullptr);
+            std::string back(expected.size(), '\0');
+            EXPECT_EQ(compio_get_size(file), expected.size());
+            EXPECT_EQ(compio_read(back.data(), back.size(), file), back.size());
+            EXPECT_TRUE(back == expected);
+            compio_close_file(file);
+            compio_close_archive(archive);
+        }
+    }
 }

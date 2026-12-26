@@ -91,6 +91,7 @@ void compio_build_dummy_compressor(compio_compressor *result) {
     result->decompress = dummy_decompress;
     result->get_bufsize = dummy_get_bufsize;
     result->compression_type = COMPIO_COMPRESS_DUMMY;
+    result->level = 0;
 }
 
 int zlib_compress(const struct compio_compressor* comp, void *dst, uint64_t *dst_size, const void *src, uint64_t src_size) {
