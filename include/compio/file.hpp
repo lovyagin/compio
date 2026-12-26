@@ -262,6 +262,7 @@ struct storage_block : public infile_object {
 
     compio_checksum_type checksum_type; /**< Algorithm used for checksums */
     bool quiet = false; /**< Say nothing about bytes that are not a block, as in index_node */
+    bool any_meta = false;           /**< Accept an original size that cannot be right, for compio_repair to find it */
 
     /** @brief Owning B-tree key, kept in the block so that the index can be rebuilt from blocks alone */
     tree_key src_key{};

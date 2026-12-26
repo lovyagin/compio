@@ -1,4 +1,5 @@
 #include "compio/file.hpp"
+#include "compio/byte_shuffle.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
@@ -581,8 +582,11 @@ bool storage_block::read_meta(const uint8_t *meta_buffer, uint64_t addr) {
     }
 
     original_size = read_u64();
-    // No checksum covers this field. A stored block has only one size.
-    if (original_size == 0 || original_size > max_size || (!is_compressed() && original_size != size)) {
+    // No checksum covers this field, nor the codec. A stored block has only one size.
+    // Of two impossible fields at once nothing can be made, and they are typical of bytes that are not a block.
+    const bool built_in = compression_type(codec) <= COMPIO_COMPRESS_BROTLI && shuffle_width(codec) <= byte_shuffle::max_width;
+    if ((original_size == 0 || original_size > max_size || (!is_compressed() && original_size != size)) &&
+        !(any_meta && built_in)) {
         if (!quiet) WARNING_PRINT("warning: storage_block original size %llu is impossible at addr=%llu\n",
                       (unsigned long long)original_size, (unsigned long long)addr);
         return false;
