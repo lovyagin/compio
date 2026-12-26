@@ -333,7 +333,7 @@ typedef struct {
                                        codec. Blocks of a custom codec need compio_register_compressor()
                                        before they are read. */
 
-    int b_tree_degree;       /**< B-Tree branching factor (default: 16). 0 takes the value of an existing archive. */
+    int b_tree_degree;       /**< B-Tree branching factor (default: 16, from 2 to 65536). 0 takes the value of an existing archive. */
     int block_size;          /**< Block size for splitting files, in bytes (default: 16 KiB). 0 takes the
                                   value of an existing archive. */
     int block_size__minimum; /**< Minimum size of an uncompressed block, in bytes (default: 512) */
