@@ -36,38 +36,6 @@
 #define readonly(x, t) (const_cast<const smart_infile_object<t> &>(x))
 
 /**
- * @brief Write data to file in little-endian format
- *
- * Writes the specified number of elements to a file stream, ensuring little-endian
- * byte order regardless of the system's native endianness. This function handles
- * byte swapping for multi-byte data types (16-bit, 32-bit, 64-bit) when running
- * on big-endian systems.
- *
- * @param ptr Pointer to the data to write
- * @param size Size of each element in bytes
- * @param nmemb Number of elements to write
- * @param stream File stream to write to
- * @return Number of elements successfully written
- */
-uint64_t lendian_fwrite(const void *ptr, uint64_t size, uint64_t nmemb, FILE *stream);
-
-/**
- * @brief Read data from file in little-endian format
- *
- * Reads the specified number of elements from a file stream, ensuring little-endian
- * byte order regardless of the system's native endianness. This function handles
- * byte swapping for multi-byte data types (16-bit, 32-bit, 64-bit) when running
- * on big-endian systems.
- *
- * @param ptr Pointer to buffer where data will be stored
- * @param size Size of each element in bytes
- * @param nmemb Number of elements to read
- * @param stream File stream to read from
- * @return Number of elements successfully read
- */
-uint64_t lendian_fread(void *ptr, uint64_t size, uint64_t nmemb, FILE *stream);
-
-/**
  * @brief Abstract base class for file-serializable objects
  *
  * This class defines the interface for objects that can be serialized to and
@@ -150,7 +118,6 @@ private:
         // for thread safety. The destructor is only called when fetch_sub(1)
         // returns 1 (meaning the count dropped from 1 to 0).
         // This prevents double-delete race conditions.
-
 
         /**
          * @brief Construct storage with existing data, optionally loaded from disk
@@ -529,27 +496,5 @@ public:
         return true;
     }
 };
-
-#ifdef COMPIO_BENCHMARK_FILE_OPERATIONS_COUNTER
-/**
- * @brief Get the total number of bytes read
- *
- * Returns the cumulative count of bytes read through lendian_fread
- * since the program started or since the counter was last reset.
- *
- * @return Total number of bytes read
- */
-int get_n_read_bytes();
-
-/**
- * @brief Get the total number of bytes written
- *
- * Returns the cumulative count of bytes written through lendian_fwrite
- * since the program started or since the counter was last reset.
- *
- * @return Total number of bytes written
- */
-int get_n_written_bytes();
-#endif
 
 #endif // INFILE_OBJECT_HPP

@@ -5,10 +5,6 @@
 #include "compio/compio_file.hpp"
 #include "compio/storage_block_reader.hpp"
 
-#ifdef COMPIO_BENCHMARK_FILE_OPERATIONS_COUNTER
-#include "compio/infile_object.hpp"
-#endif
-
 #include "benchmark_util.hpp"
 
 #include "compio.h"
@@ -238,11 +234,6 @@ static void BM_compio_OptimalUsage(benchmark::State &state) {
     long long n_bytes_decompressed = compio::bm_n_decompressed_bytes;
 #endif
 
-#ifdef COMPIO_BENCHMARK_FILE_OPERATIONS_COUNTER
-    int n_bytes_read = get_n_read_bytes();
-    int n_bytes_written = get_n_written_bytes();
-#endif
-
     for (auto _ : state) {
         compio_archive *archive = compio_open_archive(fn.c_str(), is_write ? "w" : "r", &config);
         if (!archive) {
@@ -310,13 +301,6 @@ static void BM_compio_OptimalUsage(benchmark::State &state) {
     state.counters["n_bytes_decompressed"] =
         static_cast<double>(compio::bm_n_decompressed_bytes - n_bytes_decompressed) /
         state.iterations();
-#endif
-
-#ifdef COMPIO_BENCHMARK_FILE_OPERATIONS_COUNTER
-    state.counters["n_bytes_written"] =
-        static_cast<double>(get_n_written_bytes() - n_bytes_written) / state.iterations();
-    state.counters["n_bytes_read"] =
-        static_cast<double>(get_n_read_bytes() - n_bytes_read) / state.iterations();
 #endif
 
     remove(fn.c_str()); remove((fn + ".wal").c_str());
