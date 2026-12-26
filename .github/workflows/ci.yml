@@ -112,3 +112,35 @@ jobs:
 
       - name: Run tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --parallel 2 ${{ matrix.tests }}
+
+  # An archive has the same bytes on every machine. The golden archives were written on a little-endian
+  # one, this job reads them on a big-endian one. What takes minutes under emulation is left out.
+  big-endian:
+    name: Big-endian (s390x, emulated)
+    runs-on: ubuntu-latest
+    container: debian:trixie
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install the cross compiler and libraries
+        run: |
+          dpkg --add-architecture s390x
+          apt-get update
+          apt-get install -y --no-install-recommends cmake ninja-build qemu-user g++-s390x-linux-gnu \
+            libstdc++6:s390x zlib1g-dev:s390x liblz4-dev:s390x libzstd-dev:s390x libbrotli-dev:s390x libgtest-dev:s390x
+
+      - name: Configure
+        run: >
+          cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=s390x
+          -DCMAKE_C_COMPILER=s390x-linux-gnu-gcc -DCMAKE_CXX_COMPILER=s390x-linux-gnu-g++
+          -DCMAKE_CROSSCOMPILING_EMULATOR=qemu-s390x
+          -DCOMPIO_BUILD_BENCHMARKS=OFF -DCOMPIO_BUILD_EXAMPLES=OFF -DCOMPIO_INSTALL=OFF
+
+      - name: Build
+        run: cmake --build build --parallel 4
+
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error --parallel 4 -E "power_loss|out_of_memory"
