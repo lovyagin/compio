@@ -90,8 +90,8 @@ if (!archive && errno == ENOTSUP) {
 }
 ```
 
-`compio_get_features` returns the flag words of an open archive. See
-[Compatibility](architecture.md#compatibility) for what the flags promise.
+`compio_get_features` returns the flag words of an open archive. The section Compatibility of
+[Library Architecture](architecture.md) says what the flags promise.
 
 ### Custom Compressors
 
@@ -144,11 +144,16 @@ config.b_tree_degree = 16;                          // B-Tree degree
 config.block_size = 16384;                          // Target block size in bytes
 config.block_size__minimum = 512;                   // Minimum block size in bytes
 config.block_size__maximum = 262144;                // Maximum block size in bytes (>= 2 * block_size)
-config.cache_size__nodes = 1024;                    // B-tree node cache, in nodes
+config.compression_goal = COMPIO_GOAL_NONE;         // Choose the codec of each block by its data (see above)
+config.byte_shuffle = false;                        // With a goal: also try rearranged data
+config.allow_compressor_change = false;             // Open an archive written with another compressor
+config.compression_threads = 0;                     // Threads that pack and unpack blocks (0 = one per hardware thread)
+config.cache_size__nodes = 1024;                    // B-tree node cache, in nodes (at least 4)
 config.cache_size__blocks = 8192;                   // Block cache, in blocks, shared by all files
 config.allocation_strategy = COMPIO_ALLOC_BEST_FIT; // Allocation strategy
 config.fragmentation_threshold = 30;                // Compact when free regions exceed this share (%) of the archive
 config.reserved_space_threshold = 0;                // Publish when old copies exceed this share (%) of the archive (0 = off)
+config.defrag_step_bytes = 0;                       // Most bytes one automatic compaction moves (0 = no limit)
 config.deduplicate = false;                         // Store equal blocks once, for versions and copies of files
 config.fill_holes_with_zeros = false;               // Return freed regions to the filesystem (hole punching)
 config.wal_sync_mode = COMPIO_WAL_SYNC_NORMAL;      // WAL synchronization mode (ALWAYS, NORMAL, OFF)
@@ -173,14 +178,14 @@ rejected with `ENAMETOOLONG`, an empty one with `EINVAL`.
 
 ### Thread Safety
 
-The library is thread-safe for multi-threaded use on the same archive, with the following guarantees:
-- **Concurrent reads**: Multiple threads can read from different files (or the same file) concurrently using separate file handles.
-- **Concurrent writes**: Multiple threads can write to **different** files simultaneously, each using its own file handle.
-- **Per-file exclusivity**: A single file handle must not be used by multiple threads concurrently — each thread needs its own handle (via `compio_open_file`).
+Any number of threads can use one open archive:
+- **One handle per thread**: a file handle must not be used by several threads at once. Each thread opens the file itself with `compio_open_file`, also when it is the same file.
+- **Reads run side by side**, of different files and of the same one.
+- **Changes run one at a time**: a write, insert, erase, removal, flush or defragmentation waits for the calls in progress. Calling them from several threads is safe, but does not make writing faster; the blocks of one write are compressed in parallel (`compression_threads`).
+- **Transactions and batches belong to the archive**, not to the thread that opened them.
 - **One writer or many readers per archive**: while an archive is open for writing, every other `compio_open_archive` of it fails with `EBUSY`, in this process and in others; while it is open for reading, only opening it for writing fails.
-- **Defragmentation is exclusive**: `compio_defragment` cannot run concurrently with reads or writes on that archive.
 
-Note: `compio_config` setup is not thread-safe; initialize it before opening an archive.
+`compio_close_archive` must not run while another call on the archive is in progress.
 
 ### Tools
 

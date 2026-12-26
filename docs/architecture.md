@@ -14,6 +14,7 @@ The archive header stores metadata including:
 - B-Tree root address
 - Address, size and checksum of the files table (name, size and id of every file)
 - Allocator state (offset and size)
+- Block size and B-Tree degree
 - **Compression type** - identifies which compression algorithm was used
 
 ### 2. Compression System
@@ -147,8 +148,10 @@ With `fill_holes_with_zeros` freed regions are returned to the filesystem by hol
 
 ### 4. Indexing (B-Tree)
 
-B-Tree index maps (file_hash, block_position) → (storage_address, block_size).
+B-Tree index maps (file id, block position) → (storage address, block size).
 - Configurable degree (branching factor)
+- An insertion or removal shifts the positions of all blocks behind it by a number stored next to
+  the child pointers, so it changes one path from the root and none of those blocks
 - Cached nodes for performance
 - Persistent on disk
 
@@ -208,19 +211,22 @@ transaction (`EBUSY`).
 ## Data Flow
 
 ### Write Operation
-1. Split data into blocks
-2. Compress each block with selected algorithm
-3. Allocate space in archive
-4. Write compressed block
-5. Update B-Tree index
-6. Cache decompressed data
+1. Find the blocks of the range in the index, split new data into blocks
+2. Change the blocks in the cache
+3. Append the operation to the journal
+
+Later, when a block leaves the cache or at a publication:
+
+4. Compress it
+5. Allocate fresh space and write it there
+6. Update the B-Tree index
 
 ### Read Operation
 1. Query B-Tree for block addresses
-2. Read compressed blocks from file
-3. Decompress with stored compression type
+2. Take the blocks that are in the cache
+3. Read the others and decompress them with the codec each block names
 4. Return requested data range
-5. Cache for future reads
+5. Keep the blocks in the cache; sequential reads also read ahead
 
 ## File Format
 
@@ -260,8 +266,9 @@ Plain form: one record per file
   - name (name_len bytes, no terminator)
 
 [Allocator State]
-  - Free block list
-  - Fragmentation data
+  - number of free regions (8 bytes), then offset and size of each (16 bytes)
+  - offset and size of the spare place for the next state (16 bytes)
+  - checksum (4 bytes, CRC32C of all bytes before it)
 
 [B-Tree Node]
   - signature (1 byte, 68), is_leaf (1 byte, 0 or 1), num_keys (4 bytes)
@@ -273,7 +280,8 @@ Plain form: one record per file
   - codec (4 bytes, 0 = stored as is, otherwise a compression_type; for a built-in type
     bits 8-15 hold the row width of a shuffled block, 0 = not shuffled)
   - size (8 bytes, stored), original_size (8 bytes)
-  - owning key (16 bytes: file id and position), lets the index be rebuilt from blocks
+  - owning key (16 bytes: file id and the position the block was written at; insertions and
+    removals in front of it change only the index), lets the index be rebuilt from blocks
   - checksum (4 bytes, over the owning key and the stored bytes)
   - data_checksum (4 bytes, over the uncompressed bytes; 0 for a stored block)
   - stored bytes

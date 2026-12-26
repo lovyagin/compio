@@ -82,7 +82,8 @@ file.seek(0, COMPIO_SEEK_SET);
 file >> value;                  // read
 ```
 
-See [`docs/`](docs/) and [`examples/`](examples/) for more.
+See [`docs/`](https://github.com/lovyagin/compio/tree/develop/docs) and
+[`examples/`](https://github.com/lovyagin/compio/tree/develop/examples) for more.
 
 ## License
 

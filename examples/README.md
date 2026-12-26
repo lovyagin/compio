@@ -1,6 +1,6 @@
-# Compression Examples
+# Examples
 
-This directory contains examples demonstrating compression functionality.
+Small programs that use the library.
 
 ## Examples
 
@@ -24,7 +24,7 @@ Demonstrates all available compression algorithms and their compression ratios o
 Shows compression ratios for Dummy, ZLIB, LZ4, Zstandard, and Brotli algorithms.
 
 ### `compression_persistence_test.c`
-Demonstrates that compression type is automatically saved and restored when reopening archives.
+Shows that the archive records its compression type, and how to reopen it with the matching compressor.
 
 **Usage:**
 ```bash
@@ -36,7 +36,7 @@ Demonstrates that compression type is automatically saved and restored when reop
 - Closes and reopens each archive
 - Verifies data integrity and correct decompression
 
-This example proves that you don't need to specify the compression algorithm when opening an existing archive - it's automatically detected from the header.
+The library does not choose the compressor by itself: opening an archive with another one than it was written with fails with `EINVAL`. The example asks `compio_get_compression_type()` for the type and builds the compressor with `compio_build_compressor_by_type()`.
 
 ### `cpp_wrapper_example.cpp`
 Demonstrates the C++ wrapper API: RAII archive/file management, stream operators, and error handling.
@@ -89,10 +89,13 @@ compio_archive* archive = compio_open_archive("file.cmp", "w+", &config);
 
 // Use archive...
 
-// Close archive (compression type is saved automatically)
+// Close archive (it records the compression type)
 compio_close_archive(archive);
 
-// Reopen - compression type auto-detected!
+// Reopen with the compressor it was written with
+compio_compression_type type;
+compio_get_compression_type("file.cmp", &type);
+compio_build_compressor_by_type(&config.compressor, type);
 archive = compio_open_archive("file.cmp", "r+", &config);
 ```
 

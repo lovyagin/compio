@@ -95,7 +95,8 @@ uint64_t pos = file.tell();
 
 ## Supported Types
 
-Works with any POD type:
+Works with any trivially copyable type. The bytes are stored as they are in memory, padding and
+byte order included:
 ```cpp
 struct Point { double x, y, z; };
 Point p{1.0, 2.0, 3.0};
