@@ -40,6 +40,12 @@ int main(int argc, char **argv) {
         compio_close_file(file);
         compio_flush(archive);
     }
+    // Moves blocks that are stored already, only the index tells their new positions.
+    compio_file *moved = compio_open_file("one", archive);
+    ok = ok && moved && compio_insert("defg", 4, moved) == 4;
+    compio_close_file(moved);
+    compio_flush(archive);
+
     compio_file *file = compio_open_file("four", archive);
     ok = ok && file && compio_write(numbers.data(), 900, file) == 900;
     _exit(ok ? 0 : 1);

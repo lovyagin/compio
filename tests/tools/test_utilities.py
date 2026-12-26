@@ -27,7 +27,7 @@ def main(sample, unpack, repair):
                 if done.returncode != 0:
                     sys.exit(f'{tool} fails on codec {codec}: {done.stderr}')
                 found = {name: open(os.path.join(out, name), 'rb').read() for name in os.listdir(out)}
-                if found != {name: expected() for name in ('one', 'two', 'three')}:
+                if found != {'one': b'defg' + expected(), 'two': expected(), 'three': expected()}:
                     sys.exit(f'{tool} on codec {codec}: wrong files { {k: len(v) for k, v in found.items()} }')
 
         if os.path.exists('/dev/full'):
