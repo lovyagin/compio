@@ -368,6 +368,10 @@ static bool valid_compression_type(int t) {
     return (t >= COMPIO_COMPRESS_DUMMY && t <= COMPIO_COMPRESS_BROTLI) || t >= COMPIO_COMPRESS_CUSTOM;
 }
 
+// A node of a smaller degree cannot be split in two. The largest one makes nodes of 6 MB.
+static constexpr int min_tree_degree = 2;
+static constexpr int max_tree_degree = 1 << 16;
+
 static bool validate_config(const compio_config *c, bool allow_zeros = false) {
     if (!valid_compression_type(raw_value(c->compressor.compression_type))) {
         WARNING_PRINT("warning: compression_type=%d is neither built-in nor >= COMPIO_COMPRESS_CUSTOM\n",
@@ -415,8 +419,9 @@ static bool validate_config(const compio_config *c, bool allow_zeros = false) {
         WARNING_PRINT("warning: byte_shuffle needs a compression_goal\n");
         return false;
     }
-    if (c->b_tree_degree <= 0 && !allow_zeros) {
-        WARNING_PRINT("warning: b_tree_degree=%d <= 0\n", c->b_tree_degree);
+    if ((c->b_tree_degree < min_tree_degree || c->b_tree_degree > max_tree_degree) &&
+        !(allow_zeros && c->b_tree_degree == 0)) {
+        WARNING_PRINT("warning: b_tree_degree=%d is not in %d..%d\n", c->b_tree_degree, min_tree_degree, max_tree_degree);
         return false;
     }
     if (c->cache_size__blocks < 0) {
@@ -740,7 +745,9 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
 
         // The limits are not stored, and the caller may not know the block size they have to fit.
         compio_config &own = archive->config;
-        if (own.block_size <= 0 || own.b_tree_degree <= 0) {
+        // Earlier versions took a degree of 1. Such an archive may be read, but not changed.
+        const int least_degree = archive->is_readonly() ? 1 : min_tree_degree;
+        if (own.block_size <= 0 || own.b_tree_degree < least_degree || own.b_tree_degree > max_tree_degree) {
             errno = EINVAL;
             WARNING_PRINT("warning: the header holds block_size=%u and b_tree_degree=%u\n", hdr.block_size,
                           hdr.b_tree_degree);

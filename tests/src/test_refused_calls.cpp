@@ -96,6 +96,8 @@ TEST_F(RefusedCallsTest, InvalidConfigurationLeavesTheArchiveAlone) {
         {"goal", [](compio_config &c) { c.compression_goal = static_cast<compio_compression_goal>(COMPIO_GOAL_SMALL + 1); }},
         {"shuffle without a goal", [](compio_config &c) { c.byte_shuffle = true; }},
         {"degree", [](compio_config &c) { c.b_tree_degree = -1; }},
+        {"degree that cannot split", [](compio_config &c) { c.b_tree_degree = 1; }},
+        {"too large degree", [](compio_config &c) { c.b_tree_degree = INT_MAX; }},
         {"block cache", [](compio_config &c) { c.cache_size__blocks = -1; }},
         {"node cache", [](compio_config &c) { c.cache_size__nodes = 3; }},
         {"files", [](compio_config &c) { c.max_files = -1; }},
