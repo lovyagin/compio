@@ -396,8 +396,9 @@ typedef struct {
                               publish the header; compio_begin_batch() ends it first. */
     bool enable_wal; /**< Maintain the write-ahead log (default: true). When false, writes go
                           straight to the archive with no journaling: maximum write throughput, but
-                          NO crash safety and NO recovery on reopen. Intended for scratch/throwaway
-                          archives or benchmarking the cost of journaling itself. */
+                          NO crash safety for what this session writes. Intended for scratch/throwaway
+                          archives or benchmarking the cost of journaling itself. A journal that an
+                          earlier session left is recovered first, as with true. */
 } compio_config;
 
 /**

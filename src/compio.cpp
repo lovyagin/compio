@@ -555,15 +555,15 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
     }
 
     // Initialize WAL Manager. When journaling is disabled the archive carries no
-    // WalManager at all: writers receive a null wal pointer and skip logging.
+    // WalManager at all: writers receive a null wal pointer and skip logging. A journal
+    // left by an earlier session is dealt with even then: it holds committed operations, or it
+    // would be taken for the journal of the archive that replaces its own.
     std::unique_ptr<compio::WalManager> wal;
     std::vector<uint8_t> wal_meta;
     std::vector<compio::WalOp> wal_ops;
-    if (!c || c->enable_wal) {
-        wal = std::make_unique<compio::WalManager>(fp);
-        if (c) {
-            wal->set_sync_mode(c->wal_sync_mode);
-        }
+    wal = std::make_unique<compio::WalManager>(fp);
+    if (c->enable_wal || wal->has_pending_recovery()) {
+        wal->set_sync_mode(c->wal_sync_mode);
 
         // Check for recovery (only if we are not creating a new file from scratch with "w")
         if (!(mode_b & mode_bit::w)) {
@@ -630,6 +630,7 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
             }
         }
     }
+    if (!c->enable_wal && wal_meta.empty() && wal_ops.empty()) wal.reset();
 
     compio_config local_config = *c;
     bool is_new_file = is_file_empty(file);
@@ -828,6 +829,12 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
             archive->header.unmodify();
             goto no_recovery;
         }
+    }
+
+    // The recovered state is published and the journal is empty: from here on without it.
+    if (!local_config.enable_wal && archive->wal) {
+        archive->allocator->detach_wal();
+        archive->wal.reset();
     }
 
     // Without a header on disk a kill before the first flush would leave nothing the journal
