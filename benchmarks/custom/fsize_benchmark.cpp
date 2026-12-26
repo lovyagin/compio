@@ -53,7 +53,7 @@ void save_csv(const std::vector<std::vector<std::size_t>> &columns,
 }
 
 int main(int argc, char **argv) {
-    if (argc < 5) {
+    if (argc < 6) {
         std::cerr
             << "usage: ./fsize_benchmark <type> <n_blocks> <block_size> <filesize> <out_file>\n";
         return -1;
@@ -84,11 +84,14 @@ int main(int argc, char **argv) {
     {
         compio_config config;
         compio_build_default_config(&config);
-        config.cache_size__nodes = 0;
+        config.cache_size__nodes = 4; // the least allowed
         config.cache_size__blocks = 0;
 
         compio_archive *archive = compio_open_archive(fn.c_str(), "w+", &config);
-        compio_file *file = compio_open_file("A", archive);
+        compio_file *file = archive ? compio_open_file("A", archive) : nullptr;
+        if (!file) {
+            throw std::runtime_error("failed to create the archive");
+        }
 
         for (std::size_t i = 0; i < n_blocks; ++i) {
             if (type == 1) {
@@ -131,6 +134,7 @@ int main(int argc, char **argv) {
     }
 
     remove(fn.c_str());
+    remove((fn + ".wal").c_str());
 
     save_csv(columns, {"compio", "stdio"}, out_file);
 

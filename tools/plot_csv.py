@@ -9,7 +9,7 @@ def plot_csv_columns(args: argparse.Namespace) -> None:
 
     plt.figure(figsize=(10, 6))
 
-    if len(args.columns) > 0:
+    if args.columns:
         columns = [col for col in data.columns if col in args.columns]
     else:
         columns = data.columns

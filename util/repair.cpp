@@ -16,9 +16,9 @@ struct Args {
 void print_usage(FILE* out, const char* prog_name) {
     fprintf(out, "Usage: %s <archive_path> <output_dir> [--force]\n", prog_name);
     fprintf(out, "Recover files from a corrupted compio archive.\n\n");
-    fprintf(out, "Scans the archive sequentially by block/index signatures and extracts\n");
-    fprintf(out, "whatever intact data it finds, bypassing damaged metadata. Best-effort:\n");
-    fprintf(out, "inline-only small files and the directory structure are not recovered.\n\n");
+    fprintf(out, "Follows the index and scans the file for the blocks that a damaged index\n");
+    fprintf(out, "no longer reaches. Best-effort: operations that only the journal holds\n");
+    fprintf(out, "and the directory structure are not recovered.\n\n");
     fprintf(out, "Arguments:\n");
     fprintf(out, "  archive_path  Path to the corrupted archive file\n");
     fprintf(out, "  output_dir    Directory where recovered files are written\n");
@@ -48,6 +48,8 @@ Args parse_args(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--force" || arg == "-f") {
             args.force = true;
+        } else {
+            args.bad_usage = true;
         }
     }
     return args;

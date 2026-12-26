@@ -83,7 +83,6 @@ struct files_table {
      */
     bool read_from(FILE *file, uint64_t addr, uint64_t size, uint64_t count, uint32_t checksum,
                    uint32_t encoding, bool quiet = false);
-    bool write_to(FILE *file, uint64_t addr) const;
 
 private:
     void rebuild_index();
@@ -140,6 +139,9 @@ struct header : public infile_object {
 
     /** Write the header, reporting seek errors and incomplete writes. */
     bool write_checked(FILE *file, uint64_t addr) const;
+
+    /** Overwrite the slot at `addr`, so that no header is found there. */
+    static bool erase_slot(FILE *file, uint64_t addr);
 
     /** @brief On-disk size of this header */
     uint64_t disk_size() const { return disk_size_bytes; }
@@ -198,6 +200,7 @@ struct index_node : public infile_object {
         key_additions; /**< Additions for keys pos in children (used in segment operations) */
 
     int tree_degree; /**< B-Tree degree (not saved in file) */
+    bool quiet = false; /**< Say nothing about bytes that are not a node: compio_repair tries every address */
 
     /**
      * @brief Construct empty index node
@@ -236,7 +239,21 @@ struct storage_block : public infile_object {
     /** @brief Codec of a block that is stored as is (the compression_type values name the others) */
     static constexpr uint32_t codec_stored = 0;
 
-    uint32_t codec;                  /**< codec_stored or the compression_type that packed the data */
+    /** @brief Largest block, stored or unpacked; a damaged size must not make a reader allocate more */
+    static constexpr uint64_t max_size = 256ULL * 1024 * 1024;
+
+    /** @brief Codec of a block packed by a built-in type, after byte_shuffle with this row width unless it is 0 */
+    static constexpr uint32_t make_codec(uint32_t type, unsigned width) { return type | (width << 8); }
+    /** @brief Row width that byte_shuffle has to undo, 0 for none; external types have none */
+    static constexpr unsigned shuffle_width(uint32_t codec) {
+        return codec < COMPIO_COMPRESS_CUSTOM ? codec >> 8 : 0;
+    }
+    /** @brief The compression_type part of a codec */
+    static constexpr uint32_t compression_type(uint32_t codec) {
+        return codec < COMPIO_COMPRESS_CUSTOM ? codec & 0xff : codec;
+    }
+
+    uint32_t codec;                  /**< codec_stored or what make_codec() gave for the data */
     uint64_t size;                   /**< Size of data array */
     uint64_t original_size;          /**< Original size (size of uncompressed data) */
     std::unique_ptr<uint8_t[]> data; /**< Data block */
@@ -244,6 +261,8 @@ struct storage_block : public infile_object {
     uint32_t data_checksum;          /**< Checksum of the uncompressed bytes; 0 for a stored block */
 
     compio_checksum_type checksum_type; /**< Algorithm used for checksums */
+    bool quiet = false; /**< Say nothing about bytes that are not a block, as in index_node */
+    bool any_meta = false;           /**< Accept an original size that cannot be right, for compio_repair to find it */
 
     /** @brief Owning B-tree key, kept in the block so that the index can be rebuilt from blocks alone */
     tree_key src_key{};

@@ -1,40 +1,54 @@
 #!/usr/bin/env python3
-"""Print the on-disk layout of a compio v7 archive.
+"""Print the on-disk layout of a compio archive.
 
 The parser is written from the format description alone and shares no code with
 the library, so decoding a real archive without contradictions is a check of
 both. Usage: dump_archive.py ARCHIVE [ARCHIVE ...]
 """
+import hashlib
 import struct
 import sys
 import zlib
 
-MAGIC_V7 = 27110664
-HEADER_SIZE = 120
+MAGIC = 0x4F504D43  # "CMPO"
+SLOT_SIZE = 256
+SLOT_OFFSETS = (0, 4096)
+DATA_START = 8192
+SHARED_BLOCKS = 1  # bits of incompat_flags
+SHUFFLED_BLOCKS = 2
 RECORD_HEADER_SIZE = 2 + 8 + 8
 NODE_SIGNATURE = 68
 NODE_CRC_SIZE = 4
 BLOCK_SIGNATURES = (175, 176)
 BLOCK_META_SIZE = 1 + 4 + 8 + 8 + 16 + 4 + 4
 COMPRESSION_ZLIB = 2
+CODEC_CUSTOM = 0x10000  # external codecs start here and are never shuffled
 STATE_TRAILER_SIZE = 8 + 8 + 4
 
 HEADER_FIELDS = ('magic', 'sha256', 'sequence_id', 'index_root', 'file_size', 'alloc_off',
                  'alloc_size', 'compression_type', 'block_size', 'b_tree_degree',
                  'files_table_addr', 'files_table_size', 'n_files', 'files_table_crc',
-                 'files_table_encoding')
+                 'files_table_encoding', 'compat', 'ro_compat', 'incompat')
 
 
 def read_header(buf, off):
-    return dict(zip(HEADER_FIELDS, struct.unpack_from('<i32sQQQQQIIIQQQII', buf, off)))
+    slot = buf[off:off + SLOT_SIZE]
+    h = dict(zip(HEADER_FIELDS, struct.unpack_from('<I32sQQQQQIIIQQQIIQQQ', slot)))
+    h['valid'] = h['magic'] == MAGIC and hashlib.sha256(slot[:4] + slot[36:]).digest() == h['sha256']
+    return h
+
+
+CRC_TABLE = []
+for byte in range(256):
+    for _ in range(8):
+        byte = (byte >> 1) ^ (0x82F63B78 & -(byte & 1))
+    CRC_TABLE.append(byte)
 
 
 def crc32c(data):
     crc = 0xFFFFFFFF
     for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            crc = (crc >> 1) ^ (0x82F63B78 & -(crc & 1))
+        crc = (crc >> 8) ^ CRC_TABLE[(crc ^ byte) & 0xFF]
     return crc ^ 0xFFFFFFFF
 
 
@@ -103,26 +117,31 @@ def read_allocator_state(buf, off, size):
     spare = None
     if size != list_size:
         assert size >= list_size + STATE_TRAILER_SIZE
-        spare = struct.unpack_from('<QQ', buf, off + list_size)
+        *spare, stored_crc = struct.unpack_from('<QQI', buf, off + list_size)
+        assert stored_crc == crc32c(buf[off:off + list_size + 16]), 'allocator state checksum mismatch'
     return free, spare
 
 
 def dump(path):
     buf = open(path, 'rb').read()
     print(f'== {path}: {len(buf)} bytes')
-    slots = [read_header(buf, 0), read_header(buf, HEADER_SIZE)]
+    slots = [read_header(buf, off) for off in SLOT_OFFSETS]
     for i, h in enumerate(slots):
-        print(f' header slot {i} @ {i * HEADER_SIZE}: magic={h["magic"]} seq={h["sequence_id"]} '
+        print(f' header slot {i} @ {SLOT_OFFSETS[i]}: valid={h["valid"]} seq={h["sequence_id"]} '
               f'root={h["index_root"]} file_size={h["file_size"]} '
               f'alloc=({h["alloc_off"]},{h["alloc_size"]}) comp={h["compression_type"]} '
               f'block={h["block_size"]} degree={h["b_tree_degree"]} '
               f'ft=({h["files_table_addr"]},{h["files_table_size"]}) n_files={h["n_files"]} '
-              f'ft_crc={h["files_table_crc"]:#010x} ft_encoding={h["files_table_encoding"]}')
-    h = max((s for s in slots if s['magic'] == MAGIC_V7), key=lambda s: s['sequence_id'])
+              f'ft_crc={h["files_table_crc"]:#010x} ft_encoding={h["files_table_encoding"]} '
+              f'flags=({h["compat"]:#x},{h["ro_compat"]:#x},{h["incompat"]:#x})')
+    valid = [s for s in slots if s['valid']]
+    if not valid:
+        raise AssertionError('no valid header slot')
+    h = max(valid, key=lambda s: s['sequence_id'])
     print(f' active header: seq={h["sequence_id"]}')
 
     node_size = 96 * h['b_tree_degree'] - 22
-    regions = [(0, 2 * HEADER_SIZE, 'header x2')]
+    regions = [(0, DATA_START, 'header x2')]
 
     table, table_size = h['files_table_addr'], h['files_table_size']
     if table:
@@ -142,15 +161,25 @@ def dump(path):
         regions.append((off, node_size, f'index node depth={depth} leaf={leaf} keys={n} used={used}'))
 
     stored = 0
+    owners = {}
     for (file_id, pos), (addr, original) in index['entries']:
         blk = read_block(buf, addr)
-        assert blk['original'] == original, (blk, original)
-        assert blk['key'] == (file_id, pos), (blk, file_id, pos)
-        assert blk['codec'] != 0 or blk['size'] == blk['original'], blk
+        width = blk['codec'] >> 8 if blk['codec'] < CODEC_CUSTOM else 0
+        assert not width or h['incompat'] & SHUFFLED_BLOCKS, 'shuffled block without the flag'
+        assert blk['original'] == original, f'block at {addr} has another size than its index entry'
+        # The position in a block is the one it was written at: insertions and removals in front of
+        # it change only the index.
+        assert blk['key'][0] == file_id or h['incompat'] & SHARED_BLOCKS, f'block at {addr} belongs to another file'
+        assert blk['codec'] != 0 or blk['size'] == blk['original'], f'stored block at {addr} has two sizes'
+        owners[addr] = owners.get(addr, 0) + 1
+        if owners[addr] > 1:
+            assert h['incompat'] & SHARED_BLOCKS, f'block at {addr} has several owners without the flag'
+            continue
         stored += blk['total']
         regions.append((addr, blk['total'],
                         f'block file_id={file_id} pos={pos} size={original} stored={blk["size"]} '
-                        f'codec={blk["codec"]} sig={blk["sig"]}'))
+                        f'codec={blk["codec"] if not width else blk["codec"] & 0xFF}'
+                        f'{f" shuffled by {width}" if width else ""} sig={blk["sig"]}'))
 
     if h['alloc_off']:
         free, spare = read_allocator_state(buf, h['alloc_off'], h['alloc_size'])
@@ -165,16 +194,23 @@ def dump(path):
     for off, size, what in regions:
         if off > end:
             print(f'  [{end:>10} .. {off:>10})  {off - end:>9}  ??? unaccounted')
-        print(f'  [{off:>10} .. {off + size:>10})  {size:>9}  {what}')
+        overlap = ' !!! overlaps the previous' if off < end else ''
+        print(f'  [{off:>10} .. {off + size:>10})  {size:>9}  {what}{overlap}')
         end = max(end, off + size)
     if end < len(buf):
         print(f'  [{end:>10} .. {len(buf):>10})  {len(buf) - end:>9}  ??? unaccounted tail')
-    print(f' blocks={len(index["entries"])} nodes={len(index["nodes"])} node_size={node_size} '
+    print(f' entries={len(index["entries"])} blocks={len(owners)} nodes={len(index["nodes"])} node_size={node_size} '
           f'stored_block_bytes={stored}')
 
 
 if __name__ == '__main__':
     if len(sys.argv) < 2:
         sys.exit(__doc__)
+    damaged = False
     for archive_path in sys.argv[1:]:
-        dump(archive_path)
+        try:
+            dump(archive_path)
+        except (AssertionError, struct.error, zlib.error) as error:
+            damaged = True
+            print(f'{archive_path}: damaged: {error}', file=sys.stderr)
+    sys.exit(damaged)

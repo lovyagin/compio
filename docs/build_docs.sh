@@ -3,6 +3,11 @@
 
 set -e
 
+if ! command -v doxygen > /dev/null; then
+    echo "doxygen not found" >&2
+    exit 1
+fi
+
 # Go to project root if script is called from docs/
 if [ -f "Doxyfile" ]; then
     PROJECT_ROOT="."

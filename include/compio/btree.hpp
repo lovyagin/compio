@@ -259,14 +259,6 @@ struct btree {
     void add_to_range(int64_t addition, const tree_key &key_min, const tree_key &key_max);
 
     /**
-     * @brief Print the B-Tree structure for debugging
-     *
-     * Outputs the entire B-Tree structure to debug output, showing
-     * the hierarchical relationship between nodes and their key-value pairs.
-     */
-    void print();
-
-    /**
      * @brief Clear the node cache
      *
      * Writes dirty nodes and removes unpinned nodes. Returns false on write failure.
@@ -317,20 +309,6 @@ struct btree {
     void end_epoch() { epoch.fetch_add(1, std::memory_order_release); }
 
     /**
-     * @brief Get a lock object for the B-Tree mutex
-     * 
-     * @return std::unique_lock<std::shared_mutex> Lock object
-     */
-    std::unique_lock<std::shared_mutex> get_lock() const { return std::unique_lock<std::shared_mutex>(mutex); }
-
-    /**
-     * @brief Try to get a lock object for the B-Tree mutex
-     * 
-     * @return std::unique_lock<std::shared_mutex> Lock object (may not own lock)
-     */
-    std::unique_lock<std::shared_mutex> try_get_lock() const { return std::unique_lock<std::shared_mutex>(mutex, std::try_to_lock); }
-
-    /**
      * @brief Get cache hit probability
      * 
      * @return double Cache hit probability
@@ -340,9 +318,20 @@ struct btree {
     /** @brief Changes with every modification of the entries; a copy of a node is stale after it */
     uint64_t version() const { return version_.load(std::memory_order_acquire); }
 
+    /**
+     * @brief Whether a change stopped halfway because a node could not be read
+     *
+     * The tree in memory then matches no state of the archive and must not be published.
+     */
+    bool is_damaged() const { return damaged_.load(std::memory_order_acquire); }
+
+    /** @brief A node could not be read in the middle of a change; further changes do nothing */
+    void set_damaged(const char *operation);
+
 private:
     mutable std::shared_mutex mutex;
     std::atomic<uint64_t> version_{0};
+    std::atomic<bool> damaged_{false};
     /** @brief The degree of the B-Tree (branching factor) */
     uint64_t degree;
     /** @brief Is compio_archive opened with readonly (should we propagate key_additions and save
@@ -374,7 +363,7 @@ private:
      * @param key The key to insert
      * @param value The value to insert
      */
-    void insert_nonfull(shared_node &node, const tree_key &key, const tree_val &value);
+    void insert_nonfull(shared_node &node, const tree_key &key, const tree_val &value, unsigned depth = 0);
 
     /**
      * @brief Split a full child node
@@ -397,7 +386,7 @@ private:
      * @param parent The parent node containing the children to merge
      * @param idx The index of the first child to merge (merges idx and idx+1)
      */
-    void merge_children(shared_node &parent, uint64_t idx);
+    bool merge_children(shared_node &parent, uint64_t idx);
 
     /**
      * @brief Borrow a key from the previous sibling
@@ -408,7 +397,7 @@ private:
      * @param parent The parent node containing the children
      * @param idx The index of the child that needs to borrow
      */
-    void borrow_from_prev(shared_node &parent, uint64_t idx);
+    bool borrow_from_prev(shared_node &parent, uint64_t idx);
 
     /**
      * @brief Borrow a key from the next sibling
@@ -419,7 +408,7 @@ private:
      * @param parent The parent node containing the children
      * @param idx The index of the child that needs to borrow
      */
-    void borrow_from_next(shared_node &parent, uint64_t idx);
+    bool borrow_from_next(shared_node &parent, uint64_t idx);
 
     /**
      * @brief Populate child with keys either by borrowing or merging
@@ -464,7 +453,7 @@ private:
      * @param node The current node being processed
      * @param idx Index of key to remove
      */
-    void _remove_in_node(shared_node &node, uint64_t idx);
+    void _remove_in_node(shared_node &node, uint64_t idx, unsigned depth = 0);
 
     /**
      * @brief Recursive helper for removing a key
@@ -475,7 +464,7 @@ private:
      * @param node The current node being processed
      * @param key The key to remove
      */
-    void _remove(shared_node &node, const tree_key &key);
+    void _remove(shared_node &node, const tree_key &key, unsigned depth = 0);
 
     /**
      * @brief Recursive helper for range queries
@@ -490,7 +479,7 @@ private:
      * @return true on success, false on read failure
      */
     bool _get_range(shared_node &node, const tree_key &key_min, const tree_key &key_max,
-                    std::vector<std::pair<tree_key, tree_val>> &result);
+                    std::vector<std::pair<tree_key, tree_val>> &result, unsigned depth = 0);
 
     /**
      * @brief Recursive helper for updating a key-value pair
@@ -503,7 +492,7 @@ private:
      * @param new_value The new value to associate with the key
      * @return true if the key was found and updated, false otherwise
      */
-    bool _update(shared_node &node, const tree_key &key, const tree_val &new_value);
+    bool _update(shared_node &node, const tree_key &key, const tree_val &new_value, unsigned depth = 0);
 
     /**
      * @brief Recursive helper for adding values to keys in range
@@ -517,18 +506,7 @@ private:
      * @param key_max Maximum key (inclusive)
      */
     void _add_to_range(shared_node &node, int64_t value, const tree_key &key_min,
-                       const tree_key &key_max);
-
-    /**
-     * @brief Recursive helper for printing the B-Tree
-     *
-     * Recursively prints the subtree rooted at the given node with
-     * proper indentation to show the hierarchical structure.
-     *
-     * @param node The current node to print
-     * @param depth The current depth in the tree (for indentation)
-     */
-    void _print(shared_node node, uint64_t depth);
+                       const tree_key &key_max, unsigned depth = 0);
 
     // Internal unlocked implementations for friend classes (block_allocator)
     bool _clear_cache();
@@ -584,6 +562,7 @@ private:
      * @param idx The index of the child to read
      * @return shared_node Smart pointer to the child node
      */
+    static bool belongs(const shared_node &node, uint64_t idx, const shared_node &child);
     shared_node read_child(shared_node &node, uint64_t idx);
     shared_node read_child_view(const shared_node &node, uint64_t idx);
 

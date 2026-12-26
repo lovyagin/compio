@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace compio {
 
@@ -23,21 +24,6 @@ enum mode_bit { r = 0b0001, w = 0b0010, a = 0b0100, plus = 0b1000 };
  * @return Parsed mode as bit flags
  */
 uint8_t parse_mode(const char *mode);
-
-/**
- * @brief Hashes input string via fnv1a algorithm
- * @param s Input string
- * @return resulting hash
- */
-uint64_t fnv1a(const char *s);
-
-/**
- * @brief Hashes binary data via fnv1a algorithm
- * @param data Pointer to binary data
- * @param size Size of data in bytes
- * @return resulting hash
- */
-uint64_t fnv1a(const uint8_t *data, size_t size);
 
 /**
  * @brief Hashes binary data via 32-bit fnv1a algorithm (more space-efficient)
@@ -72,6 +58,19 @@ uint32_t crc32c(const uint8_t *data, size_t size);
  * @return Updated CRC32C checksum
  */
 uint32_t crc32c_continue(uint32_t crc, const uint8_t *data, size_t size);
+
+/**
+ * @brief One way to compute CRC32C; which one crc32c() takes depends on the CPU
+ */
+struct crc32c_variant {
+    const char *name;
+    uint32_t (*compute)(uint32_t crc, const uint8_t *data, size_t size);
+};
+
+/**
+ * @brief Every variant this CPU can run, so that tests can compare them
+ */
+std::vector<crc32c_variant> crc32c_variants();
 
 /**
  * @brief Portable 64-bit file seek
@@ -183,6 +182,50 @@ bool sync_file(FILE *file);
  * @return true on success; always true on Windows (NTFS journals the entry)
  */
 bool sync_parent_directory(const std::string &path);
+
+/**
+ * @brief Lock an open file against other opens, also from other processes, until it is closed
+ *
+ * The lock only stops those who ask for it, so the file can still be copied. It dies with the process.
+ *
+ * @param exclusive true to be the only one, false to share the file with others that share it
+ * @return false with errno EBUSY if somebody holds a lock that excludes this one; true also where
+ *         the filesystem does not support locks
+ */
+bool lock_file(FILE *file, bool exclusive);
+
+/**
+ * @brief Release the lock although a child process still holds a copy of the descriptor
+ * @param file File locked with lock_file(), with nothing left to write
+ */
+void unlock_file(FILE *file);
+
+/**
+ * @brief Keep an open file from the programs this process starts
+ *
+ * They would hold its lock for as long as they run.
+ * @param file Open file
+ */
+void close_on_exec(FILE *file);
+
+/**
+ * @brief Whether an open file can hold an archive, unlike a directory or a device
+ * @param file Open file
+ * @return false with errno EISDIR or EINVAL
+ */
+bool is_regular_file(FILE *file);
+
+/**
+ * @brief The path of an existing file without symbolic links, independent of the working directory
+ * @param path Path of the file
+ * @return path itself if it cannot be resolved
+ */
+std::string resolved_path(const std::string &path);
+
+/**
+ * @brief Cut or extend an open file
+ */
+bool resize_file(FILE *file, uint64_t size);
 
 } // namespace compio
 

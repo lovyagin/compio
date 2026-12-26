@@ -1,6 +1,6 @@
 <div align="center">
 
-[![CI](https://img.shields.io/github/actions/workflow/status/lovyagin/compio/ci.yml?branch=main&style=for-the-badge&label=CI&labelColor=45475a)](https://github.com/lovyagin/compio/actions) [![DOCS](https://img.shields.io/badge/DOCS-DOXYGEN-b4befe?style=for-the-badge&labelColor=45475a)](https://lovyagin.github.io/compio/) [![LICENSE](https://img.shields.io/badge/LICENSE-GPLV3-f38ba8?style=for-the-badge&logo=gnu&logoColor=1e1e2e&labelColor=45475a)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/lovyagin/compio/ci.yml?branch=main&style=for-the-badge&label=CI&labelColor=45475a)](https://github.com/lovyagin/compio/actions) [![DOCS](https://img.shields.io/badge/DOCS-DOXYGEN-b4befe?style=for-the-badge&labelColor=45475a)](https://lovyagin.github.io/compio/) [![LICENSE](https://img.shields.io/badge/LICENSE-GPLV3-f38ba8?style=for-the-badge&logo=gnu&logoColor=1e1e2e&labelColor=45475a)](https://github.com/lovyagin/compio/blob/develop/LICENSE)
 
 </div>
 
@@ -30,7 +30,24 @@ cmake --build build --config Release --parallel
 ctest --test-dir build --build-config Release
 ```
 
-To use your own dependencies pass `-DCMAKE_TOOLCHAIN_FILE=...` or `-DCMAKE_PREFIX_PATH=...`.
+To use the libraries of the system instead (zlib, lz4, zstd, brotli; GoogleTest and Google Benchmark for the tests
+and benchmarks), pass an empty `-DCMAKE_TOOLCHAIN_FILE=`. `-DCMAKE_PREFIX_PATH=...` adds other places to look in.
+
+### Using it from another project
+
+Install the library with `cmake --install build --prefix <where>`, then:
+
+```cmake
+find_package(compio 1.0 CONFIG REQUIRED)
+target_link_libraries(app PRIVATE compio::compio)
+```
+
+Or add the sources with `add_subdirectory(compio)`; only the library is built then. Both need the dependencies
+(zlib, lz4, zstd, brotli) where CMake finds them. The project has to enable C++, even if it only
+calls the C API.
+
+`COMPIO_BUILD_TESTS`, `COMPIO_BUILD_BENCHMARKS`, `COMPIO_BUILD_EXAMPLES` and `COMPIO_BUILD_TOOLS` turn the other parts
+on and off.
 
 ## Usage
 
@@ -65,8 +82,9 @@ file.seek(0, COMPIO_SEEK_SET);
 file >> value;                  // read
 ```
 
-See [`docs/`](docs/) and [`examples/`](examples/) for more.
+See [`docs/`](https://github.com/lovyagin/compio/tree/develop/docs) and
+[`examples/`](https://github.com/lovyagin/compio/tree/develop/examples) for more.
 
 ## License
 
-This project is licensed under the GNU General Public License v3.0. See the [LICENSE](LICENSE) file for details.
+This project is licensed under the GNU General Public License v3.0. See the [LICENSE](https://github.com/lovyagin/compio/blob/develop/LICENSE) file for details.

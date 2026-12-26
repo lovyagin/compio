@@ -3,12 +3,17 @@
 #include "compio/allocator.hpp"
 #include "compio/compio_file.hpp"
 #include "compio/debug_print.hpp"
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <string>
+#include "test_util.hpp"
 
 class FileRemovalTest : public ::testing::Test {
 protected:
-    const char* archive_path = "test_file_removal.compio";
+    const std::string archive_name = tmp_name();
+    const char* archive_path = archive_name.c_str();
     compio_config config{};
 
     void SetUp() override {
@@ -195,4 +200,74 @@ TEST_F(FileRemovalTest, RemoveMiddleFilePreservesOthers) {
     compio_close_file(f3);
     
     compio_close_archive(archive);
+}
+
+// A handle used to find the new file by its name and give it the size of the removed one.
+TEST_F(FileRemovalTest, HandleOfARemovedFileDoesNotReachTheNextOne) {
+    compio_archive *archive = compio_open_archive(archive_path, "w", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *removed = compio_open_file("data", archive);
+    ASSERT_NE(removed, nullptr);
+    const std::string large(50000, 'o');
+    ASSERT_EQ(compio_write(large.data(), large.size(), removed), large.size());
+    ASSERT_EQ(compio_remove_file(archive, "data"), 0);
+    compio_file *created = compio_open_file("data", archive);
+    ASSERT_NE(created, nullptr);
+    ASSERT_EQ(compio_write("new", 3, created), 3u);
+
+    char byte = 'x';
+    EXPECT_EQ(compio_get_size(removed), 0u);
+    ASSERT_EQ(compio_seek(removed, 0, COMPIO_SEEK_SET), 0);
+    const std::function<uint64_t()> calls[] = {
+        [&] { return compio_write(&byte, 1, removed); },
+        [&] { return compio_insert(&byte, 1, removed); },
+        [&] { return compio_erase(1, removed); },
+        [&] { return compio_read(&byte, 1, removed); },
+    };
+    for (const auto &call : calls) {
+        errno = 0;
+        EXPECT_EQ(call(), 0u);
+        EXPECT_EQ(errno, ENOENT);
+    }
+    EXPECT_EQ(compio_close_file(removed), 0);
+    EXPECT_EQ(compio_get_size(created), 3u);
+    EXPECT_EQ(compio_close_file(created), 0);
+    ASSERT_EQ(compio_close_archive(archive), 0);
+
+    archive = compio_open_archive(archive_path, "r", &config);
+    ASSERT_NE(archive, nullptr);
+    created = compio_open_file("data", archive);
+    ASSERT_NE(created, nullptr);
+    char back[4] = {};
+    EXPECT_EQ(compio_get_size(created), 3u);
+    EXPECT_EQ(compio_read(back, 3, created), 3u);
+    EXPECT_STREQ(back, "new");
+    EXPECT_EQ(compio_close_file(created), 0);
+    ASSERT_EQ(compio_close_archive(archive), 0);
+}
+
+TEST_F(FileRemovalTest, AbortBringsAHandleBackToItsOwnFile) {
+    compio_archive *archive = compio_open_archive(archive_path, "w", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *first = compio_open_file("data", archive);
+    ASSERT_NE(first, nullptr);
+    ASSERT_EQ(compio_write("first", 5, first), 5u);
+    ASSERT_EQ(compio_begin_transaction(archive), 0);
+    ASSERT_EQ(compio_remove_file(archive, "data"), 0);
+    compio_file *second = compio_open_file("data", archive);
+    ASSERT_NE(second, nullptr);
+    ASSERT_EQ(compio_write("second", 6, second), 6u);
+    ASSERT_EQ(compio_abort_transaction(archive), 0);
+
+    char back[6] = {};
+    ASSERT_EQ(compio_seek(first, 0, COMPIO_SEEK_SET), 0);
+    EXPECT_EQ(compio_read(back, 5, first), 5u);
+    EXPECT_STREQ(back, "first");
+    errno = 0;
+    EXPECT_EQ(compio_write("x", 1, second), 0u);
+    EXPECT_EQ(errno, ENOENT);
+    EXPECT_EQ(compio_get_size(second), 0u);
+    EXPECT_EQ(compio_close_file(second), 0);
+    EXPECT_EQ(compio_close_file(first), 0);
+    ASSERT_EQ(compio_close_archive(archive), 0);
 }

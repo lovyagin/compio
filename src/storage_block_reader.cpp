@@ -70,7 +70,8 @@ void block::load(storage_block &b) {
     // add_to_range/shift moves keys without rewriting on-disk blocks, so a pos
     // mismatch is expected. A hash mismatch means the index points at a block
     // of a different file: genuine corruption, reject it.
-    if (b.src_key.hash != _key.hash) {
+    // A shared block names the owner that wrote it, which need not be this one.
+    if (b.src_key.hash != _key.hash && !context.allocator->sharing().possible()) {
         WARNING_PRINT("warning: storage block at addr %" PRIu64 " hash mismatch: "
                       "index {%" PRIu64 ",%" PRIu64 "} != block {%" PRIu64 ",%" PRIu64 "}\n",
                       _addr, _key.hash, _key.pos, b.src_key.hash, b.src_key.pos);
@@ -84,19 +85,16 @@ void block::load(storage_block &b) {
 
     // A dummy payload is the plain data, which the block checksum has just verified.
     if (b.is_compressed() && !(b.codec == COMPIO_COMPRESS_DUMMY && b.size == b.original_size)) {
-        const compio_compressor *compressor = context.compressors->find(b.codec);
-        if (!compressor) {
+        if (!context.compressors->knows(b.codec)) {
             WARNING_PRINT("warning: no compressor registered for codec %u of the block at addr %" PRIu64 "\n",
                           b.codec, _addr);
             _is_valid = false;
             return;
         }
         _data.reset(new uint8_t[_size]);
-        int ret = compressor->decompress(compressor, _data.get(), &_size, b.data.get(), b.size);
-        if (ret != 0 || _size != b.original_size) {
+        if (!context.compressors->decode(b, _data.get())) {
             WARNING_PRINT("warning: block at addr %" PRIu64 " does not decompress to %" PRIu64 " bytes\n", _addr,
                           b.original_size);
-            errno = EIO;
             _is_valid = false;
             return;
         }
@@ -136,12 +134,54 @@ bool block::write_back() {
         return false;
     }
     if (!needs_write_back()) return true;
+    const uint64_t content = context.deduplicate ? this->content() : 0;
+    if (context.deduplicate && share_duplicate(content)) return true;
     storage_block packed;
-    pack(packed, key());
-    return store(packed);
+    pack_as_planned(packed);
+    if (!store(packed)) return false;
+    if (context.deduplicate) offer(content);
+    return true;
 }
 
-void block::pack(storage_block &b, const tree_key &key) const {
+void block::pack_as_planned(storage_block &packed) const {
+    const tree_key key = this->key();
+    const auto how = context.chooser ? context.chooser->next(key.hash) : codec_chooser::plan{};
+    const auto result = pack(packed, key, how);
+    if (context.chooser) context.chooser->learn(key.hash, how, result);
+}
+
+bool block::share_duplicate(uint64_t content) {
+    // Only what this block could be packed to by itself, so that a recompression leaves no other codec.
+    const auto suits = [this](uint32_t codec) {
+        return codec == storage_block::codec_stored ||
+               (context.chooser ? context.chooser->produces(codec)
+                                : codec == static_cast<uint32_t>(context.compressors->active()->compression_type));
+    };
+    const auto found = context.allocator->sharing().pin(content, _size, suits, _addr);
+    if (!found) return false;
+    context.allocator->allow_shared_blocks();
+    const block twin(context, key(), found->addr);
+    if (!twin.is_valid() || twin._size != _size || std::memcmp(twin._data.get(), _data.get(), _size) != 0) {
+        context.allocator->deallocate(found->addr, found->c_size + STORAGE_BLOCK_METASIZE, false);
+        return false;
+    }
+    return index_at(found->addr, found->c_size, found->codec);
+}
+
+void block::offer(uint64_t content) const {
+    context.allocator->sharing().remember(content, {_addr, _c_size, _size, _codec});
+}
+
+codec_chooser::outcome block::pack(storage_block &b, const tree_key &key, codec_chooser::plan how) const {
+    if (context.chooser) {
+        b = storage_block();
+        b.original_size = _size;
+        b.checksum_type = context.checksum_type;
+        b.src_key = key;
+        const auto result = context.chooser->pack(how, _data.get(), _size, b);
+        if (b.is_compressed()) b.data_checksum = storage_block::compute_data_checksum(b.checksum_type, _data.get(), _size);
+        return result;
+    }
     const compio_compressor *compressor = context.compressors->active();
     b = storage_block(compressor->get_bufsize(compressor, _size));
     b.original_size = _size;
@@ -162,6 +202,7 @@ void block::pack(storage_block &b, const tree_key &key) const {
         b.codec = static_cast<uint32_t>(compressor->compression_type);
         b.data_checksum = storage_block::compute_data_checksum(b.checksum_type, _data.get(), _size);
     }
+    return {};
 }
 
 uint64_t block::place(const storage_block &b) {
@@ -170,6 +211,9 @@ uint64_t block::place(const storage_block &b) {
 #endif
     const uint64_t addr = context.allocator->allocate(STORAGE_BLOCK_METASIZE + b.size);
     if (addr == UINT64_MAX && !errno) errno = ENOSPC;
+    if (addr != UINT64_MAX && storage_block::shuffle_width(b.codec) != 0) {
+        context.allocator->require_feature(COMPIO_INCOMPAT_SHUFFLED_BLOCKS);
+    }
     return addr;
 }
 
@@ -239,7 +283,7 @@ void block::shrink(uint64_t new_size) {
     set_modified();
     _size = new_size;
     // Range operations need the new logical size before write-back.
-    context.index->update(key(), {_addr, new_size});
+    if (!context.index->update(key(), {_addr, new_size})) context.index->set_damaged("resize");
 }
 
 void block::grow(uint64_t new_size) {
@@ -255,7 +299,7 @@ void block::grow(uint64_t new_size) {
 
     set_modified();
     _size = new_size;
-    context.index->update(key(), {_addr, new_size});
+    if (!context.index->update(key(), {_addr, new_size})) context.index->set_damaged("resize");
 }
 
 void block::remove() {
@@ -291,7 +335,8 @@ uint64_t block::c_size() const { return _c_size; }
 storage_block_reader::storage_block_reader(FILE *file, block_allocator *allocator, btree *index,
                                            compressor_set *compressors, int max_size,
                                            std::mutex *io_mutex,
-                                           compio_checksum_type checksum_type, unsigned compression_threads)
+                                           compio_checksum_type checksum_type,
+                                           compio_compression_goal goal, unsigned compression_threads, bool byte_shuffle)
     : context{file, allocator, index, compressors, io_mutex, checksum_type},
       cache(max_size, shard_by_hash{},
             [this](const std::shared_ptr<block> &b) { return prepare_eviction(b); },
@@ -299,6 +344,11 @@ storage_block_reader::storage_block_reader(FILE *file, block_allocator *allocato
       coders(compression_threads),
       max_blocks(max_size > 0 ? static_cast<size_t>(max_size) : 0) {
     context.cache = &cache;
+    set_goal(goal, byte_shuffle);
+}
+
+void storage_block_reader::set_goal(compio_compression_goal goal, bool byte_shuffle) {
+    context.chooser = goal == COMPIO_GOAL_NONE ? nullptr : std::make_unique<codec_chooser>(goal, byte_shuffle);
 }
 
 std::shared_ptr<block> storage_block_reader::read_block(uint64_t addr, tree_key key) {
@@ -330,11 +380,6 @@ std::shared_ptr<block> storage_block_reader::read_block(uint64_t addr, tree_key 
             addr = it->second;
             DEBUG_PRINT("[SBR][read_block]: getting addr from temporary_index: addr=%" PRIu64 "\n", (uint64_t)addr);
         }
-#ifndef NDEBUG
-            auto val = context.index->get(key);
-            assert(val.has_value());
-            // assert(val.value().addr == addr); // This assert is race-prone in concurrent environment
-#endif
     }
     
     if (addr == 0) {
@@ -357,12 +402,15 @@ std::shared_ptr<block> storage_block_reader::read_block(uint64_t addr, tree_key 
 
 bool storage_block_reader::decodes_in_parallel() const {
     const uint32_t active = context.compressors->active()->compression_type;
-    return coders.threads() > 1 && active != COMPIO_COMPRESS_DUMMY && active < COMPIO_COMPRESS_CUSTOM;
+    return coders.threads() > 1 &&
+           (context.chooser || (active != COMPIO_COMPRESS_DUMMY && active < COMPIO_COMPRESS_CUSTOM));
 }
 
 // Time to decompress a block, in bytes of LZ4 output: LZ4 decompresses several
 // times faster than zstd, and zstd faster than zlib and brotli.
 static uint64_t decode_cost(uint32_t codec, uint64_t size) {
+    // Shuffling back takes about as long as LZ4.
+    if (storage_block::shuffle_width(codec) != 0) return size + decode_cost(storage_block::compression_type(codec), size);
     switch (codec) {
     case storage_block::codec_stored:
     case COMPIO_COMPRESS_DUMMY: return 0;
@@ -422,8 +470,9 @@ std::shared_ptr<block> storage_block_reader::read_block_ahead(tree_key key, tree
     {
         std::unique_lock<std::mutex> lock;
         if (context.io_mutex) lock = std::unique_lock<std::mutex>(*context.io_mutex);
-        if (fseek64(context.file, static_cast<int64_t>(addr), SEEK_SET)) return read_block(addr, key);
-        got = fread(bytes.data(), 1, window, context.file);
+        // read_block takes the lock itself, so nothing is read here and it is called below.
+        const bool found = fseek64(context.file, static_cast<int64_t>(addr), SEEK_SET) == 0;
+        got = found ? fread(bytes.data(), 1, window, context.file) : 0;
     }
 
     auto stored_at = [&](uint64_t at) -> const uint8_t * {
@@ -520,6 +569,11 @@ std::shared_ptr<block> storage_block_reader::create_block(uint64_t size, tree_ke
 struct write_back_item {
     block *b;
     tree_key key;
+    codec_chooser::plan how{};                          // decided before the block is packed
+    codec_chooser::outcome result{};                    // what packing it showed
+    uint64_t content = 0; // hash of the data, if duplicates are looked for
+    bool duplicate = false; // a block with that hash is stored already
+    bool packed = false;
 };
 
 static void sort_for_write_back(std::vector<write_back_item> &items) {
@@ -565,7 +619,8 @@ class run_writer {
 public:
     explicit run_writer(context_t &context) : context(context) {}
 
-    bool add(block *b, storage_block &packed) {
+    /** @param content hash of the data, 0 unless duplicates are looked for */
+    bool add(block *b, storage_block &packed, uint64_t content) {
         const uint64_t addr = b->place(packed);
         if (addr == UINT64_MAX) return false;
         const uint64_t disk_size = STORAGE_BLOCK_METASIZE + packed.size;
@@ -577,8 +632,13 @@ public:
         reserve(used + disk_size);
         packed.pack_to(bytes.get() + used);
         used += disk_size;
-        pending.push_back({b, addr, packed.size, packed.codec});
+        pending.push_back({b, addr, packed.size, packed.codec, content});
         return ok;
+    }
+
+    /** @brief Whether a block with this content waits to be written */
+    bool holds(uint64_t content) const {
+        return std::any_of(pending.begin(), pending.end(), [&](const placed &p) { return p.content == content; });
     }
 
     bool finish() {
@@ -598,7 +658,11 @@ public:
             }
         } else {
             for (const placed &p : pending) {
-                if (!p.b->index_at(p.addr, p.c_size, p.codec) && !error) error = errno ? errno : EIO;
+                if (p.b->index_at(p.addr, p.c_size, p.codec)) {
+                    if (context.deduplicate) p.b->offer(p.content);
+                } else if (!error) {
+                    error = errno ? errno : EIO;
+                }
             }
         }
         pending.clear();
@@ -615,6 +679,7 @@ private:
         uint64_t addr;
         uint64_t c_size;
         uint32_t codec;
+        uint64_t content;
     };
 
     bool write_run() {
@@ -665,11 +730,38 @@ bool storage_block_reader::flush_cache() {
     // external compressor is called from one thread: it need not be reentrant.
     // The dummy codec only copies, which costs less than waking the workers.
     const uint32_t codec = context.compressors->active()->compression_type;
-    const bool parallel = coders.threads() > 1 && codec != COMPIO_COMPRESS_DUMMY && codec < COMPIO_COMPRESS_CUSTOM;
+    const bool parallel = coders.threads() > 1 &&
+                          (context.chooser || (codec != COMPIO_COMPRESS_DUMMY && codec < COMPIO_COMPRESS_CUSTOM));
     run_writer run(context);
+    auto check_duplicate = [this](write_back_item &item) {
+        item.content = item.b->content();
+        item.duplicate = context.allocator->sharing().known(item.content);
+    };
     auto pack = [&](size_t index, storage_block &packed) {
-        const write_back_item &item = blocks[index];
-        if (item.b->needs_write_back()) item.b->pack(packed, item.key);
+        write_back_item &item = blocks[index];
+        if (!item.b->needs_write_back()) return;
+        if (context.deduplicate && !context.chooser) check_duplicate(item);
+        // Most likely a duplicate, which needs no packing; store() makes sure.
+        if (item.duplicate) return;
+        item.result = item.b->pack(packed, item.key, item.how);
+        item.packed = true;
+    };
+    // Codecs are decided and results taken into account in block order, on this
+    // thread, so that the layout does not depend on how the workers are scheduled.
+    auto plan = [&](size_t first, size_t count) {
+        if (!context.chooser) return;
+        for (size_t i = first; i < first + count; ++i) {
+            write_back_item &item = blocks[i];
+            if (!item.b->needs_write_back()) continue;
+            if (context.deduplicate) check_duplicate(item);
+            if (!item.duplicate) item.how = context.chooser->next(item.key.hash);
+        }
+    };
+    auto learn = [&](size_t first, size_t count) {
+        if (!context.chooser) return;
+        for (size_t i = first; i < first + count; ++i) {
+            if (blocks[i].packed) context.chooser->learn(blocks[i].key.hash, blocks[i].how, blocks[i].result);
+        }
     };
     auto store = [&](size_t index, storage_block &packed) {
         block *b = blocks[index].b;
@@ -677,15 +769,25 @@ bool storage_block_reader::flush_cache() {
         if (!b->is_valid()) {
             errno = EIO;
             ok = false;
+        } else if (!b->needs_write_back()) {
+            ok = true;
         } else {
-            ok = !b->needs_write_back() || run.add(b, packed);
+            write_back_item &item = blocks[index];
+            // A duplicate in the same run is found once the run is written.
+            ok = !context.deduplicate || !run.holds(item.content) || run.finish();
+            if (!context.deduplicate || !b->share_duplicate(item.content)) {
+                if (!item.packed) b->pack_as_planned(packed);
+                ok = run.add(b, packed, item.content) && ok;
+            }
         }
         if (!ok && !error) error = errno ? errno : EIO;
     };
     if (!parallel) {
         for (size_t i = 0; i < blocks.size(); ++i) {
             storage_block packed;
+            plan(i, 1);
             pack(i, packed);
+            learn(i, 1);
             store(i, packed);
         }
     } else {
@@ -695,6 +797,7 @@ bool storage_block_reader::flush_cache() {
         auto group_size = [&](size_t first) { return std::min(group, blocks.size() - first); };
         std::vector<storage_block> packed(blocks.empty() ? 0 : group_size(0));
         std::vector<storage_block> next;
+        plan(0, packed.size());
         coders.run(packed.size(), [&](size_t i) { pack(i, packed[i]); });
         for (size_t first = 0; first < blocks.size(); first += group) {
             const size_t count = packed.size();
@@ -702,6 +805,8 @@ bool storage_block_reader::flush_cache() {
             auto store_group = [&] {
                 for (size_t i = 0; i < count; ++i) store(first + i, packed[i]);
             };
+            learn(first, count);
+            plan(after, after < blocks.size() ? group_size(after) : 0);
             next.clear();
             next.resize(after < blocks.size() ? group_size(after) : 0);
             coders.run_beside(next.size(), [&](size_t i) { pack(after + i, next[i]); }, store_group);

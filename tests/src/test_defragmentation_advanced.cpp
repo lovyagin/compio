@@ -188,7 +188,9 @@ TEST_P(CompactionSourceTest, RejectsInvalidRangesBeforeMovingData) {
         const uint64_t size = target - metadata_addr + 1 -
                               STORAGE_BLOCK_METASIZE;
         ASSERT_EQ(fseek64(archive->file, metadata_addr + sizeof(uint8_t) + sizeof(uint32_t), SEEK_SET), 0);
-        ASSERT_EQ(lendian_fwrite(&size, sizeof(size), 1, archive->file), 1u);
+        uint64_t stored = size;
+        if (is_big_endian()) swap_uint64(&stored);
+        ASSERT_EQ(fwrite(&stored, sizeof(stored), 1, archive->file), 1u);
     }
     ASSERT_TRUE(archive->index->clear_cache());
     ASSERT_EQ(fflush(archive->file), 0);
@@ -896,7 +898,7 @@ TEST_F(ThresholdCompactionTest, OverwriteChurnIsNotCompactedOnFlush) {
         compio_seek(f, 0, COMPIO_SEEK_SET);
         ASSERT_EQ(compio_write(last.data(), SZ, f), SZ);
         compio_flush(ar);
-        if (round >= 2) EXPECT_GE(physical_size(), 2 * SZ) << "round " << round;
+        if (round >= 2) { EXPECT_GE(physical_size(), 2 * SZ) << "round " << round; }
     }
     EXPECT_EQ(read_file_bytes(f, SZ), last);
     compio_close_file(f);

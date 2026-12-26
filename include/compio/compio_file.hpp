@@ -38,7 +38,7 @@ struct compio_archive {
     uint64_t published_allocator_state_size = 0;
     uint64_t published_file_size = 0;
     FILE *file;
-    const compio_config config;
+    compio_config config;
     smart_infile_object<compio::header> header;
     compio::btree *index;
     compio::compressor_set compressors; // outlives the block reader, whose blocks use it
@@ -73,16 +73,23 @@ struct compio_archive {
     uint64_t published_changes = 0;
     // Between compio_begin_transaction and its commit or abort: no header is published.
     bool in_transaction = false;
+    compio_compression_goal compression_goal = COMPIO_GOAL_NONE; /**< Of the config until compio_set_compressor() clears it */
+    compio_compression_goal goal_before_transaction = COMPIO_GOAL_NONE; /**< Restored by an abort */
     // The journal is being re-executed on open: nothing is logged or published until it is done.
     bool replaying = false;
     // Set by a failed sync of the archive file. Linux reports a lost write once and then
     // forgets it, so a retry could succeed over pages that never reached the disk: the
     // archive refuses writes and publications from then on. Reads keep working.
     std::atomic<bool> broken{false};
+    // An operation failed after it had changed a part of what it had to: the state in memory must
+    // not be published. The one on the disk stays; an abort or a new open returns to it.
+    std::atomic<bool> half_changed{false};
+    // The other slot may hold a header whose publication was reported as failed.
+    bool failed_header = false;
 
     // Flushes and syncs the archive file; a failure breaks the archive.
     bool sync_data();
-    // The archive file or its journal failed a sync.
+    // The archive file or its journal failed a sync, or the state in memory is incomplete.
     bool is_broken() const;
 
     compio_archive(std::unique_ptr<compio::WalManager> wal, FILE *file, uint8_t mode_b, const compio_config *config);
@@ -111,9 +118,6 @@ struct compio_file {
     bool is_auto_batching;         // Whether we're currently in an auto-batch
     
     // Range caching for B-tree operations
-    std::vector<std::pair<compio::tree_key, compio::tree_val>> cached_range;  // Cached range results
-    uint64_t cached_range_min;                                                // Minimum offset covered by cache
-    uint64_t cached_range_max;                                                // Maximum offset covered by cache
 };
 
 #endif // COMPIO_FILE_HEADER_

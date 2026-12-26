@@ -5,11 +5,12 @@
 #include <cstdio>
 #include <cstdint>
 #include "compio/compio_file.hpp"
+#include "test_util.hpp"
 
 // We need to define Test class
 class ScalabilityTest : public ::testing::Test {
 protected:
-    std::string filename = "scalability_test_large.compio";
+    std::string filename = tmp_name();
 
     void SetUp() override {
         remove(filename.c_str());

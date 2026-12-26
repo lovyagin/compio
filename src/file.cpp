@@ -1,4 +1,5 @@
 #include "compio/file.hpp"
+#include "compio/byte_shuffle.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
@@ -13,8 +14,6 @@
 
 using namespace compio;
 
-#define lendian_fread_member(memb, file) lendian_fread(&(memb), sizeof(memb), 1, (file))
-#define lendian_fwrite_member(memb, file) lendian_fwrite(&(memb), sizeof(memb), 1, (file))
 
 static const uint8_t index_node_signature = 68; // 67: nodes without a checksum
 
@@ -149,20 +148,6 @@ bool files_table::read_from(FILE *file, uint64_t addr, uint64_t size, uint64_t c
     }
     if (!parse(data.data(), data.size(), count)) {
         if (!quiet) WARNING_PRINT("warning: malformed files table\n");
-        return false;
-    }
-    return true;
-}
-
-bool files_table::write_to(FILE *file, uint64_t addr) const {
-    if (fseek64(file, addr, SEEK_SET) != 0) {
-        WARNING_PRINT("warning: fseek failed in files_table::write_to\n");
-        return false;
-    }
-    const std::vector<uint8_t> data = serialize();
-    if (fwrite(data.data(), 1, data.size(), file) != data.size()) {
-        WARNING_PRINT("warning: short write in files table\n");
-        if (!errno) errno = EIO;
         return false;
     }
     return true;
@@ -323,6 +308,11 @@ bool header::write_checked(FILE *file, uint64_t addr) const {
     return fwrite(slot, 1, sizeof(slot), file) == sizeof(slot) && !ferror(file);
 }
 
+bool header::erase_slot(FILE *file, uint64_t addr) {
+    const uint8_t empty[slot_bytes] = {};
+    return fseek64(file, addr, SEEK_SET) == 0 && fwrite(empty, 1, sizeof(empty), file) == sizeof(empty);
+}
+
 bool index_node::read_from(FILE *file, uint64_t addr) {
     DEBUG_PRINT("[R][index_node]addr=%" PRIu64 "\n", addr);
     if (fseek64(file, addr, SEEK_SET)) {
@@ -337,7 +327,7 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
 
     uint8_t signature = header_buf[0];
     if (signature != index_node_signature) {
-        WARNING_PRINT("warning: index_node signature does not match\n");
+        if (!quiet) WARNING_PRINT("warning: index_node signature does not match\n");
         return false;
     }
     is_leaf = header_buf[1];
@@ -350,13 +340,13 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
 
     // Sanity check num_keys
     if (num_keys > 2 * (uint32_t)tree_degree - 1) {
-        WARNING_PRINT("error: index_node num_keys %u exceeds max %u (degree=%d)\n", 
+        if (!quiet) WARNING_PRINT("error: index_node num_keys %u exceeds max %u (degree=%d)\n", 
                       num_keys, 2 * tree_degree - 1, tree_degree);
         return false;
     }
 
     if (is_leaf > 1) {
-        WARNING_PRINT("error: index_node is_leaf invalid (%u) at addr=%" PRIu64 "\n", is_leaf, addr);
+        if (!quiet) WARNING_PRINT("error: index_node is_leaf invalid (%u) at addr=%" PRIu64 "\n", is_leaf, addr);
         return false;
     }
 
@@ -374,7 +364,7 @@ bool index_node::read_from(FILE *file, uint64_t addr) {
     const uint32_t stored_crc = static_cast<uint32_t>(crc_buf[0]) | (static_cast<uint32_t>(crc_buf[1]) << 8) |
                                 (static_cast<uint32_t>(crc_buf[2]) << 16) | (static_cast<uint32_t>(crc_buf[3]) << 24);
     if (stored_crc != crc32c_continue(crc32c(header_buf, 6), body_data, body_size)) {
-        WARNING_PRINT("warning: index_node checksum mismatch at addr=%" PRIu64 "\n", addr);
+        if (!quiet) WARNING_PRINT("warning: index_node checksum mismatch at addr=%" PRIu64 "\n", addr);
         return false;
     }
 
@@ -572,7 +562,7 @@ bool storage_block::read_meta(const uint8_t *meta_buffer, uint64_t addr) {
     } else if (sig == storage_block::signature_crc32c) {
         checksum_type = COMPIO_CHECKSUM_CRC32C;
     } else {
-        WARNING_PRINT("warning: storage_block signature does not match (got %d)\n", sig);
+        if (!quiet) WARNING_PRINT("warning: storage_block signature does not match (got %d)\n", sig);
         return false;
     }
 
@@ -580,20 +570,27 @@ bool storage_block::read_meta(const uint8_t *meta_buffer, uint64_t addr) {
 
     size = read_u64();
     if (size == 0) {
-        WARNING_PRINT("error: storage_block size is 0 at addr=%" PRIu64 "\n", addr);
+        if (!quiet) WARNING_PRINT("error: storage_block size is 0 at addr=%" PRIu64 "\n", addr);
         return false;
     }
 
-    // Cap block size to prevent OOM on corrupted files
-    static constexpr uint64_t MAX_BLOCK_SIZE = 256ULL * 1024 * 1024; // 256 MB
-    if (size > MAX_BLOCK_SIZE) {
-        WARNING_PRINT("warning: storage_block size %llu exceeds limit at addr=%llu\n",
+    if (size > max_size) {
+        if (!quiet) WARNING_PRINT("warning: storage_block size %llu exceeds limit at addr=%llu\n",
                       (unsigned long long)size, (unsigned long long)addr);
         size = 0;
         return false;
     }
 
     original_size = read_u64();
+    // No checksum covers this field, nor the codec. A stored block has only one size.
+    // Of two impossible fields at once nothing can be made, and they are typical of bytes that are not a block.
+    const bool built_in = compression_type(codec) <= COMPIO_COMPRESS_BROTLI && shuffle_width(codec) <= byte_shuffle::max_width;
+    if ((original_size == 0 || original_size > max_size || (!is_compressed() && original_size != size)) &&
+        !(any_meta && built_in)) {
+        if (!quiet) WARNING_PRINT("warning: storage_block original size %llu is impossible at addr=%llu\n",
+                      (unsigned long long)original_size, (unsigned long long)addr);
+        return false;
+    }
     src_key.hash = read_u64();
     src_key.pos = read_u64();
     checksum = read_u32();
@@ -635,7 +632,7 @@ bool storage_block::read_from(FILE *file, uint64_t addr) {
     }
 
     if (!verify_checksum()) {
-        WARNING_PRINT("warning: storage_block checksum verification failed at addr=%llu\n", (unsigned long long)addr);
+        if (!quiet) WARNING_PRINT("warning: storage_block checksum verification failed at addr=%llu\n", (unsigned long long)addr);
         return false;
     }
     return true;
@@ -646,7 +643,7 @@ bool storage_block::read_from(const uint8_t *bytes, uint64_t addr) {
     data = std::unique_ptr<uint8_t[]>(new uint8_t[size]);
     std::memcpy(data.get(), bytes + STORAGE_BLOCK_METASIZE, size);
     if (!verify_checksum()) {
-        WARNING_PRINT("warning: storage_block checksum verification failed at addr=%llu\n", (unsigned long long)addr);
+        if (!quiet) WARNING_PRINT("warning: storage_block checksum verification failed at addr=%llu\n", (unsigned long long)addr);
         return false;
     }
     return true;

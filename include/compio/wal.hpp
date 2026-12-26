@@ -222,17 +222,6 @@ public:
     void rollback_transaction();
 
     /**
-     * @brief Syncs WAL to disk
-     *
-     * Forces fsync of the WAL file to ensure durability.
-     *
-     * @return true if sync successful, false on I/O error
-     *
-     * @note Usually not needed - sync is automatic on commit_transaction
-     */
-    bool sync();
-
-    /**
      * @brief Clears (truncates) the WAL file
      *
      * Removes all records. Called internally after checkpoint.
@@ -339,6 +328,13 @@ public:
      * @brief True once a sync of the journal failed; every later write is refused
      */
     bool failed() const { return failed_; }
+
+    /**
+     * @brief Whether the journal can be opened for writing; changes nothing but may create it
+     *
+     * @return false with errno of the failed open
+     */
+    bool is_writable() const;
 
     /**
      * @brief Checks if WAL has pending recovery work

@@ -18,16 +18,20 @@
  *
  * After an error, check errno for specific error codes:
  * - ENOENT: File/archive not found
- * - EACCES: Permission denied
- * - ENOBUFS: Buffer too small or archive full
- * - EINVAL: Invalid argument or corrupted data
- * - EIO: I/O error (disk error, corruption detected)
- * - EEXIST: File already exists (when creating)
+ * - EINVAL: Invalid argument or configuration, or the file is not an archive
+ * - EIO: I/O error, damaged data, or changes refused after an earlier error
+ * - EBUSY: The archive is open elsewhere, or a batch or a transaction is open
+ * - EROFS: The archive is open for reading only
+ * - ENOTSUP: A codec or an archive feature this version does not have
+ * - ENAMETOOLONG: File name of COMPIO_FNAME_MAX_SIZE bytes or more
+ * - ENOMEM: Out of memory
+ * Errors of the operating system, such as EACCES or ENOSPC, are passed on.
  *
  * @par Thread Safety:
- * Archive handles must be protected during open/close operations.
- * Once initialized, concurrent reads/writes to different files are safe.
- * See individual function documentation for detailed thread-safety semantics.
+ * An open archive can be used by any number of threads, each with file handles of its own, also for
+ * the same file. Reads run side by side; a change waits for the calls in progress and runs alone.
+ * No call may be in progress on an archive that is being closed, or on a file handle that is
+ * used by another thread.
  *
  * @par Transactions & Atomicity:
  * All write operations (compio_write, compio_insert, compio_erase) are backed
@@ -44,6 +48,11 @@
  * that cannot be written is reported by the next compio_flush() or
  * compio_close_archive(). If the journal cannot be written, further changes fail
  * with EIO until a flush succeeds.
+ *
+ * @par Out of Memory:
+ * No C++ exception leaves the library. A call that runs out of memory fails with ENOMEM, and since
+ * it may have stopped halfway, further reads and changes fail with EIO: aborting the transaction or
+ * opening the archive again returns to the last good state.
  */
 
 #ifndef COMPIO_COMPIO_H
@@ -76,14 +85,34 @@ extern "C" {
  * - RO_COMPAT: opens the archive read-only; opening for writing fails with errno = EROFS.
  * - INCOMPAT: refuses to open it; compio_open_archive fails with errno = ENOTSUP.
  *
- * The *_SUPPORTED masks are the bits this version understands. Every feature of the
- * current format is part of the base format and has no bit, so the masks are empty.
+ * The *_SUPPORTED masks are the bits this version understands.
  * @{
  */
+/** Several index entries may point at one stored block (compio_config::deduplicate). A version
+ * that does not count the references would free a block that other entries still use. Set when
+ * the first block is shared. */
+#define COMPIO_INCOMPAT_SHARED_BLOCKS 1ULL
+/** Some blocks were rearranged before compression (compio_config::byte_shuffle). Set with the first such
+ * block, cleared by a compio_recompress() that leaves none. */
+#define COMPIO_INCOMPAT_SHUFFLED_BLOCKS 2ULL
 #define COMPIO_COMPAT_SUPPORTED 0ULL
 #define COMPIO_RO_COMPAT_SUPPORTED 0ULL
-#define COMPIO_INCOMPAT_SUPPORTED 0ULL
+#define COMPIO_INCOMPAT_SUPPORTED (COMPIO_INCOMPAT_SHARED_BLOCKS | COMPIO_INCOMPAT_SHUFFLED_BLOCKS)
 /** @} */
+
+/**
+ * @brief What the codec of new blocks is chosen for
+ *
+ * With a goal other than COMPIO_GOAL_NONE every file is probed now and then: one block is packed
+ * with several built-in codecs, and the one that suits the goal best packs the blocks that follow.
+ * Data that no codec shrinks enough is stored as is.
+ */
+typedef enum {
+    COMPIO_GOAL_NONE = 0,     /**< Use compio_config::compressor for every block (default) */
+    COMPIO_GOAL_FAST = 1,     /**< Speed first: stored, LZ4 or Zstandard 1 */
+    COMPIO_GOAL_BALANCED = 2, /**< Size for a moderate price: stored, LZ4 or Zstandard 1 */
+    COMPIO_GOAL_SMALL = 3     /**< Size first: stored, Zstandard 1 or 5, or zlib 6 */
+} compio_compression_goal;
 
 /**
  * @brief Checksum algorithm types
@@ -259,8 +288,11 @@ typedef enum {
  * | NORMAL | every committed operation                | operations since the last flush, batch end or close may be lost |
  * | OFF    | operations since the last flush, batch end or close may be lost | as SIGKILL |
  *
- * A new archive has a header on disk from its creation only in ALWAYS mode; in the other
- * modes a crash before its first flush or close can leave it unopenable.
+ * compio_open_file() does not commit the creation of a file by itself: it becomes durable with
+ * the operation, flush or close that follows.
+ *
+ * A new archive has a header from its creation, in NORMAL mode without a sync: a power cut
+ * before its first flush or close can leave it unopenable. With OFF a kill can do that too.
  *
  * A failed fsync of the archive or the journal makes the archive refuse further
  * writes (errno EIO) and publish nothing; reopening recovers the last durable state.
@@ -279,6 +311,21 @@ typedef enum {
  */
 typedef struct {
     compio_compressor compressor; /**< Compressor for data blocks */
+    compio_compression_goal compression_goal; /**< Choose the codec of new blocks by their data instead
+                                       of using compressor for all of them (default:
+                                       COMPIO_GOAL_NONE). The compressor still packs the files table
+                                       and is the one checked on open. Any reader can open the
+                                       archive: every block names its codec. Not stored in the
+                                       archive. */
+    bool byte_shuffle; /**< Let compression_goal also try every codec on rearranged data (default: false;
+                            needs a goal). The bytes of an array of numbers or records are grouped by
+                            their place in a row and replaced by differences between rows, which
+                            shrinks measurements, coordinates and images that no codec shrinks as
+                            they are. The row width, 2 to 64 bytes, is found from the data; text and
+                            programs are recognised and packed as before. Unpacking LZ4 blocks takes
+                            up to twice as long. The first such block sets
+                            COMPIO_INCOMPAT_SHUFFLED_BLOCKS in the archive: versions without this
+                            option refuse to open it. */
     bool allow_compressor_change; /**< Opening an archive written with another compressor (default:
                                        false, the open fails with EINVAL). When true, the compressor
                                        above compresses the blocks written from now on and is recorded
@@ -286,13 +333,15 @@ typedef struct {
                                        codec. Blocks of a custom codec need compio_register_compressor()
                                        before they are read. */
 
-    int b_tree_degree;       /**< B-Tree branching factor (typically 3-10). Set to 0 to auto-detect on open. */
-    int block_size;          /**< Block size for splitting files (in bytes). Set to 0 to auto-detect on open. */
-    int block_size__minimum; /** Minimum size of an uncompressed block */
-    int block_size__maximum; /** Maximum size of an uncompressed block */
+    int b_tree_degree;       /**< B-Tree branching factor (default: 16, from 2 to 65536). 0 takes the value of an existing archive. */
+    int block_size;          /**< Block size for splitting files, in bytes (default: 16 KiB). 0 takes the
+                                  value of an existing archive. */
+    int block_size__minimum; /**< Minimum size of an uncompressed block, in bytes (default: 512) */
+    int block_size__maximum; /**< Maximum size of an uncompressed block, in bytes: at least twice block_size, at
+                                  most 256 MiB (default: 256 KiB) */
 
-    int cache_size__nodes;  /**< Maximum B-tree nodes kept in memory */
-    int cache_size__blocks; /**< Maximum storage blocks kept in memory */
+    int cache_size__nodes;  /**< Maximum B-tree nodes kept in memory (default: 1024, at least 4) */
+    int cache_size__blocks; /**< Maximum storage blocks kept in memory (default: 8192, 0 = no cache) */
     int compression_threads; /**< Threads that compress the blocks of one write-back and decompress
                                   the blocks a sequential read reads ahead (default: 0 = one per
                                   hardware thread; 1 = the calling thread only). The blocks are
@@ -300,6 +349,13 @@ typedef struct {
                                   external compressor (COMPIO_COMPRESS_CUSTOM and above) is always
                                   called from one thread. */
 
+    bool deduplicate; /**< Store equal blocks once (default: false). Appended data is cut into blocks
+                           by its content, 1/4 to 4 times block_size each, so that a copy of a file
+                           with bytes inserted or removed still consists mostly of the same blocks.
+                           A block is compared with the blocks written since the archive was opened;
+                           earlier ones are not searched until compio_recompress() writes them again.
+                           Pays off for versions and copies, not for a single file. Not stored in the
+                           archive, but the first shared block sets COMPIO_INCOMPAT_SHARED_BLOCKS in it. */
     compio_allocation_strategy allocation_strategy; /**< Free block selection strategy (default: best fit) */
     bool fill_holes_with_zeros;      /**< Give the storage under freed regions back to the filesystem
                                           (default: false). A hole is punched (Linux: fallocate,
@@ -312,9 +368,19 @@ typedef struct {
                                         percentage of the container (default: 30; 100 disables
                                         automatic compaction). Checked when the archive is closed
                                         and at every header publication (compio_flush,
-                                        compio_end_batch, a checkpoint at wal_max_size_bytes); a
+                                        compio_end_batch, a checkpoint at wal_max_size_bytes or
+                                        reserved_space_threshold); a
                                         publication counts only space that stayed free since the
                                         previous one. compio_defragment() compacts regardless of it. */
+    uint8_t reserved_space_threshold; /**< Publish the header when old copies of rewritten blocks take
+                                        more than this percentage of the container (default: 0 = no
+                                        such limit). The copies the published header refers to cannot
+                                        be reused before the next publication, so between two of them
+                                        the container can grow to about twice its size (50%). Checked
+                                        after each write, insert and erase, with or without the WAL,
+                                        once the copies take at least 1 MB; inside
+                                        compio_begin_batch() it waits for compio_end_batch(). Not
+                                        stored in the archive. */
     uint64_t defrag_step_bytes; /**< Most bytes of blocks that one automatic compaction moves
                                      (default: 0 = no limit). A compaction that stops at the
                                      budget continues at the next publication until it is done;
@@ -329,15 +395,16 @@ typedef struct {
                                       truncates the WAL (default: 64 MB, 0 = unlimited). Checked after each
                                       write, insert and erase; inside compio_begin_batch() it waits for
                                       compio_end_batch(). */
-    compio_checksum_type checksum_type; /**< Checksum algorithm for data blocks */
-    compio_wal_sync_mode wal_sync_mode; /**< WAL synchronization mode */
+    compio_checksum_type checksum_type; /**< Checksum algorithm for data blocks (default: CRC32C) */
+    compio_wal_sync_mode wal_sync_mode; /**< WAL synchronization mode (default: NORMAL) */
     int auto_batch_size; /**< Number of sequential operations grouped into one WAL transaction
                               (0 = disabled, default: 8). An automatic batch does not flush or
                               publish the header; compio_begin_batch() ends it first. */
     bool enable_wal; /**< Maintain the write-ahead log (default: true). When false, writes go
                           straight to the archive with no journaling: maximum write throughput, but
-                          NO crash safety and NO recovery on reopen. Intended for scratch/throwaway
-                          archives or benchmarking the cost of journaling itself. */
+                          NO crash safety for what this session writes. Intended for scratch/throwaway
+                          archives or benchmarking the cost of journaling itself. A journal that an
+                          earlier session left is recovered first, as with true. */
 } compio_config;
 
 /**
@@ -350,9 +417,11 @@ void compio_build_default_config(compio_config *result);
 /**
  * @brief Get compression type from header of existing archive
  *
+ * The header is the one compio_open_archive() would use, so the archive opens with this type.
+ *
  * @param fp Path to archive file
  * @param t Pointer to compression_type to receive the result
- * @return COMPIO_SUCCESS on success, COMPIO_ERROR on failure
+ * @return COMPIO_SUCCESS on success, COMPIO_ERROR on failure (errno = EINVAL: empty or not an archive)
  */
 int compio_get_compression_type(const char *fp, compio_compression_type *t);
 
@@ -368,10 +437,8 @@ typedef struct compio_archive compio_archive;
  * See compio_open_file() to open a file.
  *
  * @par Thread Safety:
- * A file handle cannot be safely used by multiple threads simultaneously.
- * Each thread should have its own file handle (via compio_open_file).
- * However, multiple threads CAN read from or write to DIFFERENT files
- * within the same archive simultaneously.
+ * A file handle must not be used by several threads at once: it holds a position. Each thread
+ * opens the file for itself, the handles of one file see each other's changes.
  */
 typedef struct compio_file compio_file;
 
@@ -391,24 +458,30 @@ typedef struct compio_file compio_file;
  *   - "a+":  Append (create if not exists)
  * @param[in] c Configuration pointer (see compio_config). If NULL, defaults are used.
  *            For auto-detection of block_size and b_tree_degree, set to 0 (Smart Open).
- * @return Pointer to compio_archive on success, NULL on error (check errno)
+ * @return Pointer to compio_archive on success, NULL on error (check errno). An invalid
+ *         configuration (EINVAL) leaves an existing archive as it is in every mode.
  *
- * @par Thread Safety:
- * The returned archive handle should be protected by external synchronization
- * when calling compio_open_archive/compio_close_archive. However, once files
- * are opened, concurrent operations are safe:
- * - Multiple threads can read different files simultaneously
- * - Multiple threads can write different files simultaneously
- * - A single file cannot be read/written by multiple threads concurrently
+ * @par One Writer or Many Readers:
+ * An archive open for writing cannot be opened again, by this process or another one, and an
+ * archive open for reading cannot be opened for writing: the call fails with EBUSY. The lock goes
+ * away with the process. Filesystems without locks do not have this protection.
  *
  * @par WAL Recovery:
  * If a .wal file exists alongside the archive, recovery is attempted automatically.
  * Committed operations are executed again, which needs the same compressors as
- * writing them did; uncommitted ones are dropped.
+ * writing them did; uncommitted ones are dropped. That needs write access: with mode "r" the
+ * call fails with EROFS while there is something to recover.
+ *
+ * The .wal file lies beside the archive itself, also when the archive is opened through a symbolic
+ * link. Do not rename or move an open archive, and do not open it through different hard links:
+ * the journal is found by the name of the archive.
  *
  * @par Smart Open (auto-detection):
- * When config->block_size or config->b_tree_degree are 0, they are auto-detected
- * from the archive header. Useful when opening archives with non-default parameters.
+ * When config->block_size or config->b_tree_degree are 0, they are taken from the header of the
+ * archive; for a new archive that is an error (EINVAL). Any other value must match the header.
+ * The configuration itself is not changed. For an existing archive, block size limits that do
+ * not fit its block size are extended: the minimum to at most block_size, the maximum to at
+ * least twice block_size.
  *
  * @see compio_close_archive()
  * @see compio_open_file()
@@ -420,18 +493,14 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
  * @brief Opens a file inside an archive
  *
  * Opens or creates a file with the given name within the archive.
- * Returns a file handle for subsequent read/write operations.
+ * Returns a file handle for subsequent read/write operations. The position is 0, in the modes
+ * "a" and "a+" the end of the file.
  *
  * @param[in] name Internal filename (at most COMPIO_FNAME_MAX_SIZE - 1 characters;
  *                 longer names fail with errno = ENAMETOOLONG)
  * @param[in] archive Opened archive handle
- * @return Pointer to compio_file on success, NULL on error
- *
- * @par Thread Safety:
- * Multiple threads can call compio_open_file on the same archive simultaneously,
- * but each returned file handle must be used by only one thread.
- * If multiple threads need to access the same filename, each must call
- * compio_open_file separately to get their own handle.
+ * @return Pointer to compio_file on success, NULL on error (EROFS: the archive is read-only and
+ *         has no such file)
  *
  * @see compio_close_file()
  */
@@ -440,8 +509,8 @@ compio_file *compio_open_file(const char *name, compio_archive *archive);
 /**
  * @brief Writes data to a file
  *
- * Appends data at current file position. File position advances by the number
- * of bytes successfully written.
+ * Writes data at the current file position, over what is there, and extends the file when it goes
+ * past its end. File position advances by the number of bytes successfully written.
  *
  * @param[in] ptr Pointer to data to write. Must not be NULL if size > 0.
  * @param[in] size Number of bytes to write
@@ -453,13 +522,9 @@ compio_file *compio_open_file(const char *name, compio_archive *archive);
  * O(log N) in archive size (B-tree lookup). Sequential writes are optimized via
  * internal caching, so multiple sequential writes are faster than random writes.
  *
- * @par Thread Safety:
- * NOT thread-safe. Do not call compio_write on the same file handle from
- * multiple threads concurrently. Each thread must have its own file handle.
- *
  * @par Atomicity:
- * Partial writes are possible if the archive is full or disk error occurs.
- * Caller should check return value and retry if needed.
+ * One journal operation: with the WAL a crash leaves all of it or nothing. An error can leave a
+ * part of the data written, the return value says how much.
  *
  * @see compio_read(), compio_seek()
  */
@@ -481,12 +546,9 @@ uint64_t compio_write(const void *ptr, uint64_t size, compio_file *file);
  * O(log N) in archive size (B-tree lookup). Sequential reads are highly optimized
  * via leaf caching, providing near-sequential disk I/O performance.
  *
- * @par Thread Safety:
- * Multiple threads CAN call compio_read on different file handles (different files)
- * concurrently. However, compio_read on the SAME file handle is NOT thread-safe.
- *
  * @par Consistency:
- * Reads see all committed writes (from compio_write). Uncommitted data is not visible.
+ * Reads see every write that returned, through any handle, including those of a batch or a
+ * transaction that is still open.
  *
  * @see compio_write(), compio_seek()
  */
@@ -506,11 +568,8 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file);
  *         Returns 0 on error; check errno.
  *
  * @par Performance:
- * O(N log N) where N is the number of blocks after insertion point.
- * Expensive operation - avoid if possible; consider append (compio_write) instead.
- *
- * @par Thread Safety:
- * NOT thread-safe. Do not call on same file handle from multiple threads.
+ * O(log N) in archive size: the data behind the insertion point stays where it is, only the
+ * blocks at that point are rewritten and the index shifts the positions of the others.
  *
  * @par Atomicity:
  * Insertion is atomic at the transaction level (WAL-backed).
@@ -532,11 +591,7 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file);
  *         Returns 0 on error; check errno.
  *
  * @par Performance:
- * O(N log N) where N is the number of blocks after erased region.
- * Expensive operation - avoid if possible.
- *
- * @par Thread Safety:
- * NOT thread-safe. Do not call on same file handle from multiple threads.
+ * O(log N) in archive size for each erased block. The data behind the region stays where it is.
  *
  * @par Atomicity:
  * Erasure is atomic at the transaction level (WAL-backed).
@@ -563,7 +618,7 @@ typedef enum { COMPIO_SEEK_SET, COMPIO_SEEK_CUR, COMPIO_SEEK_END } compio_seek_m
  *         Check errno for details
  *
  * @par Behavior:
- * - Seeking past EOF is allowed (next write will extend file)
+ * - Seeking past EOF is allowed: the next write or insert extends the file, the gap reads as zeros
  * - Seeking before BOF fails with EINVAL
  *
  * @see compio_tell()
@@ -602,10 +657,10 @@ uint64_t compio_get_size(compio_file *file);
  * caches keep their contents, so reads after a flush do not go back to the file.
  *
  * @param[in] archive Opened archive handle
+ * @return COMPIO_SUCCESS once the changes are durable, COMPIO_ERROR otherwise
  *
- * @par Thread Safety:
- * Can be called concurrently with read/write operations, but should not be
- * called concurrently by multiple threads (only one flush at a time).
+ * Inside a transaction or an explicit batch success only means the data was written out:
+ * nothing is published before the commit or the end of the batch.
  *
  * @par Performance:
  * Expensive operation (involves fsync). Use sparingly in performance-critical code.
@@ -614,13 +669,14 @@ uint64_t compio_get_size(compio_file *file);
  *
  * @see compio_close_archive()
  */
-void compio_flush(compio_archive *archive);
+int compio_flush(compio_archive *archive);
 
 /**
  * @brief Removes a file from the archive
  *
  * Permanently removes the file with the given name and reclaims its storage space.
- * File must not be open (close with compio_close_file first).
+ * Handles that are still open stay without a file: their size is 0 and other calls fail with ENOENT,
+ * also after another file was created under the name. They still have to be closed.
  *
  * @param[in] archive Opened archive handle
  * @param[in] name Internal filename to remove
@@ -629,14 +685,11 @@ void compio_flush(compio_archive *archive);
  *
  * @par Error Codes (check errno):
  * - ENOENT: File does not exist
- * - EACCES: File is currently open or permission denied
+ * - EROFS: The archive is open for reading only
  * - EIO: I/O error
  *
- * @par Thread Safety:
- * Do not remove a file that is currently open in another thread.
- *
  * @par Performance:
- * O(1) average case (swap-remove strategy). Fast operation.
+ * Linear in the number of blocks of the file: each leaves the index and frees its space.
  *
  * @see compio_open_file()
  */
@@ -665,7 +718,7 @@ int compio_close_file(compio_file *file);
  * @brief Closes the archive
  *
  * Closes the archive, flushing all buffered data and syncing metadata to disk.
- * All open files should be closed before calling this (or close them implicitly).
+ * Files should be closed before. A handle left open can then only be passed to compio_close_file().
  *
  * @param[in] archive Opened archive handle
  * @return COMPIO_SUCCESS (0) on success
@@ -677,11 +730,13 @@ int compio_close_file(compio_file *file);
  *
  * @par Behavior:
  * - Flushes all cached data to disk
- * - Syncs WAL checkpoint (if applicable)
+ * - Compacts it if free regions take more than compio_config::fragmentation_threshold
+ * - Aborts a transaction that is still open
  * - Closes the archive file
  *
  * @note After close, the archive handle is invalid and must not be reused
- * @note Any WAL file is preserved for potential recovery on next open
+ * @note The .wal file stays beside the archive. It is empty after a successful close; otherwise it
+ *       holds what the next open recovers, so keep the two files together.
  *
  * @see compio_open_archive()
  */
@@ -747,7 +802,7 @@ int compio_defragment(compio_archive *archive);
  * written with and stay readable as long as the codec is built in or registered with
  * compio_register_compressor(). The archive records the compressor's compression_type, so that it
  * has to be passed again when the archive is reopened. Cached blocks that are not written yet
- * are packed with the new compressor too.
+ * are packed with the new compressor too. Turns compio_config::compression_goal off.
  *
  * @param archive opened archive (write mode)
  * @param compressor compressor to use; its type must be built in or >= COMPIO_COMPRESS_CUSTOM
@@ -771,8 +826,11 @@ int compio_register_compressor(compio_archive *archive, const compio_compressor 
  * @brief Rewrite blocks that use another codec than the current compressor
  *
  * Compresses every such block again with the compressor set by compio_set_compressor() (or given
- * at open) and publishes the result. Blocks stored uncompressed stay as they are. The old copies
- * are reclaimed by the next compaction. Open files stay usable; no WAL batch may be active
+ * at open) and publishes the result. Blocks stored uncompressed stay as they are. With a
+ * compio_config::compression_goal every block is packed again with the codec chosen for it, and with
+ * compio_config::deduplicate every block is written again so that equal ones are stored once. The old copies
+ * are reclaimed by the next compaction. Without compio_config::byte_shuffle no shuffled block is left and
+ * COMPIO_INCOMPAT_SHUFFLED_BLOCKS is cleared. Open files stay usable; no WAL batch may be active
  * (errno = EBUSY).
  *
  * @param archive opened archive (write mode)
@@ -784,25 +842,25 @@ int compio_recompress(compio_archive *archive, uint64_t *rewritten);
 /**
  * @brief Begin a batch of write operations
  *
- * Starts a batch transaction that defers WAL commits until compio_end_batch().
- * All write/insert/erase operations between begin and end are logged to WAL
- * but durability depends on the configured WAL sync mode at end_batch().
- * Batches can be nested; only the outermost end_batch triggers commit.
+ * The operations until compio_end_batch() are committed to the journal together: after a crash
+ * either all of them are there or none. Batches can be nested; only the outermost
+ * compio_end_batch() commits. A batch cannot be undone, see compio_begin_transaction() for that.
+ * Without the journal (compio_config::enable_wal) a batch groups nothing.
  *
  * @param archive opened archive (write mode)
- * @return COMPIO_SUCCESS on success, COMPIO_ERROR on failure
+ * @return COMPIO_SUCCESS on success, COMPIO_ERROR on failure (EROFS: the archive is read-only)
  */
 int compio_begin_batch(compio_archive *archive);
 
 /**
  * @brief End a batch of write operations
  *
- * Commits all buffered WAL operations. Durability behavior depends on
- * the configured wal_sync_mode: ALWAYS performs fsync, NORMAL only fflush,
- * OFF skips both. If this is the outermost batch, performs the commit.
- * 
+ * The end of the outermost batch commits it and publishes the header like compio_flush(), so on
+ * success its changes are durable in every wal_sync_mode.
+ *
  * @param archive opened archive (write mode)
  * @return COMPIO_SUCCESS on success, COMPIO_ERROR on failure
+ *         (EROFS: the archive is read-only; EINVAL: no batch is open)
  */
 int compio_end_batch(compio_archive *archive);
 
@@ -822,7 +880,7 @@ int compio_end_batch(compio_archive *archive);
  *
  * @param archive opened archive (write mode)
  * @return COMPIO_SUCCESS on success, COMPIO_ERROR on failure
- *         (EBUSY: a transaction or a batch is already open)
+ *         (EBUSY: a transaction or a batch is already open; EROFS: the archive is read-only)
  */
 int compio_begin_transaction(compio_archive *archive);
 
@@ -856,43 +914,30 @@ int compio_abort_transaction(compio_archive *archive);
 /**
  * @brief Repairs/recovers data from a corrupted archive
  *
- * Scans the archive file for valid storage blocks and attempts to reconstruct
- * files. Performs intensive disk I/O scanning for valid block signatures.
- * Recovered files are written to the output directory with sanitized names.
+ * Follows the index of the current header. Only what a damaged index no longer reaches is looked for
+ * in the whole file, by the signatures and checksums of blocks and index nodes.
  *
- * @param[in] path Path to the corrupted archive file
- * @param[in] output_dir Directory where recovered files will be written
- *            Must exist and be writable. Created if it doesn't exist.
- * @return Number of successfully recovered files (>= 0) on success
- * @retval COMPIO_ERROR (-1) on fatal error
+ * @param[in] path Path to the archive; it is not changed
+ * @param[in] output_dir Directory for the recovered files, created if it does not exist
+ * @return Number of recovered files (>= 0); a file whose blocks are lost in part counts, one that is
+ *         too large for the file system is left out
+ * @retval COMPIO_ERROR (-1) on fatal error: the archive cannot be read or uses an external
+ *         compressor, or a file cannot be written (errno = ENOSPC on a full disk)
  *
- * @par Recovery Behavior:
- * - Scans entire archive for block signatures (BLOCK, INDEX_NODE, HEADER records)
- * - If archive header is readable, uses it to restore original filenames
- * - If B-tree index is readable, uses it to properly order blocks
- * - Falls back to sequential ordering if index is corrupted
- * - Skips blocks with invalid checksums (detected via CRC32C/FNV1A)
- * - Creates recovered files as: recovered_0.dat, recovered_1.dat, etc.
+ * @par What is recovered
+ * - An undamaged index gives every file exactly. Blocks that fail their checksum leave a hole of zeros.
+ * - Blocks outside of a damaged index are assigned by the file and the position they carry. After
+ *   insertions and removals such a position may be stale, so the order of these blocks is a guess.
+ * - Without a valid header the files are called file_ID, and files of an earlier state of the
+ *   archive may appear.
  *
- * @par Error Codes (check errno):
- * - ENOENT: Archive file not found or output directory cannot be created
- * - EACCES: Permission denied reading archive or writing to output dir
- * - EIO: I/O error reading corrupted archive
- * - ENOMEM: Out of memory during recovery
- * - ENOBUFS: Output directory full
+ * @par Names
+ * Only the last component of a name is used. When it is taken already, or belongs to the archive or its
+ * journal, the file id is appended. Other files of the directory are overwritten.
  *
- * @par Thread Safety:
- * Archive must NOT be open concurrently. Only one recovery at a time.
- *
- * @par Performance:
- * Expensive operation - scans entire archive sequentially. Time proportional
- * to archive size. Recovery is best-effort and may not recover all data.
- *
- * @par Limitations:
- * - Inline metadata (not in blocks) is lost
- * - File structure (directory hierarchies) is not recovered
- * - Encryption/compression settings are recovered from header if readable
- * - Small files entirely in header may not be recoverable
+ * @par Limitations
+ * The journal is not read: operations that only the .wal file holds are recovered by opening the
+ * archive, not by this function. The archive must not be open. The whole file is scanned.
  *
  * @see compio_open_archive()
  */

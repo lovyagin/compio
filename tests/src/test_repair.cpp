@@ -1,4 +1,11 @@
 #include <gtest/gtest.h>
+
+#ifndef _WIN32
+#include <csignal>
+#include <sys/resource.h>
+#endif
+
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <vector>
@@ -271,6 +278,123 @@ TEST_F(RepairTest, RecoversDriftedOrphanPosViaTiling) {
     ASSERT_EQ(content, payload) << "recovered content must match original byte-for-byte";
 }
 
+static std::vector<uint8_t> file_bytes(const fs::path &path) {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+// Edits leave old copies of blocks and nodes behind and shift positions only in the inner nodes.
+TEST_F(RepairTest, EditedArchiveIsRecoveredExactly) {
+    for (uint32_t seed = 1; seed <= 20; ++seed) {
+        compio_config config;
+        compio_build_default_config(&config);
+        config.enable_wal = false;
+        config.b_tree_degree = 2 + static_cast<int>(seed % 3);
+        config.block_size = 512;
+        config.block_size__minimum = 128;
+        config.block_size__maximum = 2048;
+        compio_archive *archive = compio_open_archive(archive_path.c_str(), "w", &config);
+        ASSERT_NE(archive, nullptr);
+        std::vector<uint8_t> model[3];
+        const char *const names[] = {"one", "two", "empty"};
+        compio_close_file(compio_open_file("empty", archive));
+        uint32_t random = seed;
+        const auto next = [&](size_t limit) { return (random = random * 1664525u + 1013904223u) / 7 % limit; };
+        for (int step = 0; step < 40; ++step) {
+            const size_t which = next(2);
+            auto &data = model[which];
+            const size_t at = next(data.size() + 1);
+            size_t size = 1 + next(2000);
+            compio_file *file = compio_open_file(names[which], archive);
+            ASSERT_NE(file, nullptr);
+            ASSERT_EQ(compio_seek(file, static_cast<int64_t>(at), COMPIO_SEEK_SET), 0);
+            if (step % 3 != 2) {
+                const auto more = pseudo_random(size, random);
+                ASSERT_EQ(compio_insert(more.data(), size, file), size);
+                data.insert(data.begin() + static_cast<std::ptrdiff_t>(at), more.begin(), more.end());
+            } else {
+                size = std::min(size, data.size() - at);
+                ASSERT_EQ(compio_erase(size, file), size);
+                data.erase(data.begin() + static_cast<std::ptrdiff_t>(at), data.begin() + static_cast<std::ptrdiff_t>(at + size));
+            }
+            compio_close_file(file);
+            if (next(3) == 0) compio_flush(archive);
+        }
+        ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+
+        fs::remove_all(recover_dir);
+        EXPECT_EQ(compio_repair(archive_path.c_str(), recover_dir.c_str()), 3) << seed;
+        for (int i = 0; i < 3; ++i) EXPECT_TRUE(file_bytes(fs::path(recover_dir) / names[i]) == model[i]) << seed << names[i];
+    }
+}
+
+TEST_F(RepairTest, FilesWithTheSameLastNameAreAllRecovered) {
+    compio_config config;
+    compio_build_default_config(&config);
+    compio_archive *archive = compio_open_archive(archive_path.c_str(), "w", &config);
+    ASSERT_NE(archive, nullptr);
+    const std::vector<std::string> names{"a/x", "b/x", "c/X", "../x"};
+    for (size_t i = 0; i < names.size(); ++i) {
+        compio_file *file = compio_open_file(names[i].c_str(), archive);
+        ASSERT_NE(file, nullptr);
+        ASSERT_EQ(compio_write(names[i].data(), names[i].size(), file), names[i].size());
+        compio_close_file(file);
+    }
+    ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    EXPECT_EQ(compio_repair(archive_path.c_str(), recover_dir.c_str()), 4);
+    std::vector<std::string> found;
+    for (const auto &entry : fs::directory_iterator(recover_dir)) {
+        const auto bytes = file_bytes(entry.path());
+        found.emplace_back(bytes.begin(), bytes.end());
+    }
+    std::sort(found.begin(), found.end());
+    EXPECT_EQ(found, (std::vector<std::string>{"../x", "a/x", "b/x", "c/X"}));
+}
+
+// Either header slot may be the current one, and the other alone still leads to the file.
+TEST_F(RepairTest, UsesWhicheverHeaderSlotIsValid) {
+    compio_config config;
+    compio_build_default_config(&config);
+    compio_archive *archive = compio_open_archive(archive_path.c_str(), "w", &config);
+    ASSERT_NE(archive, nullptr);
+    const auto data = pseudo_random(100000, 5);
+    compio_file *file = compio_open_file("data", archive);
+    ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
+    compio_close_file(file);
+    ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    const uint64_t slot_size = compio::header().disk_size();
+    const fs::path copy = archive_path + ".copy";
+    fs::copy_file(archive_path, copy);
+    for (const uint64_t slot : {uint64_t{0}, uint64_t{1}}) {
+        fs::copy_file(copy, archive_path, fs::copy_options::overwrite_existing);
+        std::fstream io(archive_path, std::ios::binary | std::ios::in | std::ios::out);
+        io.seekp(static_cast<std::streamoff>(slot * slot_size));
+        io.write("damaged", 7);
+        io.close();
+        fs::remove_all(recover_dir);
+        EXPECT_EQ(compio_repair(archive_path.c_str(), recover_dir.c_str()), 1) << slot;
+        EXPECT_TRUE(file_bytes(fs::path(recover_dir) / "data") == data) << slot;
+    }
+}
+
+#ifdef __linux__
+TEST_F(RepairTest, AFullDiskIsReported) {
+    compio_config config;
+    compio_build_default_config(&config);
+    compio_archive *archive = compio_open_archive(archive_path.c_str(), "w", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("small", archive);
+    ASSERT_EQ(compio_write("data", 4, file), 4u);
+    compio_close_file(file);
+    ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    fs::create_directories(recover_dir);
+    fs::create_symlink("/dev/full", fs::path(recover_dir) / "small");
+    errno = 0;
+    EXPECT_EQ(compio_repair(archive_path.c_str(), recover_dir.c_str()), COMPIO_ERROR);
+    EXPECT_EQ(errno, ENOSPC);
+}
+#endif
+
 // Total index loss: every index node is wiped, so files can only be rebuilt
 // from the self-describing {hash,pos} back-refs carried by v2 storage blocks.
 TEST_F(RepairTest, RecoversOrphanBlocksViaBackref) {
@@ -360,3 +484,113 @@ TEST_F(RepairTest, StorageBlockBackrefRoundTripAndChecksum) {
         fclose(f);
     }
 }
+
+// The checksum of a block covers its data and its place, not the codec, the unpacked size and the checksum
+// of the unpacked data. The data is intact when one of those is damaged, so nothing may be lost.
+TEST_F(RepairTest, EveryBitOfTheUncheckedFieldsCanBeWrong) {
+    for (const auto type : {COMPIO_COMPRESS_DUMMY, COMPIO_COMPRESS_ZLIB, COMPIO_COMPRESS_LZ4, COMPIO_COMPRESS_ZSTD,
+                            COMPIO_COMPRESS_BROTLI}) {
+        for (const bool features : {false, true}) {
+            SCOPED_TRACE(std::to_string(type) + (features ? " with features" : ""));
+            compio_config config;
+            compio_build_default_config(&config);
+            compio_build_compressor_by_type(&config.compressor, type);
+            config.block_size = 1024;
+            config.block_size__minimum = 256;
+            config.block_size__maximum = 2048;
+            config.b_tree_degree = 2;
+            if (features) {
+                config.compression_goal = COMPIO_GOAL_SMALL;
+                config.byte_shuffle = true;
+            }
+            std::vector<uint8_t> payload;
+            for (uint32_t i = 0; i < 900; ++i) {
+                for (int shift = 0; shift < 32; shift += 8) payload.push_back(static_cast<uint8_t>((i * i * 5 + 70000) >> shift));
+            }
+            const std::vector<uint8_t> noise = pseudo_random(700, 5);
+            payload.insert(payload.end(), noise.begin(), noise.end());
+            compio_archive *archive = compio_open_archive(archive_path.c_str(), "w", &config);
+            ASSERT_NE(archive, nullptr);
+            compio_file *file = compio_open_file("data", archive);
+            ASSERT_NE(file, nullptr);
+            ASSERT_EQ(compio_write(payload.data(), payload.size(), file), payload.size());
+            compio_close_file(file);
+            ASSERT_EQ(compio_close_archive(archive), 0);
+
+            for (const bool index_lost : {false, true}) {
+                SCOPED_TRACE(index_lost ? "index lost" : "index whole");
+                if (index_lost) {
+                    ASSERT_GT(wipe_index_nodes(archive_path), 0);
+                }
+                const std::vector<uint8_t> good = file_bytes(archive_path);
+                std::vector<uint64_t> blocks;
+                {
+                    FILE *f = fopen(archive_path.c_str(), "rb");
+                    ASSERT_NE(f, nullptr);
+                    for (uint64_t at = 8192; at < good.size(); ++at) {
+                        if (good[at] != compio::storage_block::signature_crc32c) continue;
+                        compio::storage_block b;
+                        b.quiet = true;
+                        if (b.read_from(f, at)) blocks.push_back(at);
+                    }
+                    fclose(f);
+                }
+                ASSERT_GE(blocks.size(), 3u);
+                const auto check = [&](uint64_t at, int bit) {
+                    std::vector<uint8_t> bad = good;
+                    bad[at] ^= static_cast<uint8_t>(1 << bit);
+                    std::ofstream(archive_path, std::ios::binary).write(reinterpret_cast<const char *>(bad.data()), static_cast<std::streamsize>(bad.size()));
+                    fs::remove_all(recover_dir);
+                    EXPECT_EQ(compio_repair(archive_path.c_str(), recover_dir.c_str()), 1);
+                    EXPECT_TRUE(file_bytes(fs::path(recover_dir) / "data") == payload);
+                };
+                // signature, codec (1..4), size, unpacked size (13..20), key, checksum, checksum of the data (41..44)
+                for (size_t i = 0; i < blocks.size(); i += index_lost ? 2 : 1) {
+                    for (const auto &[from, to] : {std::pair{1, 5}, {13, 21}, {41, 45}}) {
+                        for (int byte = from; byte < to; ++byte) {
+                            for (int bit = 0; bit < 8; ++bit) {
+                                SCOPED_TRACE("block " + std::to_string(i) + " byte " + std::to_string(byte) + " bit " + std::to_string(bit));
+                                check(blocks[i] + static_cast<uint64_t>(byte), bit);
+                                if (HasFailure()) return;
+                            }
+                        }
+                    }
+                }
+                std::ofstream(archive_path, std::ios::binary).write(reinterpret_cast<const char *>(good.data()), static_cast<std::streamsize>(good.size()));
+            }
+        }
+    }
+}
+
+#ifndef _WIN32
+// A limit on the file size stands in for a file system that cannot hold a large sparse file.
+TEST_F(RepairTest, AFileTooLargeForTheFileSystemDoesNotStopTheOthers) {
+    compio_config config;
+    compio_build_default_config(&config);
+    compio_archive *archive = compio_open_archive(archive_path.c_str(), "w", &config);
+    ASSERT_NE(archive, nullptr);
+    for (const char *name : {"one", "sparse", "two"}) {
+        compio_file *file = compio_open_file(name, archive);
+        ASSERT_NE(file, nullptr);
+        if (std::string(name) == "sparse") {
+            ASSERT_EQ(compio_seek(file, 10 << 20, COMPIO_SEEK_SET), 0);
+        }
+        ASSERT_EQ(compio_write("data", 4, file), 4u);
+        compio_close_file(file);
+    }
+    ASSERT_EQ(compio_close_archive(archive), 0);
+
+    rlimit saved{};
+    ASSERT_EQ(getrlimit(RLIMIT_FSIZE, &saved), 0);
+    const rlimit small{1 << 20, saved.rlim_max};
+    auto *const handler = std::signal(SIGXFSZ, SIG_IGN);
+    ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &small), 0);
+    const int recovered = compio_repair(archive_path.c_str(), recover_dir.c_str());
+    ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &saved), 0);
+    std::signal(SIGXFSZ, handler);
+    EXPECT_EQ(recovered, 2);
+    EXPECT_EQ(file_bytes(fs::path(recover_dir) / "one").size(), 4u);
+    EXPECT_EQ(file_bytes(fs::path(recover_dir) / "two").size(), 4u);
+    EXPECT_FALSE(fs::exists(fs::path(recover_dir) / "sparse"));
+}
+#endif

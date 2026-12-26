@@ -10,7 +10,9 @@
 #include <memory>
 
 #include "compio/allocator.hpp"
+#include "compio/block_sharing.hpp"
 #include "compio/btree.hpp"
+#include "compio/codec_chooser.hpp"
 #include "compio/compressor_set.hpp"
 #include "compio/detail/work_pool.hpp"
 #include "compio/tree_types.hpp"
@@ -42,6 +44,9 @@ struct context_t {
     compressor_set *compressors;
     std::mutex *io_mutex;
     compio_checksum_type checksum_type;
+    // Null while every block uses the active compressor.
+    std::unique_ptr<codec_chooser> chooser;
+    bool deduplicate = false;
     // Cached blocks read their position from it: a shift moves the keys there
     // without visiting the blocks.
     const block_cache *cache = nullptr;
@@ -172,13 +177,32 @@ public:
      * so blocks may be packed on several threads at once
      *
      * @param key The block's key, taken by the caller before packing
+     * @param how The codec chooser's decision; ignored without a chooser
+     * @return What the chooser has to learn from the block
      */
-    void pack(storage_block &packed, const tree_key &key) const;
+    codec_chooser::outcome pack(storage_block &packed, const tree_key &key, codec_chooser::plan how) const;
+
+    /** @brief Pack this block alone: ask the codec chooser, if any, and let it learn from the result */
+    void pack_as_planned(storage_block &packed) const;
 
     /**
      * @brief The rest of write_back(): place a block made by pack() and index it
      */
     bool store(storage_block &packed);
+
+    /** @brief Hash of the data to look a duplicate up by */
+    uint64_t content() const { return content_hash(_data.get(), _size); }
+
+    /**
+     * @brief Instead of storing the block, index a stored block with the same data
+     *
+     * The data is compared, so equal hashes of different blocks do no harm.
+     * @return False if there is none; the block still has to be stored
+     */
+    bool share_duplicate(uint64_t content);
+
+    /** @brief Offer the block, just stored, to later duplicates */
+    void offer(uint64_t content) const;
 
     /** @brief Allocate file space for a block made by pack(); UINT64_MAX on failure */
     uint64_t place(const storage_block &packed);
@@ -341,10 +365,17 @@ public:
      * @param index B-tree index for block lookup and management
      * @param compressors Compressors for block compression/decompression
      * @param max_size Maximum number of blocks to keep in the LRU cache
+     * @param goal What the codecs of new blocks are chosen for
+     * @param byte_shuffle Whether the choice includes codecs after byte_shuffle
      */
     storage_block_reader(FILE *file, block_allocator *allocator, btree *index,
                          compressor_set *compressors, int max_size, std::mutex *io_mutex,
-                         compio_checksum_type checksum_type, unsigned compression_threads = 1);
+                         compio_checksum_type checksum_type,
+                         compio_compression_goal goal = COMPIO_GOAL_NONE, unsigned compression_threads = 1,
+                         bool byte_shuffle = false);
+
+    /** @brief Change what the codecs of new blocks are chosen for; the caller holds the archive exclusively */
+    void set_goal(compio_compression_goal goal, bool byte_shuffle = false);
 
     storage_block_reader(const storage_block_reader &) = delete;
     storage_block_reader &operator=(const storage_block_reader &) = delete;
@@ -364,6 +395,9 @@ public:
      * @return Shared pointer to the block, or nullptr if the block is invalid
      */
     std::shared_ptr<block> read_block(uint64_t addr, tree_key key);
+
+    /** @brief Store blocks with equal data once; the caller holds the archive exclusively */
+    void set_deduplicate(bool enabled) { context.deduplicate = enabled; }
 
     /** @brief Whether a read-ahead window is decompressed on several threads */
     bool decodes_in_parallel() const;

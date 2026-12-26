@@ -19,7 +19,10 @@
 #include <cstdio>
 #include <type_traits>
 #include <atomic>
+#include <memory>
 #include <mutex>
+
+#include "compio/debug_print.hpp"
 
 /**
  * @brief Macro to create a const reference to a smart_infile_object
@@ -31,38 +34,6 @@
  * @param t The type parameter of the smart_infile_object
  */
 #define readonly(x, t) (const_cast<const smart_infile_object<t> &>(x))
-
-/**
- * @brief Write data to file in little-endian format
- *
- * Writes the specified number of elements to a file stream, ensuring little-endian
- * byte order regardless of the system's native endianness. This function handles
- * byte swapping for multi-byte data types (16-bit, 32-bit, 64-bit) when running
- * on big-endian systems.
- *
- * @param ptr Pointer to the data to write
- * @param size Size of each element in bytes
- * @param nmemb Number of elements to write
- * @param stream File stream to write to
- * @return Number of elements successfully written
- */
-uint64_t lendian_fwrite(const void *ptr, uint64_t size, uint64_t nmemb, FILE *stream);
-
-/**
- * @brief Read data from file in little-endian format
- *
- * Reads the specified number of elements from a file stream, ensuring little-endian
- * byte order regardless of the system's native endianness. This function handles
- * byte swapping for multi-byte data types (16-bit, 32-bit, 64-bit) when running
- * on big-endian systems.
- *
- * @param ptr Pointer to buffer where data will be stored
- * @param size Size of each element in bytes
- * @param nmemb Number of elements to read
- * @param stream File stream to read from
- * @return Number of elements successfully read
- */
-uint64_t lendian_fread(void *ptr, uint64_t size, uint64_t nmemb, FILE *stream);
 
 /**
  * @brief Abstract base class for file-serializable objects
@@ -148,7 +119,6 @@ private:
         // returns 1 (meaning the count dropped from 1 to 0).
         // This prevents double-delete race conditions.
 
-
         /**
          * @brief Construct storage with existing data, optionally loaded from disk
          *
@@ -211,8 +181,7 @@ private:
 
                 // Log the failure; callers that can should still perform their own
                 // validity checks, but this at least records the corruption event.
-                std::fprintf(stderr,
-                             "smart_infile_object::storage: failed to read object at address %llu from FILE %p\n",
+                WARNING_PRINT("smart_infile_object::storage: failed to read object at address %llu from FILE %p\n",
                              static_cast<unsigned long long>(addr),
                              static_cast<void*>(file));
             }
@@ -226,7 +195,11 @@ private:
          */
         ~storage() {
             if (modified && !removed) {
-                write();
+                try {
+                    write();
+                } catch (...) {
+                    // Out of memory. What has to reach the file is written by a flush that reports errors.
+                }
             }
             delete data;
         }
@@ -263,6 +236,14 @@ private:
 
     storage *S; /**< Pointer to the shared storage structure */
 
+    // Owns `data` from the call on, also when there is no memory for the storage.
+    static storage *take(FILE *file, uint64_t addr, T *data, std::mutex *io_mutex, bool loaded_from_disk) {
+        std::unique_ptr<T> owned(data);
+        auto *taken = new storage(file, addr, data, io_mutex, loaded_from_disk);
+        owned.release();
+        return taken;
+    }
+
 public:
     /**
      * @brief Default constructor
@@ -281,7 +262,7 @@ public:
      * @param loaded_from_disk If true, object is considered clean
      */
     smart_infile_object(FILE *file, uint64_t addr, T *data, std::mutex *io_mutex, bool loaded_from_disk) 
-        : S(new storage(file, addr, data, io_mutex, loaded_from_disk)) {}
+        : S(take(file, addr, data, io_mutex, loaded_from_disk)) {}
 
     /**
      * @brief Construct by taking ownership of existing data
@@ -294,7 +275,7 @@ public:
      * @param data Pointer to existing object data (ownership is transferred)
      */
     smart_infile_object(FILE *file, uint64_t addr, T *data, std::mutex *io_mutex = nullptr) 
-        : S(new storage(file, addr, data, io_mutex)) {}
+        : S(take(file, addr, data, io_mutex, false)) {}
 
     /**
      * @brief Construct by reading from file
@@ -515,27 +496,5 @@ public:
         return true;
     }
 };
-
-#ifdef COMPIO_BENCHMARK_FILE_OPERATIONS_COUNTER
-/**
- * @brief Get the total number of bytes read
- *
- * Returns the cumulative count of bytes read through lendian_fread
- * since the program started or since the counter was last reset.
- *
- * @return Total number of bytes read
- */
-int get_n_read_bytes();
-
-/**
- * @brief Get the total number of bytes written
- *
- * Returns the cumulative count of bytes written through lendian_fwrite
- * since the program started or since the counter was last reset.
- *
- * @return Total number of bytes written
- */
-int get_n_written_bytes();
-#endif
 
 #endif // INFILE_OBJECT_HPP

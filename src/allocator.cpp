@@ -95,6 +95,7 @@ void free_blocks_manager::clear_regions() {
     total_free_ = 0;
     fragmentation_dirty_ = true;
     deferred_.clear();
+    deferred_bytes_ = 0;
     saved_deferred_.clear();
     saved_state_offset_ = saved_state_size_ = 0;
 }
@@ -209,14 +210,6 @@ void free_blocks_manager::defragment() {
     fragmentation_dirty_ = true;
 }
 
-void free_blocks_manager::print_list() const {
-    for (const auto &[offset, size] : by_offset_) {
-        DEBUG_PRINT("Block: %" PRIu64 ", %" PRIu64 "\n", offset, size);
-        UNUSED(offset);
-        UNUSED(size);
-    }
-}
-
 uint8_t free_blocks_manager::get_cached_fragmentation() const {
     // The value depends on the container size as well, which changes without
     // touching the free list, so it is recomputed on every call (it is O(1)).
@@ -241,10 +234,6 @@ free_blocks_manager::fragmentation_stats free_blocks_manager::get_fragmentation_
     stats.fragmentation_percent = calculate_fragmentation();
 
     return stats;
-}
-
-void free_blocks_manager::update_fragmentation() {
-    fragmentation_dirty_ = true;
 }
 
 bool free_blocks_manager::is_region_free(uint64_t offset, uint64_t size) const {
@@ -293,6 +282,11 @@ static uint64_t get_le64(const uint8_t *src) {
 }
 
 size_t free_blocks_manager::free_region_count() const { return by_offset_.size(); }
+
+bool free_blocks_manager::is_free(uint64_t offset) const {
+    const auto next = by_offset_.upper_bound(offset);
+    return next != by_offset_.begin() && offset - std::prev(next)->first < std::prev(next)->second;
+}
 
 uint32_t free_blocks_manager::serialize(std::vector<uint8_t> &buffer) {
     const size_t block_count = free_region_count();
@@ -598,7 +592,7 @@ block_allocator::block_allocator(compio_archive *archive, WalManager *wal)
     // and will be set properly when save_state() is called
 
     // Ensure we reserve space for double-buffered header
-    if (!(archive_->mode_b & mode_bit::r)) {
+    if (!archive_->is_readonly()) {
         uint64_t reserved_size = readonly(archive_->header, header)->reserved_size();
         if (readonly(archive_->header, header)->file_size < reserved_size) {
             archive_->header->file_size = reserved_size;
@@ -616,6 +610,19 @@ uint8_t block_allocator::get_fragmentation() const {
     if (!archive_) return 0;
     std::shared_lock<std::shared_mutex> lock(archive_->allocator_mutex);
     return blocks_manager_.get_cached_fragmentation();
+}
+
+uint64_t block_allocator::reserved_bytes() const {
+    if (!archive_) return 0;
+    std::shared_lock<std::shared_mutex> lock(archive_->allocator_mutex);
+    return blocks_manager_.deferred_bytes_;
+}
+
+void block_allocator::require_feature(uint64_t incompat_flag) {
+    std::unique_lock<std::shared_mutex> lock(archive_->allocator_mutex);
+    if ((readonly(archive_->header, header)->incompat_flags & incompat_flag) == 0) {
+        archive_->header->incompat_flags |= incompat_flag;
+    }
 }
 
 bool block_allocator::settled() const {
@@ -695,6 +702,7 @@ void block_allocator::deallocate(uint64_t offset, uint64_t size, bool perform_ma
     if (size == 0 || size > UINT64_MAX - offset || !archive_ || !archive_->header) {
         return;
     }
+    if (sharing_.drop_reference(offset)) return;
 
     bool run_maintenance = false;
     {
@@ -719,6 +727,7 @@ void block_allocator::deallocate(uint64_t offset, uint64_t size, bool perform_ma
         // Everything below it stays reserved until a full checkpoint is published.
         if (offset < archive_->published_file_size) {
             blocks_manager_.deferred_.emplace(offset, size);
+            blocks_manager_.deferred_bytes_ += size;
             return;
         }
 
@@ -951,7 +960,7 @@ void block_allocator::commit_state() {
             WARNING_PRINT("warning: failed to release a checkpoint's deferred region\n");
             continue;
         }
-        blocks_manager_.deferred_.erase(offset);
+        if (blocks_manager_.deferred_.erase(offset) != 0) blocks_manager_.deferred_bytes_ -= size;
         if (archive_->config.fill_holes_with_zeros) {
             release_to_filesystem(offset, size, merged_offset, merged_size);
         }
@@ -1012,6 +1021,30 @@ bool block_allocator::block_footprint(uint64_t addr, uint64_t seekable_end, uint
     }
     size = meta_size + compressed_size;
     return true;
+}
+
+bool block_allocator::count_references() {
+    if ((readonly(archive_->header, header)->incompat_flags & COMPIO_INCOMPAT_SHARED_BLOCKS) == 0) return true;
+    sharing_.set_possible();
+    const auto blocks = archive_->index->get_range(tree_key{}, tree_key{UINT64_MAX, UINT64_MAX});
+    if (!blocks) {
+        errno = EIO;
+        return false;
+    }
+    std::vector<uint64_t> addrs;
+    addrs.reserve(blocks->size());
+    for (const auto &entry : *blocks) addrs.push_back(entry.second.addr);
+    std::sort(addrs.begin(), addrs.end());
+    for (size_t i = 1; i < addrs.size(); ++i) {
+        if (addrs[i] == addrs[i - 1]) sharing_.add_reference(addrs[i]);
+    }
+    return true;
+}
+
+void block_allocator::allow_shared_blocks() {
+    if (sharing_.possible()) return;
+    require_feature(COMPIO_INCOMPAT_SHARED_BLOCKS);
+    sharing_.set_possible();
 }
 
 bool block_allocator::rebuild_from_index() {
@@ -1132,6 +1165,7 @@ bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, b
         tree_key key;
         tree_val val;
         uint64_t size;
+        std::vector<tree_key> sharers; // other entries that point at the block
     };
     std::vector<source> sources;
     sources.reserve(used_blocks.size());
@@ -1141,6 +1175,11 @@ bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, b
     for (const auto &[key, val] : used_blocks) {
         const uint64_t src = val.addr;
         constexpr uint64_t prefix_size = 2 + sizeof(uint64_t);
+        if (sharing_.possible() && !sources.empty() && sources.back().val.addr == src &&
+            sources.back().val.size == val.size) {
+            sources.back().sharers.push_back(key);
+            continue;
+        }
         if (src < previous_end || src > seekable_end || prefix_size > seekable_end - src) {
             WARNING_PRINT("warning: perform_defragmentation: invalid block address %" PRIu64 "\n", src);
             errno = EIO;
@@ -1165,7 +1204,7 @@ bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, b
             return false;
         }
         previous_end = src + block_size;
-        sources.push_back({key, val, block_size});
+        sources.push_back({key, val, block_size, {}});
     }
 
     if (validate_only) return true;
@@ -1197,12 +1236,27 @@ bool block_allocator::compaction_round(footprint_map &footprints, bool &moved, b
             dst_cursor += chunk;
             remaining -= chunk;
         }
-        if (!copied || !archive_->index->update(key, tree_val{target, val.size})) {
+        size_t repointed = 0; // of the block's own entry and those of its sharers
+        const size_t owners = 1 + it->sharers.size();
+        auto owner = [&](size_t i) -> const tree_key & { return i == 0 ? key : it->sharers[i - 1]; };
+        while (copied && repointed < owners && archive_->index->update(owner(repointed), tree_val{target, val.size})) {
+            ++repointed;
+        }
+        if (repointed < owners) {
             WARNING_PRINT("warning: perform_defragmentation: failed to move block at %" PRIu64 "\n", src);
-            deallocate(target, block_size, false);
-            if (errno == 0) errno = EIO;
+            const int error = errno ? errno : EIO;
+            while (repointed > 0 && archive_->index->update(owner(repointed - 1), tree_val{src, val.size})) --repointed;
+            if (repointed == 0) {
+                deallocate(target, block_size, false);
+            } else {
+                // Both copies stay, each with the entries that point at it now.
+                for (size_t i = 0; i < repointed; ++i) sharing_.drop_reference(src);
+                for (size_t i = 1; i < repointed; ++i) sharing_.add_reference(target);
+            }
+            errno = error;
             return false;
         }
+        sharing_.moved(src, target);
         // The old copy stays reserved until the header that no longer references it is durable.
         deallocate(src, block_size, false);
         if (budget_left) *budget_left -= std::min(*budget_left, block_size);

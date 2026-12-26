@@ -14,6 +14,7 @@ The archive header stores metadata including:
 - B-Tree root address
 - Address, size and checksum of the files table (name, size and id of every file)
 - Allocator state (offset and size)
+- Block size and B-Tree degree
 - **Compression type** - identifies which compression algorithm was used
 
 ### 2. Compression System
@@ -48,6 +49,35 @@ block whose codec is unknown fails to read with `ENOTSUP`). A compressed block a
 checksum of its uncompressed bytes, so a compressor that decodes to something else than it
 encoded is detected on read even if the stored bytes are intact.
 
+#### Codec chosen by the data
+With `compression_goal` set, the config compressor packs only the files table, and the codec of
+each new block is chosen by the data of its file. The first block of a file and then every 4th,
+8th and so on up to every 64th block is a probe: it is packed with all candidates of the goal.
+The price of a candidate is the time it takes to pack and unpack a block plus the time to move the
+packed bytes. The first part is a constant per codec, the second assumes 200, 30 or 2 MiB/s for
+`FAST`, `BALANCED` and `SMALL`. The candidate with the lowest price, averaged over the last few
+probes, packs the blocks that follow, so a single odd block does not switch the codec. A block that
+its codec does not shrink is stored and brings the next probe forward; while blocks are stored
+without trying, at least every 9th one is a probe. No clock is read, so the same writes with the
+same number of compression threads give the same archive.
+
+#### Shuffled blocks
+Compressors look for repeated byte strings, and arrays of binary numbers have few: the slowly
+changing bytes of neighbouring values are separated by bytes that look random. With `byte_shuffle`
+set, a probe also packs a rearranged copy of the block with every codec of the goal. The block is
+seen as rows of `width` bytes; each byte is replaced by its difference (modulo 256) to the byte one
+row above, and the bytes of each column are stored together, first column first. Bytes after the
+last whole row stay as they are.
+
+The width is the distance from 2 to 64 at which the bytes of a 2 KiB sample repeat most often. If
+fewer than one byte in eight repeats, as in most text and machine code, the rearranged copy is not
+tried. Between probes the width of the last probe is used, and a block that does not repeat at that
+distance is packed without shuffling and brings the next probe forward.
+
+The price: blocks packed with LZ4 take up to twice as long to unpack, a probe takes longer, and the
+archive cannot be opened by versions that do not know the feature. For that reason the option is
+off by default.
+
 ### 3. Storage System
 
 #### Block-based Storage
@@ -57,6 +87,32 @@ every block between `block_size__minimum` and `block_size__maximum`. Each block 
 - Compressed independently
 - Stored with metadata (codec, stored size, original size, owner back-reference, checksums)
 - Indexed in B-Tree by (file id, position)
+
+#### Shared blocks
+With `deduplicate` set, equal blocks are stored once and several index entries point at the same
+address. Two things make this work:
+- **Cutting by content.** Appended data is cut where a rolling hash of the last 64 bytes has a
+  certain pattern, into blocks of 1/4 to 4 times `block_size` (within the minimum and maximum).
+  After an insertion or a removal the cuts fall into the same places again, so only the blocks
+  around the change differ. Blocks of a fixed size would all differ from there on.
+- **Sharing.** Before a block is written, its content is looked up by hash among the blocks
+  written since the archive was opened. The found block is read back and compared, so a hash
+  collision costs time but no data. Its codec must be one the block would be stored with.
+
+The number of entries that point at a block is kept in memory only. It is counted from the index
+when an archive with shared blocks is opened, and the space of a
+block is freed when its last entry goes. Compaction moves a shared block once and updates every
+entry. The journal needs no records of its own: replayed writes find their duplicates again. The
+owner key inside a shared block names the entry that wrote it, so in such an archive a block of
+another file is not reported as misplaced, and `compio_repair` can give a shared block to all its
+owners only while the index is readable.
+
+An archive written without `deduplicate` is converted by opening it with the option and calling
+`compio_recompress`, which writes every block again. The blocks keep their cuts, so equal files are
+shared, and shifted copies are not.
+
+The first shared block sets `COMPIO_INCOMPAT_SHARED_BLOCKS` in the header. An archive that has never
+shared a block stays readable by earlier versions, even if it was written with `deduplicate`.
 
 #### Block Allocator
 Manages free space in the archive file with strategies:
@@ -70,7 +126,8 @@ saved in the archive on flush and close. Releasing a region and allocating with 
 or worst fit take logarithmic time in the number of free regions; first fit and next fit
 walk the regions in address order. Adjacent free regions are merged as soon as they appear.
 Fragmentation is the share of the archive taken by free regions. It is checked at every
-header publication (`compio_flush`, `compio_end_batch`, a checkpoint at `wal_max_size_bytes`)
+header publication (`compio_flush`, `compio_end_batch`, a checkpoint at `wal_max_size_bytes`
+or `reserved_space_threshold`)
 and on close. Space freed since the previous publication is still referenced by the durable
 header and is reused by the following writes, so a publication counts only space that stayed
 free over a whole interval; close counts all free space. When the share exceeds
@@ -81,12 +138,24 @@ allocator state moves into the lowest free region below it that fits. The space 
 becomes free once a header without the old references is published, so compaction runs in
 rounds that each end in a checkpoint, and the container is cut behind the last live byte
 after the final one. A crash at any point leaves the archive as of the last checkpoint. A
-gap smaller than every item above it can remain. With `fill_holes_with_zeros` freed regions are returned to the filesystem by hole punching (Linux, macOS, Windows).
+gap smaller than every item above it can remain.
+
+Between two publications the old copy of every rewritten block stays reserved for the durable
+header, so rewriting a whole archive in one interval takes twice its size. A block written
+after the publication is released at once when it is rewritten, which is why it is not more.
+`reserved_space_threshold` bounds this: once the old copies take a larger share of the
+container, the header is published and the following writes reuse their space. The container
+then settles at a steady share of free space instead of being compacted, so it can be larger
+after close than without the limit.
+
+With `fill_holes_with_zeros` freed regions are returned to the filesystem by hole punching (Linux, macOS, Windows).
 
 ### 4. Indexing (B-Tree)
 
-B-Tree index maps (file_hash, block_position) → (storage_address, block_size).
+B-Tree index maps (file id, block position) → (storage address, block size).
 - Configurable degree (branching factor)
+- An insertion or removal shifts the positions of all blocks behind it by a number stored next to
+  the child pointers, so it changes one path from the root and none of those blocks
 - Cached nodes for performance
 - Persistent on disk
 
@@ -146,19 +215,22 @@ transaction (`EBUSY`).
 ## Data Flow
 
 ### Write Operation
-1. Split data into blocks
-2. Compress each block with selected algorithm
-3. Allocate space in archive
-4. Write compressed block
-5. Update B-Tree index
-6. Cache decompressed data
+1. Find the blocks of the range in the index, split new data into blocks
+2. Change the blocks in the cache
+3. Append the operation to the journal
+
+Later, when a block leaves the cache or at a publication:
+
+4. Compress it
+5. Allocate fresh space and write it there
+6. Update the B-Tree index
 
 ### Read Operation
 1. Query B-Tree for block addresses
-2. Read compressed blocks from file
-3. Decompress with stored compression type
+2. Take the blocks that are in the cache
+3. Read the others and decompress them with the codec each block names
 4. Return requested data range
-5. Cache for future reads
+5. Keep the blocks in the cache; sequential reads also read ahead
 
 ## File Format
 
@@ -198,8 +270,9 @@ Plain form: one record per file
   - name (name_len bytes, no terminator)
 
 [Allocator State]
-  - Free block list
-  - Fragmentation data
+  - number of free regions (8 bytes), then offset and size of each (16 bytes)
+  - offset and size of the spare place for the next state (16 bytes)
+  - checksum (4 bytes, CRC32C of all bytes before it)
 
 [B-Tree Node]
   - signature (1 byte, 68), is_leaf (1 byte, 0 or 1), num_keys (4 bytes)
@@ -208,9 +281,11 @@ Plain form: one record per file
 
 [Storage Block]
   - signature (1 byte, 175 = FNV-1a checksums, 176 = CRC32C checksums)
-  - codec (4 bytes, 0 = stored as is, otherwise a compression_type)
+  - codec (4 bytes, 0 = stored as is, otherwise a compression_type; for a built-in type
+    bits 8-15 hold the row width of a shuffled block, 0 = not shuffled)
   - size (8 bytes, stored), original_size (8 bytes)
-  - owning key (16 bytes: file id and position), lets the index be rebuilt from blocks
+  - owning key (16 bytes: file id and the position the block was written at; insertions and
+    removals in front of it change only the index), lets the index be rebuilt from blocks
   - checksum (4 bytes, over the owning key and the stored bytes)
   - data_checksum (4 bytes, over the uncompressed bytes; 0 for a stored block)
   - stored bytes
@@ -235,15 +310,19 @@ archive; the `COMPIO_*_SUPPORTED` masks in `compio.h` list the bits a build unde
 The checksum covers the reserved bytes, and a rewrite carries them over unchanged, so a field
 defined there later survives an older version's read-write open.
 
-The format of this release is the base format: every feature it has is always present and has
-no flag, so all three words are zero and the masks are empty. A feature added later:
+Two optional features exist, each set in the header that publishes the first block that needs it:
+`COMPIO_INCOMPAT_SHARED_BLOCKS` (bit 0 of `incompat_flags`, see [Shared blocks](#shared-blocks)) and
+`COMPIO_INCOMPAT_SHUFFLED_BLOCKS` (bit 1, see [Shuffled blocks](#shuffled-blocks)), which a
+`compio_recompress` without `byte_shuffle` clears, as it leaves no such block. Everything else is the
+base format, which has no flags. A feature:
 
 1. takes the next free bit of the word that matches its failure mode;
 2. is set only in archives that use it, so an archive that does not stays readable by older versions;
 3. in the version that adds it, an archive without the bit keeps working and only the functions
    that need the feature fail (`errno = ENOTSUP`);
-4. is switched on for an existing archive by an explicit migration, which converts the data and
-   sets the bit in one published header; it is never done silently by an open.
+4. is switched on for an existing archive by an explicit choice, a config option or a migration,
+   and the bit is published in the same header as the first data that needs it; an open alone never
+   sets it.
 
 An incompatible change to the header slot itself is not possible by design; it would need a
 new signature, that is a different format.

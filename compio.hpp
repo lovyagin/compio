@@ -10,10 +10,11 @@
 #define COMPIO_HPP
 
 #include "compio.h"
+#include <cerrno>
 #include <cstdint>
-#include <memory>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <type_traits>
 
 namespace compio {
@@ -23,8 +24,29 @@ namespace compio {
  */
 class Exception : public std::runtime_error {
 public:
-    explicit Exception(const std::string& msg) : std::runtime_error(msg) {}
+    explicit Exception(const std::string& msg, int code = 0)
+        : std::runtime_error(code == 0 ? msg : msg + ": " + std::generic_category().message(code)), code_(code) {}
+
+    /**
+     * @brief The errno value of the failed call, 0 if it gave none
+     */
+    int code() const noexcept { return code_; }
+
+private:
+    int code_;
 };
+
+namespace detail {
+    // errno is cleared first, so that a failure never reports the code of an earlier one
+    template<typename Call>
+    void check(Call&& call, const char* message) {
+        errno = 0;
+        if (call() != COMPIO_SUCCESS) {
+            const int code = errno;
+            throw Exception(message, code);
+        }
+    }
+}
 
 /**
  * @brief RAII wrapper for compio_config
@@ -37,6 +59,21 @@ public:
 
     Config& set_compressor(const compio_compressor& comp) {
         config_.compressor = comp;
+        return *this;
+    }
+
+    Config& set_compression_goal(compio_compression_goal goal) {
+        config_.compression_goal = goal;
+        return *this;
+    }
+
+    Config& set_byte_shuffle(bool enable) {
+        config_.byte_shuffle = enable;
+        return *this;
+    }
+
+    Config& set_deduplicate(bool deduplicate) {
+        config_.deduplicate = deduplicate;
         return *this;
     }
 
@@ -75,8 +112,65 @@ public:
         return *this;
     }
 
+    Config& set_reserved_space_threshold(uint8_t threshold) {
+        config_.reserved_space_threshold = threshold;
+        return *this;
+    }
+
     Config& set_fragmentation_threshold(uint8_t threshold) {
         config_.fragmentation_threshold = threshold;
+        return *this;
+    }
+
+    /**
+     * @brief Smallest and largest uncompressed block; the largest is at least twice the block size
+     */
+    Config& set_block_size_limits(int minimum, int maximum) {
+        config_.block_size__minimum = minimum;
+        config_.block_size__maximum = maximum;
+        return *this;
+    }
+
+    Config& set_compression_threads(int threads) {
+        config_.compression_threads = threads;
+        return *this;
+    }
+
+    Config& set_defrag_step_bytes(uint64_t bytes) {
+        config_.defrag_step_bytes = bytes;
+        return *this;
+    }
+
+    Config& set_max_files(int files) {
+        config_.max_files = files;
+        return *this;
+    }
+
+    Config& set_checksum_type(compio_checksum_type type) {
+        config_.checksum_type = type;
+        return *this;
+    }
+
+    /**
+     * @brief Without the journal a crash can lose the archive
+     */
+    Config& set_enable_wal(bool enable) {
+        config_.enable_wal = enable;
+        return *this;
+    }
+
+    Config& set_wal_sync_mode(compio_wal_sync_mode mode) {
+        config_.wal_sync_mode = mode;
+        return *this;
+    }
+
+    Config& set_wal_max_size(uint64_t bytes) {
+        config_.wal_max_size_bytes = bytes;
+        return *this;
+    }
+
+    Config& set_auto_batch_size(int operations) {
+        config_.auto_batch_size = operations;
         return *this;
     }
 
@@ -195,9 +289,7 @@ public:
      */
     void seek(int64_t offset, uint8_t origin = COMPIO_SEEK_SET) {
         if (!file_) throw Exception("File is not open");
-        if (compio_seek(file_, offset, origin) != 0) {
-            throw Exception("Seek failed");
-        }
+        detail::check([&] { return compio_seek(file_, offset, origin); }, "Seek failed");
     }
 
     /**
@@ -215,6 +307,27 @@ public:
         if (!file_) throw Exception("File is not open");
         return compio_get_size(file_);
     }
+
+    /**
+     * @brief Check if sequential operations are being grouped into one journal transaction
+     */
+    bool is_auto_batching() const {
+        if (!file_) throw Exception("File is not open");
+        return compio_is_auto_batching(file_) != 0;
+    }
+
+    /**
+     * @brief Operation counter of the automatic batching (see compio_get_auto_batch_count)
+     */
+    int auto_batch_count() const {
+        if (!file_) throw Exception("File is not open");
+        return compio_get_auto_batch_count(file_);
+    }
+
+    /**
+     * @brief Handle for the C API; stays owned by this object
+     */
+    compio_file* get() const { return file_; }
 
     /**
      * @brief Check if file is open
@@ -236,11 +349,18 @@ public:
 private:
     friend class Archive;
 
-    explicit File(compio_file* file) : file_(file) {
-        if (!file_) throw Exception("Failed to open file");
-    }
+    explicit File(compio_file* file) : file_(file) {}
 
     compio_file* file_;
+};
+
+/**
+ * @brief Feature flags of the archive header (see compio_get_features)
+ */
+struct Features {
+    uint64_t compat;
+    uint64_t ro_compat;
+    uint64_t incompat;
 };
 
 /**
@@ -251,21 +371,17 @@ public:
     /**
      * @brief Open archive with default config
      */
-    Archive(const std::string& filepath, const std::string& mode) {
-        Config default_config;
-        archive_ = compio_open_archive(filepath.c_str(), mode.c_str(), default_config.get());
-        if (!archive_) {
-            throw Exception("Failed to open archive: " + filepath);
-        }
-    }
+    Archive(const std::string& filepath, const std::string& mode) : Archive(filepath, mode, Config()) {}
 
     /**
      * @brief Open archive with custom config
      */
     Archive(const std::string& filepath, const std::string& mode, const Config& config) {
+        errno = 0;
         archive_ = compio_open_archive(filepath.c_str(), mode.c_str(), config.get());
         if (!archive_) {
-            throw Exception("Failed to open archive: " + filepath);
+            const int code = errno;
+            throw Exception("Failed to open archive: " + filepath, code);
         }
     }
 
@@ -278,7 +394,7 @@ public:
 
     Archive& operator=(Archive&& other) noexcept {
         if (this != &other) {
-            close();
+            release();
             archive_ = other.archive_;
             other.archive_ = nullptr;
         }
@@ -286,7 +402,7 @@ public:
     }
 
     ~Archive() {
-        close();
+        release();
     }
 
     /**
@@ -294,7 +410,12 @@ public:
      */
     File open_file(const std::string& name) {
         if (!archive_) throw Exception("Archive is not open");
+        errno = 0;
         compio_file* file = compio_open_file(name.c_str(), archive_);
+        if (!file) {
+            const int code = errno;
+            throw Exception("Failed to open file: " + name, code);
+        }
         return File(file);
     }
 
@@ -303,8 +424,10 @@ public:
      */
     void remove_file(const std::string& name) {
         if (!archive_) throw Exception("Archive is not open");
-        if (compio_remove_file(archive_, name.c_str()) != 0) {
-            throw Exception("Failed to remove file: " + name);
+        errno = 0;
+        if (compio_remove_file(archive_, name.c_str()) != COMPIO_SUCCESS) {
+            const int code = errno;
+            throw Exception("Failed to remove file: " + name, code);
         }
     }
 
@@ -313,7 +436,7 @@ public:
      */
     void flush() {
         if (!archive_) throw Exception("Archive is not open");
-        compio_flush(archive_);
+        detail::check([&] { return compio_flush(archive_); }, "Failed to flush archive");
     }
 
     /**
@@ -321,9 +444,7 @@ public:
      */
     void defragment() {
         if (!archive_) throw Exception("Archive is not open");
-        if (compio_defragment(archive_) != 0) {
-            throw Exception("Defragmentation failed");
-        }
+        detail::check([&] { return compio_defragment(archive_); }, "Defragmentation failed");
     }
 
     /**
@@ -331,9 +452,7 @@ public:
      */
     void set_compressor(const compio_compressor &compressor) {
         if (!archive_) throw Exception("Archive is not open");
-        if (compio_set_compressor(archive_, &compressor) != COMPIO_SUCCESS) {
-            throw Exception("Setting the compressor failed");
-        }
+        detail::check([&] { return compio_set_compressor(archive_, &compressor); }, "Setting the compressor failed");
     }
 
     /**
@@ -341,9 +460,7 @@ public:
      */
     void register_compressor(const compio_compressor &compressor) {
         if (!archive_) throw Exception("Archive is not open");
-        if (compio_register_compressor(archive_, &compressor) != COMPIO_SUCCESS) {
-            throw Exception("Registering the compressor failed");
-        }
+        detail::check([&] { return compio_register_compressor(archive_, &compressor); }, "Registering the compressor failed");
     }
 
     /**
@@ -353,9 +470,7 @@ public:
     uint64_t recompress() {
         if (!archive_) throw Exception("Archive is not open");
         uint64_t rewritten = 0;
-        if (compio_recompress(archive_, &rewritten) != COMPIO_SUCCESS) {
-            throw Exception("Recompression failed");
-        }
+        detail::check([&] { return compio_recompress(archive_, &rewritten); }, "Recompression failed");
         return rewritten;
     }
 
@@ -364,9 +479,7 @@ public:
      */
     void begin_transaction() {
         if (!archive_) throw Exception("Archive is not open");
-        if (compio_begin_transaction(archive_) != COMPIO_SUCCESS) {
-            throw Exception("Starting the transaction failed");
-        }
+        detail::check([&] { return compio_begin_transaction(archive_); }, "Starting the transaction failed");
     }
 
     /**
@@ -374,9 +487,7 @@ public:
      */
     void commit_transaction() {
         if (!archive_) throw Exception("Archive is not open");
-        if (compio_commit_transaction(archive_) != COMPIO_SUCCESS) {
-            throw Exception("Committing the transaction failed");
-        }
+        detail::check([&] { return compio_commit_transaction(archive_); }, "Committing the transaction failed");
     }
 
     /**
@@ -384,10 +495,51 @@ public:
      */
     void abort_transaction() {
         if (!archive_) throw Exception("Archive is not open");
-        if (compio_abort_transaction(archive_) != COMPIO_SUCCESS) {
-            throw Exception("Aborting the transaction failed");
-        }
+        detail::check([&] { return compio_abort_transaction(archive_); }, "Aborting the transaction failed");
     }
+
+    /**
+     * @brief Start a batch of operations that is committed as a whole (see compio_begin_batch)
+     */
+    void begin_batch() {
+        if (!archive_) throw Exception("Archive is not open");
+        detail::check([&] { return compio_begin_batch(archive_); }, "Starting the batch failed");
+    }
+
+    /**
+     * @brief Commit the batch; nested batches are committed with the outermost one
+     */
+    void end_batch() {
+        if (!archive_) throw Exception("Archive is not open");
+        detail::check([&] { return compio_end_batch(archive_); }, "Ending the batch failed");
+    }
+
+    /**
+     * @brief How much of the container is free and how it is split
+     */
+    compio_fragmentation_stats fragmentation_stats() const {
+        if (!archive_) throw Exception("Archive is not open");
+        compio_fragmentation_stats stats{};
+        detail::check([&] { return compio_get_fragmentation_stats(archive_, &stats); },
+                      "Reading the fragmentation statistics failed");
+        return stats;
+    }
+
+    /**
+     * @brief Feature flags recorded in the archive header
+     */
+    Features features() const {
+        if (!archive_) throw Exception("Archive is not open");
+        Features f{};
+        detail::check([&] { return compio_get_features(archive_, &f.compat, &f.ro_compat, &f.incompat); },
+                      "Reading the feature flags failed");
+        return f;
+    }
+
+    /**
+     * @brief Handle for the C API; stays owned by this object
+     */
+    compio_archive* get() const { return archive_; }
 
     /**
      * @brief Check if archive is open
@@ -397,18 +549,131 @@ public:
     }
 
     /**
-     * @brief Close the archive explicitly
+     * @brief Close the archive explicitly; throws if the last changes could not be written
+     *
+     * The destructor closes it as well, but cannot report a failure.
      */
     void close() {
-        if (archive_) {
-            compio_close_archive(archive_);
-            archive_ = nullptr;
+        errno = 0;
+        if (!release()) {
+            const int code = errno;
+            throw Exception("Failed to close archive", code);
         }
     }
 
 private:
+    bool release() noexcept {
+        compio_archive *archive = archive_;
+        archive_ = nullptr;
+        return !archive || compio_close_archive(archive) == COMPIO_SUCCESS;
+    }
+
     compio_archive* archive_;
 };
+
+/**
+ * @brief Transaction that is aborted unless commit() was called
+ *
+ * Covers the whole archive, like compio_begin_transaction(). Must not outlive the archive object;
+ * closing the archive earlier aborts the transaction.
+ */
+class Transaction {
+public:
+    explicit Transaction(Archive& archive) : archive_(archive) {
+        archive_.begin_transaction();
+        open_ = true;
+    }
+
+    Transaction(const Transaction&) = delete;
+    Transaction& operator=(const Transaction&) = delete;
+
+    ~Transaction() {
+        if (open_ && archive_.is_open()) compio_abort_transaction(archive_.get());
+    }
+
+    /**
+     * @brief Make the changes durable
+     *
+     * A failure with code() == EBUSY means that a batch is still open: end it and commit again.
+     */
+    void commit() {
+        if (!open_) throw Exception("Transaction is over");
+        // After a failure the transaction may still be open, then the destructor aborts it.
+        archive_.commit_transaction();
+        open_ = false;
+    }
+
+    /**
+     * @brief Drop the changes now and learn whether that worked
+     */
+    void abort() {
+        if (!open_) throw Exception("Transaction is over");
+        open_ = false;
+        archive_.abort_transaction();
+    }
+
+private:
+    Archive& archive_;
+    bool open_ = false;
+};
+
+/**
+ * @brief Batch that ends with the scope
+ *
+ * A batch cannot be undone: leaving the scope with an exception commits what was done so far.
+ * Use Transaction to drop it. Must not outlive the archive object.
+ */
+class Batch {
+public:
+    explicit Batch(Archive& archive) : archive_(archive) {
+        archive_.begin_batch();
+        open_ = true;
+    }
+
+    Batch(const Batch&) = delete;
+    Batch& operator=(const Batch&) = delete;
+
+    ~Batch() {
+        if (open_ && archive_.is_open()) compio_end_batch(archive_.get());
+    }
+
+    /**
+     * @brief Commit the batch; throws on a failure, which the destructor cannot report
+     */
+    void end() {
+        if (!open_) throw Exception("Batch is over");
+        open_ = false;
+        archive_.end_batch();
+    }
+
+private:
+    Archive& archive_;
+    bool open_ = false;
+};
+
+/**
+ * @brief Compression type recorded in the header of an archive
+ */
+inline compio_compression_type compression_type(const std::string& filepath) {
+    compio_compression_type type{};
+    detail::check([&] { return compio_get_compression_type(filepath.c_str(), &type); },
+                  "Reading the compression type failed");
+    return type;
+}
+
+/**
+ * @brief Save what is left of a damaged archive into a directory (see compio_repair)
+ * @return number of recovered files
+ */
+inline int repair(const std::string& filepath, const std::string& output_dir) {
+    errno = 0;
+    const int recovered = compio_repair(filepath.c_str(), output_dir.c_str());
+    if (recovered < 0) {
+        const int code = errno;
+        throw Exception("Repair failed: " + filepath, code);
+    }
+    return recovered;
+}
 
 /**
  * @brief Helper functions for building compressors
@@ -426,9 +691,21 @@ namespace compressors {
         return comp;
     }
 
+    inline compio_compressor zlib(int level) {
+        compio_compressor comp;
+        compio_build_zlib_compressor_with_level(&comp, level);
+        return comp;
+    }
+
     inline compio_compressor lz4() {
         compio_compressor comp;
         compio_build_lz4_compressor(&comp);
+        return comp;
+    }
+
+    inline compio_compressor lz4(int level) {
+        compio_compressor comp;
+        compio_build_lz4_compressor_with_level(&comp, level);
         return comp;
     }
 
@@ -438,9 +715,30 @@ namespace compressors {
         return comp;
     }
 
+    inline compio_compressor zstd(int level) {
+        compio_compressor comp;
+        compio_build_zstd_compressor_with_level(&comp, level);
+        return comp;
+    }
+
     inline compio_compressor brotli() {
         compio_compressor comp;
         compio_build_brotli_compressor(&comp);
+        return comp;
+    }
+
+    inline compio_compressor brotli(int level) {
+        compio_compressor comp;
+        compio_build_brotli_compressor_with_level(&comp, level);
+        return comp;
+    }
+
+    /**
+     * @brief Built-in compressor of a type, e.g. the one compression_type() returned
+     */
+    inline compio_compressor by_type(compio_compression_type type) {
+        compio_compressor comp;
+        detail::check([&] { return compio_build_compressor_by_type(&comp, type); }, "Not a built-in compressor");
         return comp;
     }
 }

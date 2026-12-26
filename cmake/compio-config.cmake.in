@@ -1,0 +1,11 @@
+@PACKAGE_INIT@
+
+include("${CMAKE_CURRENT_LIST_DIR}/compio-dependencies.cmake")
+if (COMPIO_MISSING_DEPENDENCIES)
+    set(compio_FOUND FALSE)
+    set(compio_NOT_FOUND_MESSAGE "compio needs libraries that were not found: ${COMPIO_MISSING_DEPENDENCIES}")
+    return()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/compio-targets.cmake")
+check_required_components(compio)

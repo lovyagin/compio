@@ -3,7 +3,9 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
+#include <system_error>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -15,9 +17,11 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <io.h>
+#include <sys/stat.h>
 #include <intrin.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -31,7 +35,7 @@
 #include <sys/param.h>
 #endif
 
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 #include <immintrin.h>
 #elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
@@ -66,21 +70,6 @@ uint8_t parse_mode(const char *mode) {
         }
     }
     return mode_b;
-}
-
-uint64_t fnv1a(const char *s) {
-    uint64_t hash = 0xcbf29ce484222325;
-    while (*s)
-        hash = (hash ^ *s++) * 0x100000001b3;
-    return hash;
-}
-
-uint64_t fnv1a(const uint8_t *data, size_t size) {
-    uint64_t hash = 0xcbf29ce484222325;
-    for (size_t i = 0; i < size; ++i) {
-        hash = (hash ^ data[i]) * 0x100000001b3;
-    }
-    return hash;
 }
 
 uint32_t fnv1a_32(const uint8_t *data, size_t size) {
@@ -126,7 +115,7 @@ static uint32_t crc32c_sw(uint32_t crc, const uint8_t *data, size_t size) {
     return ~c;
 }
 
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
     #define COMPIO_HAVE_HW_CRC 1
     #define COMPIO_HAVE_VPCLMUL 1
     #define COMPIO_HW_CRC_TARGET __attribute__((target("sse4.2")))
@@ -376,18 +365,21 @@ static crc32c_fold_width crc32c_fold_support() {
 }
 #endif
 
-COMPIO_HW_CRC_TARGET static uint32_t crc32c_hw(uint32_t crc, const uint8_t *data, size_t size) {
+#if defined(COMPIO_HAVE_VPCLMUL)
+template <uint64_t (*fold)(uint64_t, const uint8_t *&, size_t &)>
+COMPIO_HW_CRC_TARGET static uint32_t crc32c_folded(uint32_t crc, const uint8_t *data, size_t size) {
     uint64_t c = ~crc;
     const uint8_t *p = data;
-#if defined(COMPIO_HAVE_VPCLMUL)
-    const crc32c_fold_width width = size >= crc32c_fold_min ? crc32c_fold_support() : crc32c_fold_width::none;
-    if (width != crc32c_fold_width::none) {
-        c = width == crc32c_fold_width::zmm ? crc32c_vpclmul512(c, p, size) : crc32c_vpclmul256(c, p, size);
-        for (; size >= sizeof(uint64_t); size -= sizeof(uint64_t), p += sizeof(uint64_t)) c = crc32c_u64(c, p);
-        for (; size > 0; --size) c = crc32c_u8(c, *p++);
-        return ~static_cast<uint32_t>(c);
-    }
+    if (size >= crc32c_fold_min) c = fold(c, p, size);
+    for (; size >= sizeof(uint64_t); size -= sizeof(uint64_t), p += sizeof(uint64_t)) c = crc32c_u64(c, p);
+    for (; size > 0; --size) c = crc32c_u8(c, *p++);
+    return ~static_cast<uint32_t>(c);
+}
 #endif
+
+COMPIO_HW_CRC_TARGET static uint32_t crc32c_laned(uint32_t crc, const uint8_t *data, size_t size) {
+    uint64_t c = ~crc;
+    const uint8_t *p = data;
     init_crc32c_shift();
     while (size > 0 && (reinterpret_cast<uintptr_t>(p) & 7) != 0) {
         c = crc32c_u8(c, *p++);
@@ -399,28 +391,50 @@ COMPIO_HW_CRC_TARGET static uint32_t crc32c_hw(uint32_t crc, const uint8_t *data
     for (; size > 0; --size) c = crc32c_u8(c, *p++);
     return ~static_cast<uint32_t>(c);
 }
+
+static uint32_t crc32c_hw(uint32_t crc, const uint8_t *data, size_t size) {
+#if defined(COMPIO_HAVE_VPCLMUL)
+    const crc32c_fold_width width = size >= crc32c_fold_min ? crc32c_fold_support() : crc32c_fold_width::none;
+    if (width == crc32c_fold_width::zmm) return crc32c_folded<crc32c_vpclmul512>(crc, data, size);
+    if (width == crc32c_fold_width::ymm) return crc32c_folded<crc32c_vpclmul256>(crc, data, size);
+#endif
+    return crc32c_laned(crc, data, size);
+}
+
+static bool has_hw_crc() {
+#if defined(__aarch64__)
+    return true; // built for a target that has the crc32 instructions (__ARM_FEATURE_CRC32)
+#elif defined(_MSC_VER) && !defined(__clang__)
+    int info[4];
+    __cpuid(info, 1);
+    return (info[2] & (1 << 20)) != 0; // SSE4.2 is bit 20 of ECX
+#else
+    return __builtin_cpu_supports("sse4.2");
+#endif
+}
 #endif
 
 uint32_t crc32c_continue(uint32_t crc, const uint8_t *data, size_t size) {
 #if defined(COMPIO_HAVE_HW_CRC)
-    #if defined(__aarch64__)
-    // Built for a target that has the crc32 instructions (__ARM_FEATURE_CRC32).
-    return crc32c_hw(crc, data, size);
-    #elif defined(__GNUC__) || defined(__clang__)
-    // Runtime check for SSE4.2 support
-    if (__builtin_cpu_supports("sse4.2")) {
-        return crc32c_hw(crc, data, size);
-    }
-    #elif defined(_MSC_VER)
-    // Runtime check for SSE4.2 support on MSVC
-    int cpuInfo[4];
-    __cpuid(cpuInfo, 1);
-    if (cpuInfo[2] & (1 << 20)) { // SSE4.2 bit is 20 in ECX
-        return crc32c_hw(crc, data, size);
-    }
-    #endif
+    if (has_hw_crc()) return crc32c_hw(crc, data, size);
 #endif
     return crc32c_sw(crc, data, size);
+}
+
+std::vector<crc32c_variant> crc32c_variants() {
+    std::vector<crc32c_variant> found{{"table", crc32c_sw}};
+#if defined(COMPIO_HAVE_HW_CRC)
+    if (has_hw_crc()) found.push_back({"instruction", crc32c_laned});
+#endif
+#if defined(COMPIO_HAVE_VPCLMUL)
+    if (__builtin_cpu_supports("vpclmulqdq") && __builtin_cpu_supports("avx2")) {
+        found.push_back({"avx2", crc32c_folded<crc32c_vpclmul256>});
+    }
+    if (__builtin_cpu_supports("vpclmulqdq") && __builtin_cpu_supports("avx512f")) {
+        found.push_back({"avx512", crc32c_folded<crc32c_vpclmul512>});
+    }
+#endif
+    return found;
 }
 
 uint32_t crc32c(const uint8_t *data, size_t size) {
@@ -487,6 +501,7 @@ int fseek64(FILE *file, int64_t offset, int whence) {
 #ifdef _WIN32
     return _fseeki64(file, offset, whence);
 #else
+    static_assert(sizeof(off_t) == sizeof(int64_t), "files past 2 GiB need _FILE_OFFSET_BITS=64");
     return fseeko(file, static_cast<off_t>(offset), whence);
 #endif
 }
@@ -529,6 +544,75 @@ bool sync_parent_directory(const std::string &path) {
     const bool ok = fsync(fd) == 0;
     close(fd);
     return ok;
+#endif
+}
+
+bool lock_file(FILE *file, bool exclusive) {
+#ifdef _WIN32
+    const HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file)));
+    // Locked bytes cannot be read through other handles, so the byte is one no archive reaches.
+    OVERLAPPED where{};
+    where.OffsetHigh = 0x7FFFFFFF;
+    const DWORD flags = LOCKFILE_FAIL_IMMEDIATELY | (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0);
+    if (LockFileEx(handle, flags, 0, 1, 0, &where)) return true;
+    const DWORD error = GetLastError();
+    if (error != ERROR_LOCK_VIOLATION && error != ERROR_IO_PENDING) return true;
+#else
+    int result = 0;
+    do {
+        result = flock(fileno(file), (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB);
+    } while (result != 0 && errno == EINTR);
+    if (result == 0 || errno != EWOULDBLOCK) return true;
+#endif
+    errno = EBUSY;
+    return false;
+}
+
+void unlock_file(FILE *file) {
+#ifdef _WIN32
+    (void)file; // a child process does not inherit the lock
+#else
+    flock(fileno(file), LOCK_UN);
+#endif
+}
+
+void close_on_exec(FILE *file) {
+#ifdef _WIN32
+    (void)file;
+#else
+    fcntl(fileno(file), F_SETFD, FD_CLOEXEC);
+#endif
+}
+
+bool is_regular_file(FILE *file) {
+#ifdef _WIN32
+    struct _stat64 st;
+    const bool known = _fstat64(_fileno(file), &st) == 0;
+    const bool directory = known && (st.st_mode & _S_IFMT) == _S_IFDIR;
+    const bool regular = known && (st.st_mode & _S_IFMT) == _S_IFREG;
+#else
+    struct stat st;
+    const bool known = fstat(fileno(file), &st) == 0;
+    const bool directory = known && S_ISDIR(st.st_mode);
+    const bool regular = known && S_ISREG(st.st_mode);
+#endif
+    if (!regular) errno = directory ? EISDIR : EINVAL;
+    return regular;
+}
+
+std::string resolved_path(const std::string &path) {
+    try {
+        return std::filesystem::canonical(path).string();
+    } catch (const std::system_error &) {
+        return path;
+    }
+}
+
+bool resize_file(FILE *file, uint64_t size) {
+#ifdef _WIN32
+    return _chsize_s(_fileno(file), static_cast<int64_t>(size)) == 0;
+#else
+    return ftruncate(fileno(file), static_cast<off_t>(size)) == 0;
 #endif
 }
 

@@ -12,6 +12,11 @@ permissions:
   pages: write
   id-token: write
 
+# two pushes in a row must not race for the gh-pages branch
+concurrency:
+  group: deploy-docs
+  cancel-in-progress: false
+
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest

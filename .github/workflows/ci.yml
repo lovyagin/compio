@@ -41,7 +41,7 @@ jobs:
         run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
-        run: cmake --build build --config Release --parallel
+        run: cmake --build build --config Release --parallel 4
 
       - name: Run tests
         run: >
@@ -51,6 +51,14 @@ jobs:
           --no-tests=error
           --output-junit test-results.xml
 
+      # Writes about 15 GB, so not on every pull request.
+      - name: Archive past 4 GiB
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          stress=$(find build/tests -name 'compio_stress' -type f -o -name 'compio_stress.exe' -type f | head -n 1)
+          mkdir large && "$stress" large --seed=1 --seeds=2 --dir=large 2> large/warnings.txt
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -58,3 +66,111 @@ jobs:
           name: test-results-${{ matrix.os }}
           path: build/test-results.xml
           if-no-files-found: ignore
+
+  # Assertions are on here; the release builds above do not have them. The power loss
+  # simulation is left out: it takes too long with a sanitizer.
+  sanitizers:
+    name: Sanitizers (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: address, undefined
+            options: -DCOMPIO_SANITIZE_ADDRESS=ON -DCOMPIO_SANITIZE_UNDEFINED=ON
+            targets: all
+            tests: -E power_loss
+          - name: thread
+            options: -DCOMPIO_SANITIZE_THREAD=ON
+            targets: compio_stress
+            tests: -R "stress_(threads|failures_in_threads)"
+    env:
+      VCPKG_DISABLE_METRICS: 1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Identify vcpkg revision
+        id: vcpkg
+        run: echo "revision=$(git rev-parse HEAD:vcpkg)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/vcpkg_installed
+          key: vcpkg-ubuntu-latest-${{ steps.vcpkg.outputs.revision }}-${{ hashFiles('vcpkg.json') }}
+
+      - name: Configure
+        run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g" ${{ matrix.options }}
+
+      - name: Build
+        run: cmake --build build --target ${{ matrix.targets }} --parallel 4
+
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error --parallel 2 ${{ matrix.tests }}
+
+  # An archive has the same bytes on every machine. The golden archives were written on a little-endian
+  # one, this job reads them on a big-endian one. What takes minutes under emulation is left out.
+  big-endian:
+    name: Big-endian (s390x, emulated)
+    runs-on: ubuntu-latest
+    container: debian:trixie
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install the cross compiler and libraries
+        run: |
+          dpkg --add-architecture s390x
+          apt-get update
+          apt-get install -y --no-install-recommends cmake ninja-build qemu-user g++-s390x-linux-gnu \
+            libstdc++6:s390x zlib1g-dev:s390x liblz4-dev:s390x libzstd-dev:s390x libbrotli-dev:s390x libgtest-dev:s390x
+
+      - name: Configure
+        run: >
+          cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=s390x
+          -DCMAKE_C_COMPILER=s390x-linux-gnu-gcc -DCMAKE_CXX_COMPILER=s390x-linux-gnu-g++
+          -DCMAKE_CROSSCOMPILING_EMULATOR=qemu-s390x
+          -DCOMPIO_BUILD_BENCHMARKS=OFF -DCOMPIO_BUILD_EXAMPLES=OFF -DCOMPIO_INSTALL=OFF
+
+      - name: Build
+        run: cmake --build build --parallel 4
+
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error --parallel 4 -E "power_loss|out_of_memory"
+
+  # The compiler makes programs that the runner can execute, only the libraries differ.
+  i386:
+    name: 32-bit (i386)
+    runs-on: ubuntu-latest
+    container: debian:trixie
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install the cross compiler and libraries
+        run: |
+          dpkg --add-architecture i386
+          apt-get update
+          apt-get install -y --no-install-recommends cmake ninja-build g++-i686-linux-gnu \
+            libstdc++6:i386 zlib1g-dev:i386 liblz4-dev:i386 libzstd-dev:i386 libbrotli-dev:i386 libgtest-dev:i386
+
+      - name: Configure
+        run: >
+          cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=i686
+          -DCMAKE_C_COMPILER=i686-linux-gnu-gcc -DCMAKE_CXX_COMPILER=i686-linux-gnu-g++
+          -DCOMPIO_BUILD_BENCHMARKS=OFF -DCOMPIO_BUILD_EXAMPLES=OFF -DCOMPIO_INSTALL=OFF
+
+      - name: Build
+        run: cmake --build build --parallel 4
+
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error --parallel 4

@@ -7,7 +7,7 @@ archive. They are built together with the library (targets `compio_unpack` and
 | Tool | Use it when | Reads damaged metadata? |
 |------|-------------|--------------------------|
 | `compio_unpack` | The archive is **healthy** and you want every file extracted. | No — needs a valid header/index. |
-| `compio_repair` | The archive is **corrupted** (bad header/index) and you want to salvage whatever is still intact. | Yes — bypasses metadata. |
+| `compio_repair` | The archive is **corrupted** (bad header/index) and you want to salvage whatever is still intact. | Yes — follows whatever metadata is intact. |
 
 Both print full help with `-h` / `--help`, validate their arguments, and use
 standard exit codes: `0` on success, `1` on error or bad usage.
@@ -36,8 +36,9 @@ not depend on file size.
 
 - `-h`, `--help` — show help and exit.
 
-**Safety**: archived names containing `..` or absolute paths are rejected
-(path-traversal guard).
+**Safety**: a file is skipped, with a message, when its name is absolute or has `..` as a
+component, when it would overwrite the archive itself, or when an earlier file already has its path
+(`a/b` and `a//b`). The other files are still extracted, and the exit code is `1`.
 
 **Examples**
 
@@ -57,9 +58,8 @@ compio_unpack data.compio dump_
 compio_repair <archive_path> <output_dir> [--force]
 ```
 
-Scans the archive sequentially by block/index signatures and extracts whatever
-intact data it finds, bypassing damaged metadata. This is **best-effort**
-recovery, not a guarantee.
+Follows the index of the archive and scans the whole file for the blocks that a
+damaged index no longer reaches. This is **best-effort** recovery, not a guarantee.
 
 **Arguments**
 
@@ -74,8 +74,9 @@ recovery, not a guarantee.
 
 **Limitations** (inherited from `compio_repair`):
 
-- small files stored inline in the header may not be recoverable;
-- the original directory structure is not reconstructed;
+- operations that only the journal (`.wal`) holds are not recovered, open the archive for that;
+- the original directory structure is not reconstructed: files with the same last name get their
+  id appended;
 - recovery is proportional to archive size (full sequential scan).
 
 **Example**

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "compio.h"
+#include "compio/block_sharing.hpp"
 
 namespace compio {
 
@@ -95,11 +96,6 @@ public:
     void defragment();
 
     /**
-     * @brief Print current free blocks list for debugging
-     */
-    void print_list() const;
-
-    /**
      * @brief Statistics about free blocks fragmentation
      */
     struct fragmentation_stats {
@@ -130,11 +126,6 @@ public:
     uint8_t calculate_fragmentation() const;
 
     /**
-     * @brief Mark the cached fragmentation value as stale (triggers recalculation on next read)
-     */
-    void update_fragmentation();
-
-    /**
      * @brief Check if a region is already marked as free
      * @param offset Start offset of the region
      * @param size Size of the region
@@ -158,6 +149,9 @@ public:
      * @brief Number of free regions
      */
     size_t free_region_count() const;
+
+    /** @brief Whether the byte at this offset is free */
+    bool is_free(uint64_t offset) const;
 
     /**
      * @brief Serialize manager state to buffer
@@ -207,6 +201,7 @@ private:
     // Deferred regions remain unavailable until the snapshot containing them
     // is published. Keep entries separate so later frees cannot merge into it.
     region_map deferred_;
+    uint64_t deferred_bytes_ = 0;                       /**< Total size of deferred_ */
     region_map saved_deferred_;
     uint64_t saved_state_offset_ = 0;
     uint64_t saved_state_size_ = 0;
@@ -265,6 +260,11 @@ public:
     explicit block_allocator(compio_archive *archive, WalManager *wal = nullptr);
 
     /**
+     * @brief Goes on without the journal, which is about to be destroyed
+     */
+    void detach_wal() { wal_ = nullptr; }
+
+    /**
      * @brief Allocate storage block
      * @param size Required block size
      * @return Offset of allocated block
@@ -319,6 +319,24 @@ public:
      */
     bool force_defragmentation(uint64_t budget_bytes = 0);
 
+    /** Bytes of old copies that wait for the next publication. */
+    [[nodiscard]] uint64_t reserved_bytes() const;
+
+    /** @brief Set an INCOMPAT flag of the archive before the first block that needs it is published */
+    void require_feature(uint64_t incompat_flag);
+
+    /** Blocks with several owners and contents to share. deallocate() only drops a reference while there are others. */
+    block_sharing &sharing() { return sharing_; }
+
+    /**
+     * @brief Count the index entries that share a block, for an archive just opened
+     * @return False if the index cannot be read
+     */
+    bool count_references();
+
+    /** @brief Record in the header that blocks may be shared, before the first one is */
+    void allow_shared_blocks();
+
     /** True while a budgeted compaction has more to move at the next publication. */
     bool compaction_unfinished() const { return compaction_unfinished_; }
 
@@ -361,6 +379,7 @@ private:
     compio_archive *archive_;            /**< Associated archive */
     WalManager *wal_;                    /**< WAL manager for ensuring durability */
     free_blocks_manager blocks_manager_; /**< Free blocks manager */
+    block_sharing sharing_;              /**< References to shared blocks */
     uint8_t last_fragmentation_;         /**< Last measured fragmentation */
     bool compaction_unfinished_ = false; /**< A budgeted compaction stopped before it was done */
     uint64_t mutations_ = 0;             /**< Changes to the free space, counted */
@@ -404,28 +423,5 @@ private:
 };
 
 } // namespace compio
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-typedef void *compio_allocator_handle;
-
-/**
- * @brief Create a new block allocator
- * @param archive Pointer to the archive
- * @return Handle to the created allocator
- */
-compio_allocator_handle compio_create_allocator(compio_archive *archive);
-
-/**
- * @brief Destroy an existing block allocator
- * @param handle Handle to the allocator
- */
-void compio_destroy_allocator(compio_allocator_handle handle);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif // COMPIO_ALLOCATOR_HPP
