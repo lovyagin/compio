@@ -863,25 +863,25 @@ int compio_recompress(compio_archive *archive, uint64_t *rewritten);
 /**
  * @brief Begin a batch of write operations
  *
- * Starts a batch transaction that defers WAL commits until compio_end_batch().
- * All write/insert/erase operations between begin and end are logged to WAL
- * but durability depends on the configured WAL sync mode at end_batch().
- * Batches can be nested; only the outermost end_batch triggers commit.
+ * The operations until compio_end_batch() are committed to the journal together: after a crash
+ * either all of them are there or none. Batches can be nested; only the outermost
+ * compio_end_batch() commits. A batch cannot be undone, see compio_begin_transaction() for that.
+ * Without the journal (compio_config::enable_wal) a batch groups nothing.
  *
  * @param archive opened archive (write mode)
- * @return COMPIO_SUCCESS on success, COMPIO_ERROR on failure
+ * @return COMPIO_SUCCESS on success, COMPIO_ERROR on failure (EROFS: the archive is read-only)
  */
 int compio_begin_batch(compio_archive *archive);
 
 /**
  * @brief End a batch of write operations
  *
- * Commits all buffered WAL operations. Durability behavior depends on
- * the configured wal_sync_mode: ALWAYS performs fsync, NORMAL only fflush,
- * OFF skips both. If this is the outermost batch, performs the commit.
- * 
+ * The end of the outermost batch commits it and publishes the header like compio_flush(), so on
+ * success its changes are durable in every wal_sync_mode.
+ *
  * @param archive opened archive (write mode)
  * @return COMPIO_SUCCESS on success, COMPIO_ERROR on failure
+ *         (EROFS: the archive is read-only; EINVAL: no batch is open)
  */
 int compio_end_batch(compio_archive *archive);
 
@@ -901,7 +901,7 @@ int compio_end_batch(compio_archive *archive);
  *
  * @param archive opened archive (write mode)
  * @return COMPIO_SUCCESS on success, COMPIO_ERROR on failure
- *         (EBUSY: a transaction or a batch is already open)
+ *         (EBUSY: a transaction or a batch is already open; EROFS: the archive is read-only)
  */
 int compio_begin_transaction(compio_archive *archive);
 

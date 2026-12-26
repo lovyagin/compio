@@ -309,3 +309,29 @@ TEST_F(AutoBatchingTest, ExplicitBatchEndsAutoBatchAndPublishes) {
     compio_close_file(file);
     compio_close_archive(archive);
 }
+
+TEST_F(AutoBatchingTest, EndOfABatchNobodyBeganIsRefused) {
+    compio_archive* archive = compio_open_archive(archive_path.c_str(), "w+", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file* file = compio_open_file("test", archive);
+    ASSERT_NE(file, nullptr);
+
+    errno = 0;
+    EXPECT_EQ(compio_end_batch(archive), COMPIO_ERROR);
+    EXPECT_EQ(errno, EINVAL);
+
+    for (int i = 0; i < 3; i++) ASSERT_EQ(compio_write("test", 4, file), 4u);
+    ASSERT_TRUE(compio_is_auto_batching(file));
+    errno = 0;
+    EXPECT_EQ(compio_end_batch(archive), COMPIO_ERROR);
+    EXPECT_EQ(errno, EINVAL);
+    EXPECT_TRUE(compio_is_auto_batching(file));
+
+    // The automatic batch was left as it was, so it still gives way to one of the caller.
+    EXPECT_EQ(compio_begin_batch(archive), COMPIO_SUCCESS);
+    EXPECT_EQ(compio_write("test", 4, file), 4u);
+    EXPECT_EQ(compio_end_batch(archive), COMPIO_SUCCESS);
+
+    compio_close_file(file);
+    EXPECT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+}

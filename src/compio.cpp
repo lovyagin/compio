@@ -1356,7 +1356,7 @@ int compio_begin_batch(compio_archive *archive) try {
 
     if (archive->is_readonly()) {
         WARNING_PRINT("warning: compio_begin_batch called on read-only archive\n");
-        errno = EACCES;
+        errno = EROFS;
         return COMPIO_ERROR;
     }
 
@@ -1403,13 +1403,18 @@ int compio_end_batch(compio_archive *archive) try {
 
     if (archive->is_readonly()) {
         WARNING_PRINT("warning: compio_end_batch called on read-only archive\n");
-        errno = EACCES;
+        errno = EROFS;
         return COMPIO_ERROR;
     }
 
     change_lock lock(archive);
     // The outermost level of a transaction is closed by its commit or abort.
     if (archive->in_transaction && archive->wal && archive->wal->get_batch_depth() <= 1) {
+        errno = EINVAL;
+        return COMPIO_ERROR;
+    }
+    // No batch of the caller is open: an automatic one ends by itself.
+    if (archive->wal && (archive->wal->get_batch_depth() == 0 || !archive->auto_batching_files.empty())) {
         errno = EINVAL;
         return COMPIO_ERROR;
     }
@@ -1506,7 +1511,7 @@ static int check_transaction_archive(compio_archive *archive) {
         return COMPIO_ERROR;
     }
     if (archive->is_readonly()) {
-        errno = EACCES;
+        errno = EROFS;
         return COMPIO_ERROR;
     }
     return COMPIO_SUCCESS;

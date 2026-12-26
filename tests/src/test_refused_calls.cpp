@@ -67,7 +67,7 @@ TEST_F(RefusedCallsTest, ReadOnlyArchiveIsNotChanged) {
     for (const auto &[name, change] : changes) {
         errno = 0;
         EXPECT_FALSE(change()) << name;
-        EXPECT_NE(errno, 0) << name;
+        EXPECT_EQ(errno, EROFS) << name;
     }
 
     EXPECT_EQ(compio_tell(f), 3u);
