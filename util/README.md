@@ -7,7 +7,7 @@ archive. They are built together with the library (targets `compio_unpack` and
 | Tool | Use it when | Reads damaged metadata? |
 |------|-------------|--------------------------|
 | `compio_unpack` | The archive is **healthy** and you want every file extracted. | No — needs a valid header/index. |
-| `compio_repair` | The archive is **corrupted** (bad header/index) and you want to salvage whatever is still intact. | Yes — bypasses metadata. |
+| `compio_repair` | The archive is **corrupted** (bad header/index) and you want to salvage whatever is still intact. | Yes — follows whatever metadata is intact. |
 
 Both print full help with `-h` / `--help`, validate their arguments, and use
 standard exit codes: `0` on success, `1` on error or bad usage.
@@ -57,9 +57,8 @@ compio_unpack data.compio dump_
 compio_repair <archive_path> <output_dir> [--force]
 ```
 
-Scans the archive sequentially by block/index signatures and extracts whatever
-intact data it finds, bypassing damaged metadata. This is **best-effort**
-recovery, not a guarantee.
+Follows the index of the archive and scans the whole file for the blocks that a
+damaged index no longer reaches. This is **best-effort** recovery, not a guarantee.
 
 **Arguments**
 
@@ -74,8 +73,9 @@ recovery, not a guarantee.
 
 **Limitations** (inherited from `compio_repair`):
 
-- small files stored inline in the header may not be recoverable;
-- the original directory structure is not reconstructed;
+- operations that only the journal (`.wal`) holds are not recovered, open the archive for that;
+- the original directory structure is not reconstructed: files with the same last name get their
+  id appended;
 - recovery is proportional to archive size (full sequential scan).
 
 **Example**

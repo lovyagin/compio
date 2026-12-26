@@ -68,3 +68,17 @@ TEST_F(CppWrapperTest, ClosedHandlesThrow) {
     ar.close();
     EXPECT_THROW(ar.defragment(), compio::Exception);
 }
+
+TEST_F(CppWrapperTest, FileMayOutliveTheArchive) {
+    compio::Archive ar(fn, "w");
+    compio::File f = ar.open_file("data");
+    ASSERT_EQ(f.write("data", 4), 4u);
+    ar.close();
+    char c = 0;
+    EXPECT_EQ(f.write("x", 1), 0u);
+    EXPECT_EQ(f.read(&c, 1), 0u);
+    f.close();
+    compio::Archive again(fn, "r");
+    compio::File g = again.open_file("data");
+    EXPECT_EQ(read_all(g), "data");
+}

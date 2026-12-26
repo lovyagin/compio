@@ -5,10 +5,12 @@
 #include "compio/debug_print.hpp"
 #include <cstdio>
 #include <cstring>
+#include "test_util.hpp"
 
 class FileRemovalTest : public ::testing::Test {
 protected:
-    const char* archive_path = "test_file_removal.compio";
+    const std::string archive_name = tmp_name();
+    const char* archive_path = archive_name.c_str();
     compio_config config{};
 
     void SetUp() override {

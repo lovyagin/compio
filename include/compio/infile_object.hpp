@@ -226,7 +226,11 @@ private:
          */
         ~storage() {
             if (modified && !removed) {
-                write();
+                try {
+                    write();
+                } catch (...) {
+                    // Out of memory. What has to reach the file is written by a flush that reports errors.
+                }
             }
             delete data;
         }

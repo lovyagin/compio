@@ -9,10 +9,10 @@
 #include <utility>
 #include <cerrno>
 #include <filesystem>
+#include <exception>
 #include <limits>
-#include <map>
+#include <new>
 #include <vector>
-#include <set>
 #include <unordered_map>
 
 #ifdef _WIN32
@@ -33,6 +33,20 @@
 
 using namespace compio;
 namespace fs = std::filesystem;
+
+// For the handlers below: no C++ exception may leave the C API. What it interrupted may be half done.
+static void interrupted(compio_archive *archive) {
+    if (archive) archive->half_changed = true;
+    try {
+        throw;
+    } catch (const std::bad_alloc &) {
+        WARNING_PRINT("error: out of memory\n");
+        errno = ENOMEM;
+    } catch (...) {
+        WARNING_PRINT("error: unexpected exception\n");
+        errno = EIO;
+    }
+}
 
 void compio_build_default_config(compio_config *result) {
     result->b_tree_degree = 16;
@@ -60,7 +74,7 @@ void compio_build_default_config(compio_config *result) {
     result->enable_wal = true;
 }
 
-int compio_get_compression_type(const char *fp, compio_compression_type *t) {
+int compio_get_compression_type(const char *fp, compio_compression_type *t) try {
     if (!fp || !t) {
         return -1;
     }
@@ -85,6 +99,9 @@ int compio_get_compression_type(const char *fp, compio_compression_type *t) {
 
     fclose(file);
     return 0;
+} catch (...) {
+    interrupted(nullptr);
+    return COMPIO_ERROR;
 }
 
 static bool flush_header_double_buffered(compio_archive *archive);
@@ -405,7 +422,28 @@ static bool validate_config(const compio_config *c, bool allow_zeros = false) {
     return true;
 }
 
-compio_archive *compio_open_archive(const char *fp, const char *mode, const compio_config *c) {
+// Releases what an open has got so far when an exception ends it.
+struct open_cleanup {
+    FILE *file = nullptr;
+    compio_archive *archive = nullptr;
+    int exceptions = std::uncaught_exceptions();
+
+    ~open_cleanup() {
+        if (std::uncaught_exceptions() == exceptions) return;
+        if (archive) {
+            archive->header.unmodify();
+            delete archive->block_reader;
+            if (archive->index) archive->index->discard_cache();
+            delete archive->index;
+            delete archive->allocator;
+            delete archive;
+        }
+        if (file) fclose(file);
+    }
+};
+
+compio_archive *compio_open_archive(const char *fp, const char *mode, const compio_config *c) try {
+    open_cleanup cleanup;
     compio_config default_config;
     if (!c) {
         compio_build_default_config(&default_config);
@@ -455,6 +493,7 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
     if (file == nullptr) {
         return NULL;
     }
+    cleanup.file = file;
     // Almost every access seeks first; a buffered stream refills its buffer after
     // each seek to an unaligned address, reading more than the access needs.
     setvbuf(file, nullptr, _IONBF, 0);
@@ -558,6 +597,8 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
     compio_archive *archive = nullptr;
     try {
         archive = new compio_archive(std::move(wal), file, mode_b, &local_config);
+    } catch (const std::bad_alloc &) {
+        throw;
     } catch (const std::exception& e) {
         WARNING_PRINT("warning: failed to initialize compio_archive: %s\n", e.what());
         fclose(file);
@@ -569,6 +610,8 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
         WARNING_PRINT("warning: failed to allocate memory for compio_archive\n");
         goto no_archive;
     }
+
+    cleanup.archive = archive;
 
     archive->publish_header = [archive]() {
         if (!archive->sync_data()) return false;
@@ -768,6 +811,9 @@ no_allocator:
 no_archive:
     fclose(file);
     return NULL;
+} catch (...) {
+    interrupted(nullptr);
+    return NULL;
 }
 
 int compio_get_features(compio_archive *archive, uint64_t *compat, uint64_t *ro_compat, uint64_t *incompat) {
@@ -790,7 +836,8 @@ static bool journal_has_gap(const compio_archive *archive) {
 }
 
 static bool accepts_changes(compio_archive *archive) {
-    return !archive->is_broken() && !journal_has_gap(archive) && remove_failed_header(archive);
+    // An abort that ran out of memory leaves no index behind.
+    return archive->index && archive->block_reader && !archive->is_broken() && !journal_has_gap(archive) && remove_failed_header(archive);
 }
 
 // Records a finished change. The bytes of a write or an insert are in data.
@@ -801,7 +848,7 @@ static bool journal_op(compio_archive *archive, compio::WalRecordType type, cons
     return archive->wal->log_op(type, name, pos, size, data);
 }
 
-compio_file *compio_open_file(const char *name, compio_archive *archive) {
+compio_file *compio_open_file(const char *name, compio_archive *archive) try {
     if (!archive) {
         return NULL;
     }
@@ -823,7 +870,7 @@ compio_file *compio_open_file(const char *name, compio_archive *archive) {
     auto file_table_item = readonly(archive->header, header)->ftable.find(name);
     if (file_table_item == nullptr) {
         if (!archive->is_readonly()) {
-            if (journal_has_gap(archive)) {
+            if (archive->half_changed || journal_has_gap(archive)) {
                 errno = EIO;
                 return NULL;
             }
@@ -845,7 +892,8 @@ compio_file *compio_open_file(const char *name, compio_archive *archive) {
         }
     }
 
-    auto file = new compio_file();
+    auto created = std::make_unique<compio_file>();
+    compio_file *const file = created.get();
 
     file->size = file_table_item->size;
 
@@ -871,7 +919,10 @@ compio_file *compio_open_file(const char *name, compio_archive *archive) {
 
     archive->open_files.insert(file);
 
-    return file;
+    return created.release();
+} catch (...) {
+    interrupted(archive);
+    return NULL;
 }
 
 // RAII guard for WAL transactions when not in batch mode
@@ -905,7 +956,7 @@ struct WalTransactionGuard {
     }
 };
 
-int compio_remove_file(compio_archive *archive, const char *name) {
+int compio_remove_file(compio_archive *archive, const char *name) try {
     if (!archive) {
         return -1;
     }
@@ -1009,6 +1060,9 @@ int compio_remove_file(compio_archive *archive, const char *name) {
         return -1;
     }
     return removed;
+} catch (...) {
+    interrupted(archive);
+    return COMPIO_ERROR;
 }
 
 int compio_get_fragmentation_stats(compio_archive *archive, compio_fragmentation_stats *stats) {
@@ -1315,7 +1369,7 @@ static void begin_batch_impl(compio_archive *archive) {
     if (archive->wal) archive->wal->begin_batch();
 }
 
-int compio_begin_batch(compio_archive *archive) {
+int compio_begin_batch(compio_archive *archive) try {
     if (archive == nullptr) {
         WARNING_PRINT("warning: passed nullptr into compio_begin_batch\n");
         errno = EINVAL;
@@ -1336,6 +1390,9 @@ int compio_begin_batch(compio_archive *archive) {
     }
     begin_batch_impl(archive);
     return COMPIO_SUCCESS;
+} catch (...) {
+    interrupted(archive);
+    return COMPIO_ERROR;
 }
 
 // Commit a batch and, once the outermost batch closes, publish the header over
@@ -1359,7 +1416,7 @@ static bool end_batch_impl(compio_archive *archive) {
     return publish(archive);
 }
 
-int compio_end_batch(compio_archive *archive) {
+int compio_end_batch(compio_archive *archive) try {
     if (archive == nullptr) {
         WARNING_PRINT("warning: passed nullptr into compio_end_batch\n");
         errno = EINVAL;
@@ -1379,6 +1436,9 @@ int compio_end_batch(compio_archive *archive) {
         return COMPIO_ERROR;
     }
     return end_batch_impl(archive) ? COMPIO_SUCCESS : COMPIO_ERROR;
+} catch (...) {
+    interrupted(archive);
+    return COMPIO_ERROR;
 }
 
 // Rebuild the in-memory state from the published header, as an open does, and
@@ -1395,6 +1455,8 @@ static bool reload_published_state(compio_archive *archive) {
             errno = EIO;
             return false;
         }
+    } catch (const std::bad_alloc &) {
+        throw;
     } catch (const std::exception &) {
         errno = EIO;
         return false;
@@ -1422,7 +1484,6 @@ static bool reload_published_state(compio_archive *archive) {
     archive->current_header_slot = slot;
     archive->stored_table_crc = files_table_crc(*readonly(archive->header, header));
     archive->table_dirty.clear();
-    archive->half_changed = false;
     // Space the abandoned changes appended past the container end is cut off.
     archive->truncate_after_publish = true;
 
@@ -1451,6 +1512,7 @@ static bool reload_published_state(compio_archive *archive) {
         file->last_operation_end = 0;
     }
 
+    archive->half_changed = false;
     // What the journal holds belongs to the abandoned changes.
     return !archive->wal || archive->wal->discard_batch();
 }
@@ -1467,7 +1529,7 @@ static int check_transaction_archive(compio_archive *archive) {
     return COMPIO_SUCCESS;
 }
 
-int compio_begin_transaction(compio_archive *archive) {
+int compio_begin_transaction(compio_archive *archive) try {
     if (check_transaction_archive(archive) != COMPIO_SUCCESS) return COMPIO_ERROR;
     change_lock lock(archive);
     if (!close_batches(archive)) return COMPIO_ERROR;
@@ -1481,9 +1543,12 @@ int compio_begin_transaction(compio_archive *archive) {
     archive->in_transaction = true;
     archive->goal_before_transaction = archive->compression_goal;
     return COMPIO_SUCCESS;
+} catch (...) {
+    interrupted(archive);
+    return COMPIO_ERROR;
 }
 
-int compio_commit_transaction(compio_archive *archive) {
+int compio_commit_transaction(compio_archive *archive) try {
     if (check_transaction_archive(archive) != COMPIO_SUCCESS) return COMPIO_ERROR;
     change_lock lock(archive);
     if (!archive->in_transaction) {
@@ -1501,9 +1566,12 @@ int compio_commit_transaction(compio_archive *archive) {
     }
     archive->in_transaction = false;
     return end_batch_impl(archive) ? COMPIO_SUCCESS : COMPIO_ERROR;
+} catch (...) {
+    interrupted(archive);
+    return COMPIO_ERROR;
 }
 
-int compio_abort_transaction(compio_archive *archive) {
+int compio_abort_transaction(compio_archive *archive) try {
     if (check_transaction_archive(archive) != COMPIO_SUCCESS) return COMPIO_ERROR;
     change_lock lock(archive);
     if (!archive->in_transaction) {
@@ -1518,9 +1586,13 @@ int compio_abort_transaction(compio_archive *archive) {
         return COMPIO_ERROR;
     }
     return COMPIO_SUCCESS;
+} catch (...) {
+    interrupted(archive);
+    if (archive) archive->in_transaction = false;
+    return COMPIO_ERROR;
 }
 
-int compio_defragment(compio_archive *archive) {
+int compio_defragment(compio_archive *archive) try {
     if (!archive) {
         WARNING_PRINT("warning: passed nullptr into compio_defragment\n");
         return COMPIO_ERROR;
@@ -1546,13 +1618,16 @@ int compio_defragment(compio_archive *archive) {
     // Publish the compacted layout right away: the file is only cut down to
     // its new size once a header describing that layout is durable.
     return flush_impl(archive) ? COMPIO_SUCCESS : COMPIO_ERROR;
+} catch (...) {
+    interrupted(archive);
+    return COMPIO_ERROR;
 }
 
 static bool compressor_is_valid(const compio_compressor *c) {
     return c && valid_compression_type(c->compression_type) && compio::compressor_set::is_usable(*c);
 }
 
-int compio_set_compressor(compio_archive *archive, const compio_compressor *compressor) {
+int compio_set_compressor(compio_archive *archive, const compio_compressor *compressor) try {
     if (!archive || !compressor_is_valid(compressor)) {
         errno = EINVAL;
         return COMPIO_ERROR;
@@ -1568,18 +1643,24 @@ int compio_set_compressor(compio_archive *archive, const compio_compressor *comp
     // The header records the codec of new blocks; the check on open compares it with the config.
     archive->header->compression_type = static_cast<uint32_t>(compressor->compression_type);
     return COMPIO_SUCCESS;
+} catch (...) {
+    interrupted(archive);
+    return COMPIO_ERROR;
 }
 
-int compio_register_compressor(compio_archive *archive, const compio_compressor *compressor) {
+int compio_register_compressor(compio_archive *archive, const compio_compressor *compressor) try {
     if (!archive || !compressor_is_valid(compressor)) {
         errno = EINVAL;
         return COMPIO_ERROR;
     }
     change_lock lock(archive);
     return archive->compressors.add(*compressor) ? COMPIO_SUCCESS : COMPIO_ERROR;
+} catch (...) {
+    interrupted(archive);
+    return COMPIO_ERROR;
 }
 
-int compio_recompress(compio_archive *archive, uint64_t *rewritten) {
+int compio_recompress(compio_archive *archive, uint64_t *rewritten) try {
     if (rewritten) *rewritten = 0;
     if (!archive) {
         errno = EINVAL;
@@ -1627,6 +1708,9 @@ int compio_recompress(compio_archive *archive, uint64_t *rewritten) {
     if (!flushed && drops_feature) archive->header->incompat_flags |= COMPIO_INCOMPAT_SHUFFLED_BLOCKS;
     if (rewritten) *rewritten = count;
     return ok && flushed ? COMPIO_SUCCESS : COMPIO_ERROR;
+} catch (...) {
+    interrupted(archive);
+    return COMPIO_ERROR;
 }
 
 static bool flush_header_double_buffered(compio_archive *archive) {
@@ -1695,14 +1779,24 @@ static bool flush_header_double_buffered(compio_archive *archive) {
 }
 
 int compio_close_file(compio_file *file) {
-    if (!file || !file->archive) {
+    if (!file) {
         WARNING_PRINT("warning: passed nullptr into compio_close_file\n");
         return -1;
+    }
+    if (!file->archive) { // closed before the file
+        delete file;
+        return 0;
     }
     change_lock lock(file->archive);
 
     // End any active auto-batch before closing
-    end_auto_batch_if_active(file);
+    try {
+        end_auto_batch_if_active(file);
+    } catch (...) {
+        interrupted(file->archive);
+        auto &batching = file->archive->auto_batching_files;
+        batching.erase(std::remove(batching.begin(), batching.end(), file), batching.end());
+    }
 
     file->archive->open_files.erase(file);
 
@@ -1710,12 +1804,8 @@ int compio_close_file(compio_file *file) {
     return 0;
 }
 
-int compio_close_archive(compio_archive *archive) {
-    if (!archive) {
-        WARNING_PRINT("warning: passed nullptr into compio_close_archive\n");
-        return -1;
-    }
-
+// Publishes everything for the last time and releases both caches.
+static bool publish_and_drop_caches(compio_archive *archive, int &close_error) {
     // A transaction left open is abandoned, as a crash would.
     bool aborted = true;
     if (archive->in_transaction) {
@@ -1725,7 +1815,7 @@ int compio_close_archive(compio_archive *archive) {
     }
 
     bool durable = aborted && flush_archive_impl(archive);
-    int close_error = durable ? 0 : (errno ? errno : EIO);
+    close_error = durable ? 0 : (errno ? errno : EIO);
 
     // Maintenance may change the layout after the initial flush.
     if (durable && !archive->is_readonly() && archive->allocator &&
@@ -1768,9 +1858,38 @@ int compio_close_archive(compio_archive *archive) {
             close_error = errno ? errno : EIO;
         }
     }
+    return durable;
+}
+
+int compio_close_archive(compio_archive *archive) {
+    if (!archive) {
+        WARNING_PRINT("warning: passed nullptr into compio_close_archive\n");
+        return -1;
+    }
+
+    int close_error = 0;
+    bool durable = false;
+    try {
+        durable = publish_and_drop_caches(archive, close_error);
+    } catch (...) {
+        interrupted(archive);
+        close_error = errno;
+        delete archive->block_reader;
+        archive->block_reader = nullptr;
+        if (archive->index) archive->index->discard_cache();
+        delete archive->index;
+        archive->index = nullptr;
+    }
 
     delete archive->allocator;
     archive->allocator = nullptr;
+
+    // Handles left open stay valid for compio_close_file; anything else fails.
+    drop_file_caches(archive);
+    for (compio_file *file : archive->open_files) {
+        file->archive = nullptr;
+        file->is_auto_batching = false;
+    }
 
     // Never let destructor write-back bypass checked header publication,
     // including when publication failed and the old header is still dirty.
@@ -1787,7 +1906,7 @@ int compio_close_archive(compio_archive *archive) {
 // compio_seek takes signed offsets, so it could not reach what lies behind.
 static constexpr uint64_t max_file_size = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
 
-int compio_seek(compio_file *file, int64_t offset, uint8_t origin) {
+int compio_seek(compio_file *file, int64_t offset, uint8_t origin) try {
     if (!file) {
         errno = EINVAL;
         return -1;
@@ -1821,6 +1940,9 @@ int compio_seek(compio_file *file, int64_t offset, uint8_t origin) {
     file->cursor = new_cursor;
     DEBUG_PRINT("\ncompio_seek(new_cursor=%" PRId64 ")\n", new_cursor);
     return 0;
+} catch (...) {
+    interrupted(file ? file->archive : nullptr);
+    return COMPIO_ERROR;
 }
 
 uint64_t compio_tell(compio_file *file) {
@@ -2307,8 +2429,9 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
     return size;
 }
 
-uint64_t compio_write(const void *ptr, uint64_t size, compio_file *file) {
+uint64_t compio_write(const void *ptr, uint64_t size, compio_file *file) try {
     if (!file || !file->archive) {
+        errno = EINVAL;
         return 0;
     }
     if (!ptr && size != 0) {
@@ -2322,10 +2445,14 @@ uint64_t compio_write(const void *ptr, uint64_t size, compio_file *file) {
     }
     const SharedSizeGuard shared_size{file};
     return compio_write_impl(ptr, size, file);
+} catch (...) {
+    interrupted(file ? file->archive : nullptr);
+    return 0;
 }
 
-uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) {
+uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) try {
     if (!file || !file->archive) {
+        errno = EINVAL;
         return 0;
     }
     if (!ptr && size != 0) {
@@ -2338,6 +2465,10 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) {
 
     const auto *archive = file->archive;
     const auto block_reader = archive->block_reader;
+    if (!archive->index || !block_reader) {
+        errno = EIO;
+        return 0;
+    }
 
     auto file_table_item = readonly(archive->header, header)->ftable.find(file->name.c_str());
     if (!file_table_item) {
@@ -2609,10 +2740,14 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) {
     // validate_tree(archive->index, file);
 
     return ptr_bytes_read;
+} catch (...) {
+    interrupted(file ? file->archive : nullptr);
+    return 0;
 }
 
-uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) {
+uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) try {
     if (!file || !file->archive) {
+        errno = EINVAL;
         return 0;
     }
     if (!ptr && size != 0) {
@@ -2869,10 +3004,14 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) {
     checkpoint_if_due(file->archive);
 
     return size;
+} catch (...) {
+    interrupted(file ? file->archive : nullptr);
+    return 0;
 }
 
-uint64_t compio_erase(uint64_t size, compio_file *file) {
+uint64_t compio_erase(uint64_t size, compio_file *file) try {
     if (!file || !file->archive) {
+        errno = EINVAL;
         return 0;
     }
     DEBUG_PRINT("\ncompio_erase(cursor=%" PRIu64 ", size=%" PRIu64 ")\n", file->cursor, size);
@@ -3137,6 +3276,9 @@ after_merge:
     checkpoint_if_due(file->archive);
 
     return size;
+} catch (...) {
+    interrupted(file ? file->archive : nullptr);
+    return 0;
 }
 
 static bool sync_files_table(compio_archive *archive) {
@@ -3299,312 +3441,10 @@ static bool flush_archive_impl(compio_archive *archive, bool skip_unchanged) {
     return publish(archive);
 }
 
-void compio_flush(compio_archive *archive) {
+void compio_flush(compio_archive *archive) try {
     if (archive) flush_archive_impl(archive, true);
-}
-
-int compio_repair(const char *path, const char *output_dir) {
-    // Basic null checks
-    if (!path) {
-        WARNING_PRINT("error: path is null\n");
-        return COMPIO_ERROR;
-    }
-    if (!output_dir) {
-        WARNING_PRINT("error: output_dir is null\n");
-        return COMPIO_ERROR;
-    }
-
-    // Wrap filesystem operations to prevent C++ exceptions escaping C API
-    try {
-        std::error_code ec;
-        if (!fs::exists(path, ec)) {
-            WARNING_PRINT("error: file not found: %s\n", path);
-            return COMPIO_ERROR;
-        }
-
-        fs::path out_dir_path(output_dir);
-        // Create output directory if it doesn't exist
-        if (!fs::exists(out_dir_path, ec)) {
-            if (!fs::create_directories(out_dir_path, ec)) {
-                 WARNING_PRINT("error: failed to create output directory: %s\n", output_dir);
-                 return COMPIO_ERROR;
-            }
-        } else if (!fs::is_directory(out_dir_path, ec)) {
-            WARNING_PRINT("error: output path exists but is not a directory: %s\n", output_dir);
-            return COMPIO_ERROR;
-        }
-
-        FILE *f_raw = fopen(path, "rb");
-        if (!f_raw) {
-            WARNING_PRINT("error: failed to open file: %s (errno=%d)\n", path, errno);
-            return COMPIO_ERROR;
-        }
-        
-        // Use RAII to ensure file is closed even if exceptions occur
-        std::unique_ptr<FILE, void(*)(FILE*)> f_guard(f_raw, [](FILE* f){ fclose(f); });
-        FILE* f = f_raw;
-
-        fseek64(f, 0, SEEK_END);
-        uint64_t file_size = ftell64(f);
-        fseek64(f, 0, SEEK_SET);
-
-        if (file_size < sizeof(header)) {
-            WARNING_PRINT("error: file too small to contain header\n");
-            // f_guard will close f
-            return COMPIO_ERROR;
-        }
-
-        header h;
-        bool valid_header = h.load_and_validate(f, 0);
-        if (!valid_header) {
-            WARNING_PRINT("warning: header corrupted, using default settings for salvage (degree=16, lz4, 16KB blocks)\n");
-            h.b_tree_degree = 16;
-            h.compression_type = COMPIO_COMPRESS_LZ4;
-            h.block_size = 16384;  // Match current default (16KB)
-            h.ftable.files.clear();
-        } else {
-            WARNING_PRINT("info: header valid, degree=%u, compression=%u\n", h.b_tree_degree, h.compression_type);
-        }
-
-        compio::compressor_set compressors;
-
-        std::map<uint64_t, std::string> hash_to_name;
-        if (valid_header) {
-            for (const auto &file : h.ftable.files) hash_to_name[file.file_id] = file.name;
-        }
-
-        struct block_meta {
-            uint64_t addr;
-            uint64_t size;
-            uint64_t original_size;
-            bool is_compressed;
-        };
-
-        std::map<uint64_t, block_meta> discovered_blocks;
-        
-        struct file_part {
-            uint64_t pos;
-            uint64_t addr;
-            uint64_t size;
-            bool from_backref;
-        };
-        std::map<uint64_t, std::vector<file_part>> index_files;
-
-        // Addresses referenced by surviving index nodes, and back-refs harvested
-        // directly from v2 self-describing blocks. After the scan, any v2 block
-        // whose address no surviving node references is re-attributed via its
-        // own {hash,pos}, recovering data whose index node was lost.
-        std::set<uint64_t> indexed_addrs;
-        struct block_backref { uint64_t hash, pos, addr, size; };
-        std::vector<block_backref> block_backrefs;
-
-        constexpr size_t BUFFER_SIZE = 1024 * 1024;
-        std::vector<uint8_t> buffer(BUFFER_SIZE);
-        
-        uint64_t offset = 0;
-        while (offset < file_size) {
-            if (fseek64(f, offset, SEEK_SET) != 0) break;
-            size_t bytes_read = fread(buffer.data(), 1, BUFFER_SIZE, f);
-            if (bytes_read == 0) break;
-
-            for (size_t i = 0; i < bytes_read; ++i) {
-                uint64_t current_addr = offset + i;
-                uint8_t sig = buffer[i];
-
-                if (sig == index_node::signature) {
-                    uint64_t saved_pos = ftell64(f);
-                    index_node node(h.b_tree_degree);
-                    if (node.read_from(f, current_addr)) {
-                         for (size_t k = 0; k < node.keys.size(); ++k) {
-                            if (k < node.values.size()) {
-                                index_files[node.keys[k].hash].push_back({
-                                    node.keys[k].pos,
-                                    node.values[k].addr,
-                                    node.values[k].size,
-                                    false
-                                });
-                                indexed_addrs.insert(node.values[k].addr);
-                            }
-                        }
-                    }
-                    fseek64(f, saved_pos, SEEK_SET);
-                }
-
-                if (sig == storage_block::signature || sig == storage_block::signature_crc32c) {
-                    uint64_t saved_pos = ftell64(f);
-                    storage_block sb;
-                    if (sb.read_from(f, current_addr)) {
-                        if (sb.is_compressed() && !compressors.knows(sb.codec)) {
-                            WARNING_PRINT("error: block at %" PRIu64 " uses codec %u, which is not built in; cannot decode blocks\n",
-                                          current_addr, sb.codec);
-                            return COMPIO_ERROR;
-                        }
-                        discovered_blocks[current_addr] = {
-                            current_addr,
-                            sb.size,
-                            sb.original_size,
-                            sb.is_compressed()
-                        };
-                        block_backrefs.push_back({sb.src_key.hash, sb.src_key.pos,
-                                                  current_addr, sb.original_size});
-                    }
-                    fseek64(f, saved_pos, SEEK_SET);
-                }
-            }
-            offset += bytes_read;
-        }
-
-        // Re-attribute blocks whose owning index node was lost: if no surviving
-        // node references the block's address, trust its self-describing back-ref.
-        int reattributed = 0;
-        for (const auto &br : block_backrefs) {
-            if (indexed_addrs.find(br.addr) == indexed_addrs.end()) {
-                index_files[br.hash].push_back({br.pos, br.addr, br.size, true});
-                ++reattributed;
-            }
-        }
-        if (reattributed > 0) {
-            WARNING_PRINT("info: re-attributed %d orphan block(s) via self-describing back-refs\n", reattributed);
-        }
-
-        int recovered_count = 0;
-        std::set<uint64_t> claimed_addrs;
-
-        auto dump_block = [&](FILE* out_f, uint64_t addr, uint64_t file_pos) {
-            // Read block again to get data
-            storage_block sb;
-            if (sb.read_from(f, addr)) {
-                 if (sb.is_compressed()) {
-                    if (!compressors.knows(sb.codec)) {
-                         WARNING_PRINT("warning: block at %" PRIu64 " uses codec %u, which is not built in\n", addr, sb.codec);
-                         return;
-                    }
-                    uint64_t decomp_size = sb.original_size;
-                    if (decomp_size > 1024 * 1024 * 1024) {
-                         WARNING_PRINT("warning: skipping huge block decompression %" PRIu64 "\n", addr);
-                         return;
-                    }
-                    std::vector<uint8_t> decomp_buf(decomp_size);
-                    if (compressors.decode(sb, decomp_buf.data()) &&
-                        storage_block::compute_data_checksum(sb.checksum_type, decomp_buf.data(), decomp_size) == sb.data_checksum) {
-                        fseek64(out_f, file_pos, SEEK_SET);
-                        fwrite(decomp_buf.data(), 1, decomp_size, out_f);
-                    } else {
-                         WARNING_PRINT("warning: decompression failed for block at %" PRIu64 "\n", addr);
-                    }
-                } else {
-                    fseek64(out_f, file_pos, SEEK_SET);
-                    fwrite(sb.data.get(), 1, sb.size, out_f);
-                }
-            }
-        };
-
-        for (auto& [hash, parts] : index_files) {
-            std::sort(parts.begin(), parts.end(), [](const auto& a, const auto& b) {
-                return a.pos < b.pos;
-            });
-
-            // Files rebuilt entirely from self-describing back-refs may carry stale
-            // absolute positions (lazy add_to_range shifts don't rewrite evicted
-            // blocks). The logical stream is densely tiled, so the correct offset of
-            // each block is the running sum of preceding block sizes; sort order is
-            // preserved by every shift, so re-deriving positions this way recovers
-            // the file regardless of drift. Only applied when no surviving index
-            // node anchors any part (a partial index would still hold true offsets).
-            const bool all_from_backref = !parts.empty() &&
-                std::all_of(parts.begin(), parts.end(),
-                            [](const auto& p) { return p.from_backref; });
-            if (all_from_backref) {
-                uint64_t running = 0;
-                for (auto& part : parts) {
-                    part.pos = running;
-                    running += part.size;
-                }
-            }
-
-            std::string filename;
-            if (hash_to_name.count(hash)) {
-                filename = hash_to_name[hash];
-            } else {
-                filename = "file_" + std::to_string(hash);
-            }
-
-            fs::path p(filename);
-            // Sanitize filename: use only the filename component to prevent directory traversal
-            std::string safe_name = p.filename().string();
-            if (safe_name.empty() || safe_name == "." || safe_name == "..") {
-                safe_name = "file_" + std::to_string(hash);
-            }
-            
-            fs::path out_path = out_dir_path / safe_name;
-            
-            // Resolve to absolute path and check if it is within output_dir
-            // Note: weakly_canonical requires file to exist, so we check parent dir
-            // Simpler check: ensure out_path starts with out_dir_path
-            // But out_dir_path might be relative.
-            // Since we constructed out_path using operator/, and safe_name is just a filename,
-            // it should be safe unless out_dir_path itself is malicious (which is user input).
-            
-#ifdef _WIN32
-            FILE *out_f_raw = _wfopen(out_path.c_str(), L"wb");
-#else
-            FILE *out_f_raw = fopen(out_path.c_str(), "wb");
-#endif
-            if (!out_f_raw) {
-                WARNING_PRINT("error: failed to create output file: %s (errno=%d)\n", out_path.string().c_str(), errno);
-                continue;
-            }
-            std::unique_ptr<FILE, void(*)(FILE*)> out_f_guard(out_f_raw, [](FILE* f){ fclose(f); });
-            FILE* out_f = out_f_raw;
-
-            for (const auto& part : parts) {
-                    if (discovered_blocks.count(part.addr)) {
-                    claimed_addrs.insert(part.addr);
-                    const auto& meta = discovered_blocks[part.addr];
-                    dump_block(out_f, meta.addr, part.pos);
-                } else {
-                    storage_block sb;
-                    if (sb.read_from(f, part.addr)) {
-                        claimed_addrs.insert(part.addr);
-                        dump_block(out_f, part.addr, part.pos);
-                    }
-                }
-            }
-            // fclose(out_f) handled by guard
-            recovered_count++;
-        }
-
-        for (const auto& [addr, meta] : discovered_blocks) {
-            if (claimed_addrs.find(addr) == claimed_addrs.end()) {
-                 std::string safe_name = "orphan_" + std::to_string(addr) + ".bin";
-                 fs::path out_path = out_dir_path / safe_name;
-                 
-#ifdef _WIN32
-                 FILE *out_f_raw = _wfopen(out_path.c_str(), L"wb");
-#else
-                 FILE *out_f_raw = fopen(out_path.c_str(), "wb");
-#endif
-                 if (out_f_raw) {
-                     std::unique_ptr<FILE, void(*)(FILE*)> out_f_guard(out_f_raw, [](FILE* f){ fclose(f); });
-                     FILE* out_f = out_f_raw;
-                     dump_block(out_f, meta.addr, 0);
-                     // fclose(out_f) handled by guard
-                     recovered_count++;
-                 } else {
-                     WARNING_PRINT("warning: failed to create orphan file: %s (errno=%d)\n", out_path.string().c_str(), errno);
-                 }
-            }
-        }
-
-        // f_guard will close f automatically
-        return recovered_count;
-    } catch (const std::exception& e) {
-        WARNING_PRINT("error: exception during repair: %s\n", e.what());
-        return COMPIO_ERROR;
-    } catch (...) {
-        WARNING_PRINT("error: unknown exception during repair\n");
-        return COMPIO_ERROR;
-    }
+} catch (...) {
+    interrupted(archive);
 }
 
 // Auto-batching accessor functions for testing

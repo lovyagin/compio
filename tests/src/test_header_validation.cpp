@@ -2,13 +2,14 @@
 #include "compio.h"
 #include "compio/file.hpp" // for header details (optional)
 #include "compio/compio_file.hpp"
+#include "test_util.hpp"
 
 // We need access to internal archive struct for verification if needed, 
 // but integration test via public API is sufficient for validation check.
 
 class HeaderValidationTest : public ::testing::Test {
 protected:
-    std::string filename = "test_header_val.compio";
+    std::string filename = tmp_name();
 
     void SetUp() override {
         remove(filename.c_str());

@@ -4,10 +4,11 @@
 #include <iostream>
 #include "compio.h"
 #include "compio/file.hpp"
+#include "test_util.hpp"
 
 class CrashProtectionTest : public ::testing::Test {
 protected:
-    std::string filename = "test_crash_edge.compio";
+    std::string filename = tmp_name();
 
     void SetUp() override {
         remove(filename.c_str());

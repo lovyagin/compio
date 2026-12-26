@@ -44,6 +44,11 @@
  * that cannot be written is reported by the next compio_flush() or
  * compio_close_archive(). If the journal cannot be written, further changes fail
  * with EIO until a flush succeeds.
+ *
+ * @par Out of Memory:
+ * No C++ exception leaves the library. A call that runs out of memory fails with ENOMEM, and since
+ * it may have stopped halfway, further changes fail with EIO: aborting the transaction or opening
+ * the archive again returns to the last good state.
  */
 
 #ifndef COMPIO_COMPIO_H
@@ -720,7 +725,7 @@ int compio_close_file(compio_file *file);
  * @brief Closes the archive
  *
  * Closes the archive, flushing all buffered data and syncing metadata to disk.
- * All open files should be closed before calling this (or close them implicitly).
+ * Files should be closed before. A handle left open can then only be passed to compio_close_file().
  *
  * @param[in] archive Opened archive handle
  * @return COMPIO_SUCCESS (0) on success
@@ -913,43 +918,28 @@ int compio_abort_transaction(compio_archive *archive);
 /**
  * @brief Repairs/recovers data from a corrupted archive
  *
- * Scans the archive file for valid storage blocks and attempts to reconstruct
- * files. Performs intensive disk I/O scanning for valid block signatures.
- * Recovered files are written to the output directory with sanitized names.
+ * Follows the index of the current header. Only what a damaged index no longer reaches is looked for
+ * in the whole file, by the signatures and checksums of blocks and index nodes.
  *
- * @param[in] path Path to the corrupted archive file
- * @param[in] output_dir Directory where recovered files will be written
- *            Must exist and be writable. Created if it doesn't exist.
- * @return Number of successfully recovered files (>= 0) on success
- * @retval COMPIO_ERROR (-1) on fatal error
+ * @param[in] path Path to the archive; it is not changed
+ * @param[in] output_dir Directory for the recovered files, created if it does not exist
+ * @return Number of recovered files (>= 0); a file whose blocks are lost in part counts
+ * @retval COMPIO_ERROR (-1) on fatal error: the archive cannot be read or uses an external
+ *         compressor, or a file cannot be written (errno = ENOSPC on a full disk)
  *
- * @par Recovery Behavior:
- * - Scans entire archive for block signatures (BLOCK, INDEX_NODE, HEADER records)
- * - If archive header is readable, uses it to restore original filenames
- * - If B-tree index is readable, uses it to properly order blocks
- * - Falls back to sequential ordering if index is corrupted
- * - Skips blocks with invalid checksums (detected via CRC32C/FNV1A)
- * - Creates recovered files as: recovered_0.dat, recovered_1.dat, etc.
+ * @par What is recovered
+ * - An undamaged index gives every file exactly. Blocks that fail their checksum leave a hole of zeros.
+ * - Blocks outside of a damaged index are assigned by the file and the position they carry. After
+ *   insertions and removals such a position may be stale, so the order of these blocks is a guess.
+ * - Without a valid header the files are called file_ID, and files of an earlier state of the
+ *   archive may appear.
  *
- * @par Error Codes (check errno):
- * - ENOENT: Archive file not found or output directory cannot be created
- * - EACCES: Permission denied reading archive or writing to output dir
- * - EIO: I/O error reading corrupted archive
- * - ENOMEM: Out of memory during recovery
- * - ENOBUFS: Output directory full
+ * @par Names
+ * Only the last component of a name is used. When it is taken already the file id is appended.
  *
- * @par Thread Safety:
- * Archive must NOT be open concurrently. Only one recovery at a time.
- *
- * @par Performance:
- * Expensive operation - scans entire archive sequentially. Time proportional
- * to archive size. Recovery is best-effort and may not recover all data.
- *
- * @par Limitations:
- * - Inline metadata (not in blocks) is lost
- * - File structure (directory hierarchies) is not recovered
- * - Encryption/compression settings are recovered from header if readable
- * - Small files entirely in header may not be recoverable
+ * @par Limitations
+ * The journal is not read: operations that only the .wal file holds are recovered by opening the
+ * archive, not by this function. The archive must not be open. The whole file is scanned.
  *
  * @see compio_open_archive()
  */

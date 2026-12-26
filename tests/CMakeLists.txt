@@ -94,6 +94,9 @@ if (UNIX)
         add_test(NAME dump_tools
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_dump_tools.py
                     $<TARGET_FILE:sample_archive> ${CMAKE_SOURCE_DIR}/tools)
+        add_test(NAME utilities
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_utilities.py
+                    $<TARGET_FILE:sample_archive> $<TARGET_FILE:compio_unpack> $<TARGET_FILE:compio_repair>)
     endif()
 
     add_executable(mixed_kill crash/mixed_kill.cpp)
@@ -137,6 +140,12 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cl
     target_include_directories(read_error_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_options(read_error_tests PRIVATE -Wl,--wrap=fseeko -Wl,--wrap=fread)
     add_test(NAME read_error_tests COMMAND read_error_tests)
+
+    # Replaces operator new, which the other tests must not share.
+    add_executable(out_of_memory_tests src/test_out_of_memory.cpp)
+    target_link_libraries(out_of_memory_tests PRIVATE compio GTest::GTest GTest::Main)
+    target_include_directories(out_of_memory_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME out_of_memory_tests COMMAND out_of_memory_tests)
 
     # Builds the disk images a power cut may leave and opens them.
     add_executable(power_loss crash/power_loss.cpp)

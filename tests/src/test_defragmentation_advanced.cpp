@@ -896,7 +896,7 @@ TEST_F(ThresholdCompactionTest, OverwriteChurnIsNotCompactedOnFlush) {
         compio_seek(f, 0, COMPIO_SEEK_SET);
         ASSERT_EQ(compio_write(last.data(), SZ, f), SZ);
         compio_flush(ar);
-        if (round >= 2) EXPECT_GE(physical_size(), 2 * SZ) << "round " << round;
+        if (round >= 2) { EXPECT_GE(physical_size(), 2 * SZ) << "round " << round; }
     }
     EXPECT_EQ(read_file_bytes(f, SZ), last);
     compio_close_file(f);

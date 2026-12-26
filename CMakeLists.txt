@@ -121,6 +121,7 @@ add_library(compio STATIC
     src/file.cpp
     src/flat_map.cpp
     src/infile_object.cpp
+    src/repair.cpp
     src/sha256.cpp
     src/storage_block_reader.cpp
     src/utils.cpp

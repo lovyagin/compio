@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
 #include <vector>
@@ -270,6 +271,123 @@ TEST_F(RepairTest, RecoversDriftedOrphanPosViaTiling) {
     ASSERT_EQ(content.size(), SZ) << "drifted pos must not bloat the file with leading gap";
     ASSERT_EQ(content, payload) << "recovered content must match original byte-for-byte";
 }
+
+static std::vector<uint8_t> file_bytes(const fs::path &path) {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+// Edits leave old copies of blocks and nodes behind and shift positions only in the inner nodes.
+TEST_F(RepairTest, EditedArchiveIsRecoveredExactly) {
+    for (uint32_t seed = 1; seed <= 20; ++seed) {
+        compio_config config;
+        compio_build_default_config(&config);
+        config.enable_wal = false;
+        config.b_tree_degree = 2 + static_cast<int>(seed % 3);
+        config.block_size = 512;
+        config.block_size__minimum = 128;
+        config.block_size__maximum = 2048;
+        compio_archive *archive = compio_open_archive(archive_path.c_str(), "w", &config);
+        ASSERT_NE(archive, nullptr);
+        std::vector<uint8_t> model[3];
+        const char *const names[] = {"one", "two", "empty"};
+        compio_close_file(compio_open_file("empty", archive));
+        uint32_t random = seed;
+        const auto next = [&](size_t limit) { return (random = random * 1664525u + 1013904223u) / 7 % limit; };
+        for (int step = 0; step < 40; ++step) {
+            const size_t which = next(2);
+            auto &data = model[which];
+            const size_t at = next(data.size() + 1);
+            size_t size = 1 + next(2000);
+            compio_file *file = compio_open_file(names[which], archive);
+            ASSERT_NE(file, nullptr);
+            ASSERT_EQ(compio_seek(file, static_cast<int64_t>(at), COMPIO_SEEK_SET), 0);
+            if (step % 3 != 2) {
+                const auto more = pseudo_random(size, random);
+                ASSERT_EQ(compio_insert(more.data(), size, file), size);
+                data.insert(data.begin() + static_cast<std::ptrdiff_t>(at), more.begin(), more.end());
+            } else {
+                size = std::min(size, data.size() - at);
+                ASSERT_EQ(compio_erase(size, file), size);
+                data.erase(data.begin() + static_cast<std::ptrdiff_t>(at), data.begin() + static_cast<std::ptrdiff_t>(at + size));
+            }
+            compio_close_file(file);
+            if (next(3) == 0) compio_flush(archive);
+        }
+        ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+
+        fs::remove_all(recover_dir);
+        EXPECT_EQ(compio_repair(archive_path.c_str(), recover_dir.c_str()), 3) << seed;
+        for (int i = 0; i < 3; ++i) EXPECT_TRUE(file_bytes(fs::path(recover_dir) / names[i]) == model[i]) << seed << names[i];
+    }
+}
+
+TEST_F(RepairTest, FilesWithTheSameLastNameAreAllRecovered) {
+    compio_config config;
+    compio_build_default_config(&config);
+    compio_archive *archive = compio_open_archive(archive_path.c_str(), "w", &config);
+    ASSERT_NE(archive, nullptr);
+    const std::vector<std::string> names{"a/x", "b/x", "c/X", "../x"};
+    for (size_t i = 0; i < names.size(); ++i) {
+        compio_file *file = compio_open_file(names[i].c_str(), archive);
+        ASSERT_NE(file, nullptr);
+        ASSERT_EQ(compio_write(names[i].data(), names[i].size(), file), names[i].size());
+        compio_close_file(file);
+    }
+    ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    EXPECT_EQ(compio_repair(archive_path.c_str(), recover_dir.c_str()), 4);
+    std::vector<std::string> found;
+    for (const auto &entry : fs::directory_iterator(recover_dir)) {
+        const auto bytes = file_bytes(entry.path());
+        found.emplace_back(bytes.begin(), bytes.end());
+    }
+    std::sort(found.begin(), found.end());
+    EXPECT_EQ(found, (std::vector<std::string>{"../x", "a/x", "b/x", "c/X"}));
+}
+
+// Either header slot may be the current one, and the other alone still leads to the file.
+TEST_F(RepairTest, UsesWhicheverHeaderSlotIsValid) {
+    compio_config config;
+    compio_build_default_config(&config);
+    compio_archive *archive = compio_open_archive(archive_path.c_str(), "w", &config);
+    ASSERT_NE(archive, nullptr);
+    const auto data = pseudo_random(100000, 5);
+    compio_file *file = compio_open_file("data", archive);
+    ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
+    compio_close_file(file);
+    ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    const uint64_t slot_size = compio::header().disk_size();
+    const fs::path copy = archive_path + ".copy";
+    fs::copy_file(archive_path, copy);
+    for (const uint64_t slot : {uint64_t{0}, uint64_t{1}}) {
+        fs::copy_file(copy, archive_path, fs::copy_options::overwrite_existing);
+        std::fstream io(archive_path, std::ios::binary | std::ios::in | std::ios::out);
+        io.seekp(static_cast<std::streamoff>(slot * slot_size));
+        io.write("damaged", 7);
+        io.close();
+        fs::remove_all(recover_dir);
+        EXPECT_EQ(compio_repair(archive_path.c_str(), recover_dir.c_str()), 1) << slot;
+        EXPECT_TRUE(file_bytes(fs::path(recover_dir) / "data") == data) << slot;
+    }
+}
+
+#ifdef __linux__
+TEST_F(RepairTest, AFullDiskIsReported) {
+    compio_config config;
+    compio_build_default_config(&config);
+    compio_archive *archive = compio_open_archive(archive_path.c_str(), "w", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("small", archive);
+    ASSERT_EQ(compio_write("data", 4, file), 4u);
+    compio_close_file(file);
+    ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    fs::create_directories(recover_dir);
+    fs::create_symlink("/dev/full", fs::path(recover_dir) / "small");
+    errno = 0;
+    EXPECT_EQ(compio_repair(archive_path.c_str(), recover_dir.c_str()), COMPIO_ERROR);
+    EXPECT_EQ(errno, ENOSPC);
+}
+#endif
 
 // Total index loss: every index node is wiped, so files can only be rebuilt
 // from the self-describing {hash,pos} back-refs carried by v2 storage blocks.

@@ -191,7 +191,7 @@ A CLI tool to recover data from corrupted archives.
 # Basic usage
 ./compio_repair input_archive.cmp output_directory/
 
-# It attempts to recover files even if the header or index is corrupted.
+# It follows the index and scans the file for what a damaged header or index no longer reaches.
 ```
 
 #### compio_unpack

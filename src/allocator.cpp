@@ -295,6 +295,11 @@ static uint64_t get_le64(const uint8_t *src) {
 
 size_t free_blocks_manager::free_region_count() const { return by_offset_.size(); }
 
+bool free_blocks_manager::is_free(uint64_t offset) const {
+    const auto next = by_offset_.upper_bound(offset);
+    return next != by_offset_.begin() && offset - std::prev(next)->first < std::prev(next)->second;
+}
+
 uint32_t free_blocks_manager::serialize(std::vector<uint8_t> &buffer) {
     const size_t block_count = free_region_count();
     const size_t list_size = sizeof(uint64_t) + block_count * STATE_ENTRY_SIZE;
