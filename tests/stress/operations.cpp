@@ -1,0 +1,184 @@
+// Random calls of the whole API against a model: several handles per file, transactions, batches,
+// recompression, compaction, reopening, and copies of the open archive as a kill would leave it.
+#include "stress.hpp"
+
+#include <map>
+
+#include "compio/compio_file.hpp"
+
+namespace stress {
+
+namespace {
+
+using files = std::map<std::string, bytes>;
+
+void verify(compio_archive *archive, const files &expected) {
+    std::vector<std::string> names;
+    for (const auto &file : readonly(archive->header, compio::header)->ftable.files) names.push_back(file.name);
+    REQUIRE(names.size() == expected.size());
+    for (const auto &[name, data] : expected) REQUIRE(contents(archive, name) == data);
+}
+
+// The journal does not have the creation of a file nothing was written to.
+void drop_empty(compio_archive *archive, files &expected) {
+    for (auto file = expected.begin(); file != expected.end();) {
+        if (file->second.empty() && !readonly(archive->header, compio::header)->ftable.find(file->first.c_str())) {
+            file = expected.erase(file);
+        } else {
+            ++file;
+        }
+    }
+}
+
+void verify_copy(const std::string &path, const compio_config &config, files expected, bool flushed) {
+    const std::string copy = path + "_killed";
+    copy_archive(path, copy);
+    compio_archive *archive = compio_open_archive(copy.c_str(), "r+", &config);
+    REQUIRE(archive);
+    if (!flushed) drop_empty(archive, expected);
+    verify(archive, expected);
+    REQUIRE(compio_defragment(archive) == 0);
+    verify(archive, expected);
+    REQUIRE(compio_close_archive(archive) == 0);
+    remove_archive(copy);
+}
+
+} // namespace
+
+void operations(const std::string &path, uint64_t seed) {
+    generator r(seed);
+    compio_config config = random_config(r);
+    compio_archive *archive = compio_open_archive(path.c_str(), one_in(r, 2) ? "w" : "a+", &config);
+    REQUIRE(archive);
+
+    struct handle {
+        std::string name;
+        compio_file *file;
+        uint64_t position;
+    };
+    std::vector<handle> handles;
+    files model, saved;
+    bool transaction = false, batch = false;
+    const auto close_files = [&] {
+        for (auto &h : handles) REQUIRE(compio_close_file(h.file) == 0);
+        handles.clear();
+    };
+
+    for (int step = 0; step < 300; ++step) {
+        const uint64_t action = below(r, 100);
+        if (handles.empty() || action < 6) {
+            const std::string name(1, static_cast<char>('a' + below(r, 6)));
+            compio_file *file = compio_open_file(name.c_str(), archive);
+            REQUIRE(file);
+            REQUIRE(compio_get_size(file) == model[name].size());
+            handles.push_back({name, file, compio_tell(file)});
+            continue;
+        }
+        const size_t chosen = below(r, handles.size());
+        handle &h = handles[chosen];
+        bytes &data = model[h.name];
+        const size_t size = below(r, one_in(r, 8) ? 60000 : one_in(r, 3) ? 40 : 3000);
+        const size_t rest = h.position < data.size() ? data.size() - h.position : 0;
+        if (action < 45) {
+            if (data.size() > 500000) continue;
+            const bytes added = random_bytes(r, size);
+            if (action < 30) {
+                REQUIRE(compio_write(added.data(), size, h.file) == size);
+                model_write(data, h.position, added);
+                h.position += size;
+            } else if (h.position <= data.size()) {
+                REQUIRE(compio_insert(added.data(), size, h.file) == size);
+                model_insert(data, h.position, added);
+                h.position = compio_tell(h.file);
+            }
+        } else if (action < 55) {
+            const size_t erased = std::min(size, rest);
+            REQUIRE(compio_erase(erased, h.file) == erased);
+            if (erased) model_erase(data, h.position, erased);
+        } else if (action < 68) {
+            bytes back(size + 1, 0xEE);
+            const size_t expected = std::min(size, rest);
+            REQUIRE(compio_read(back.data(), size, h.file) == expected);
+            if (expected) REQUIRE(std::equal(back.begin(), back.begin() + static_cast<ptrdiff_t>(expected),
+                                             data.begin() + static_cast<ptrdiff_t>(h.position)));
+            REQUIRE(back[size] == 0xEE);
+            h.position += expected;
+            REQUIRE(compio_tell(h.file) == h.position);
+        } else if (action < 78) {
+            h.position = below(r, data.size() + (one_in(r, 10) ? 5000 : 1));
+            REQUIRE(compio_seek(h.file, static_cast<int64_t>(h.position), COMPIO_SEEK_SET) == 0);
+        } else if (action < 81) {
+            REQUIRE(compio_close_file(h.file) == 0);
+            handles.erase(handles.begin() + static_cast<ptrdiff_t>(chosen));
+        } else if (action < 83) {
+            const std::string name = h.name;
+            for (size_t i = handles.size(); i-- > 0;) {
+                if (handles[i].name != name) continue;
+                REQUIRE(compio_close_file(handles[i].file) == 0);
+                handles.erase(handles.begin() + static_cast<ptrdiff_t>(i));
+            }
+            REQUIRE(compio_remove_file(archive, name.c_str()) == 0);
+            model.erase(name);
+        } else if (action < 86) {
+            REQUIRE(compio_flush(archive) == 0);
+            // Without a journal a flush inside a batch publishes; with one the batch holds it back.
+            if (!batch) verify_copy(path, config, transaction ? saved : model, true);
+        } else if (action < 88) {
+            REQUIRE((compio_defragment(archive) == 0) == !(transaction || batch));
+        } else if (action < 90) {
+            if (transaction || batch) continue;
+            compio_build_compressor_by_type(&config.compressor, static_cast<compio_compression_type>(1 + below(r, 5)));
+            REQUIRE(compio_set_compressor(archive, &config.compressor) == 0);
+            if (one_in(r, 2)) REQUIRE(compio_recompress(archive, nullptr) == 0);
+        } else if (action < 93) {
+            if (batch) continue;
+            if (!transaction) {
+                saved = model;
+                REQUIRE(compio_begin_transaction(archive) == 0);
+                transaction = true;
+            } else if (one_in(r, 2)) {
+                REQUIRE(compio_commit_transaction(archive) == 0);
+                transaction = false;
+            } else {
+                close_files();
+                REQUIRE(compio_abort_transaction(archive) == 0);
+                model = saved;
+                transaction = false;
+            }
+        } else if (action < 95) {
+            if (transaction || !config.enable_wal) continue;
+            REQUIRE((batch ? compio_end_batch(archive) : compio_begin_batch(archive)) == 0);
+            batch = !batch;
+        } else if (action < 96) {
+            verify(archive, model);
+        } else if (action < 98) {
+            // Every finished operation is in the journal, once nothing groups them any more.
+            if (batch || !config.enable_wal || config.wal_sync_mode == COMPIO_WAL_SYNC_OFF) continue;
+            close_files();
+            verify_copy(path, config, transaction ? saved : model, false);
+        } else {
+            if (batch) REQUIRE(compio_end_batch(archive) == 0);
+            if (transaction) REQUIRE(compio_commit_transaction(archive) == 0);
+            batch = transaction = false;
+            close_files();
+            REQUIRE(compio_close_archive(archive) == 0);
+            archive = compio_open_archive(path.c_str(), "r", &config);
+            REQUIRE(archive);
+            verify(archive, model);
+            REQUIRE(compio_close_archive(archive) == 0);
+            archive = compio_open_archive(path.c_str(), one_in(r, 2) ? "r+" : "a", &config);
+            REQUIRE(archive);
+        }
+    }
+    if (batch) REQUIRE(compio_end_batch(archive) == 0);
+    if (transaction) REQUIRE(compio_commit_transaction(archive) == 0);
+    close_files();
+    verify(archive, model);
+    REQUIRE(compio_close_archive(archive) == 0);
+    archive = compio_open_archive(path.c_str(), "r", &config);
+    REQUIRE(archive);
+    verify(archive, model);
+    REQUIRE(compio_close_archive(archive) == 0);
+}
+
+} // namespace stress
