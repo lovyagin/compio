@@ -323,6 +323,11 @@ bool header::write_checked(FILE *file, uint64_t addr) const {
     return fwrite(slot, 1, sizeof(slot), file) == sizeof(slot) && !ferror(file);
 }
 
+bool header::erase_slot(FILE *file, uint64_t addr) {
+    const uint8_t empty[slot_bytes] = {};
+    return fseek64(file, addr, SEEK_SET) == 0 && fwrite(empty, 1, sizeof(empty), file) == sizeof(empty);
+}
+
 bool index_node::read_from(FILE *file, uint64_t addr) {
     DEBUG_PRINT("[R][index_node]addr=%" PRIu64 "\n", addr);
     if (fseek64(file, addr, SEEK_SET)) {
@@ -584,9 +589,7 @@ bool storage_block::read_meta(const uint8_t *meta_buffer, uint64_t addr) {
         return false;
     }
 
-    // Cap block size to prevent OOM on corrupted files
-    static constexpr uint64_t MAX_BLOCK_SIZE = 256ULL * 1024 * 1024; // 256 MB
-    if (size > MAX_BLOCK_SIZE) {
+    if (size > max_size) {
         WARNING_PRINT("warning: storage_block size %llu exceeds limit at addr=%llu\n",
                       (unsigned long long)size, (unsigned long long)addr);
         size = 0;
@@ -594,6 +597,12 @@ bool storage_block::read_meta(const uint8_t *meta_buffer, uint64_t addr) {
     }
 
     original_size = read_u64();
+    // No checksum covers this field. A stored block has only one size.
+    if (original_size == 0 || original_size > max_size || (!is_compressed() && original_size != size)) {
+        WARNING_PRINT("warning: storage_block original size %llu is impossible at addr=%llu\n",
+                      (unsigned long long)original_size, (unsigned long long)addr);
+        return false;
+    }
     src_key.hash = read_u64();
     src_key.pos = read_u64();
     checksum = read_u32();

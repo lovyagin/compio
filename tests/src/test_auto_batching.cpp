@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "compio.h"
 #include "compio/compio_file.hpp"
+#include <cerrno>
 #include <cstring>
 #include <string>
 #include "test_util.hpp"
@@ -117,6 +118,37 @@ TEST_F(AutoBatchingTest, EndsOnFileClose) {
     EXPECT_EQ(compio_close_file(file), 0);
     
     compio_close_archive(archive);
+}
+
+// The caller has opened no batch, so nothing may fail as if there were one.
+TEST_F(AutoBatchingTest, DoesNotBlockCallsThatNeedAPublication) {
+    compio_archive *archive = compio_open_archive(archive_path.c_str(), "w+", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("test", archive);
+    ASSERT_NE(file, nullptr);
+    auto start_batch = [&] {
+        for (int i = 0; i < 3; ++i) ASSERT_EQ(compio_write("test", 4, file), 4u);
+        ASSERT_TRUE(compio_is_auto_batching(file));
+    };
+
+    start_batch();
+    EXPECT_EQ(compio_defragment(archive), COMPIO_SUCCESS);
+    EXPECT_FALSE(compio_is_auto_batching(file));
+    start_batch();
+    EXPECT_EQ(compio_recompress(archive, nullptr), COMPIO_SUCCESS);
+    start_batch();
+    ASSERT_EQ(compio_begin_transaction(archive), COMPIO_SUCCESS);
+    EXPECT_EQ(compio_write("gone", 4, file), 4u);
+    EXPECT_EQ(compio_abort_transaction(archive), COMPIO_SUCCESS);
+    EXPECT_EQ(compio_get_size(file), 36u);
+
+    ASSERT_EQ(compio_begin_batch(archive), COMPIO_SUCCESS);
+    errno = 0;
+    EXPECT_EQ(compio_defragment(archive), COMPIO_ERROR);
+    EXPECT_EQ(errno, EBUSY);
+    EXPECT_EQ(compio_end_batch(archive), COMPIO_SUCCESS);
+    compio_close_file(file);
+    EXPECT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
 }
 
 TEST_F(AutoBatchingTest, DisabledWhenConfigZero) {

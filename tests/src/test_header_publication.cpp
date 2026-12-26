@@ -380,6 +380,29 @@ TEST_P(HeaderPublicationTest, FlushFailureKeepsWalAndSkipsTruncation) {
     retry();
 }
 
+// The header may have reached the disk although its write was reported as failed. What it refers to
+// is reused by the next change, so an open after that must not find it.
+TEST_P(HeaderPublicationTest, FailedHeaderIsRemovedBeforeTheNextChange) {
+    write_file();
+    arm();
+    compio_flush(archive);
+    expect_old_slot();
+    fault = {};
+    clearerr(archive->file);
+    auto *file = compio_open_file("data", archive);
+    ASSERT_NE(file, nullptr);
+    const bool refused = archive->is_broken();
+    EXPECT_EQ(compio_write("y", 1, file), refused ? 0u : 1u);
+    ASSERT_EQ(compio_close_file(file), COMPIO_SUCCESS);
+    if (!refused) {
+        compio::header found;
+        EXPECT_FALSE(found.load_and_validate(archive->file, (1 - slot) * saved_header.size(), true));
+        EXPECT_TRUE(found.load_and_validate(archive->file, slot * saved_header.size(), true));
+        EXPECT_EQ(found.sequence_id, sequence);
+        EXPECT_TRUE(archive->publish_header());
+    }
+}
+
 TEST_P(HeaderPublicationTest, IndexFailureKeepsCheckpointAndRetriesNode) {
     const compio::tree_key key{42, 0};
     const compio::tree_val value{1234, 16};
@@ -1798,6 +1821,44 @@ TEST(TruncationAfterPublish, HappensOncePerCompactionOrAbort) {
     EXPECT_EQ(syncs_of_a_flush(), before);
     compio_close_file(file);
     ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    remove(fn);
+}
+
+// Reading ahead falls back to reading one block, which takes the lock of the file as well.
+TEST(ReadAhead, FailedSeekFailsTheReadInsteadOfHanging) {
+    char fn[256];
+    generate_tmp_fn(fn, sizeof(fn));
+    compio_config config;
+    compio_build_default_config(&config);
+    config.enable_wal = false;
+    config.block_size = 1024;
+    config.block_size__minimum = 512;
+    config.block_size__maximum = 2048;
+    std::vector<uint8_t> data(20480);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i * i >> 5);
+    compio_archive *archive = compio_open_archive(fn, "w", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("a", archive);
+    ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
+    compio_close_file(file);
+    ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+
+    archive = compio_open_archive(fn, "r", &config);
+    ASSERT_NE(archive, nullptr);
+    file = compio_open_file("a", archive);
+    uint64_t node_size = 0;
+    ASSERT_TRUE(archive->index->collect_node_addresses(node_size).has_value()); // now in the cache
+    fault = {};
+    fault.stream = archive->file;
+    fault.every_seek = true;
+    std::vector<uint8_t> back(data.size());
+    EXPECT_EQ(compio_read(back.data(), back.size(), file), 0u);
+    EXPECT_TRUE(fault.triggered);
+    fault = {};
+    EXPECT_EQ(compio_read(back.data(), back.size(), file), back.size());
+    EXPECT_TRUE(back == data);
+    compio_close_file(file);
+    compio_close_archive(archive);
     remove(fn);
 }
 

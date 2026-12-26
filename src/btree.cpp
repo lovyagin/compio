@@ -239,6 +239,12 @@ shared_node btree::write_root() {
     return copy;
 }
 
+void btree::set_damaged([[maybe_unused]] const char *operation) {
+    WARNING_PRINT("error: an index node cannot be read during %s; the index is not published any more\n", operation);
+    damaged_.store(true, std::memory_order_release);
+    errno = EIO;
+}
+
 void btree::insert_nonfull(shared_node &node, const tree_key &key, const tree_val &value) {
     std::size_t idx = std::lower_bound(RO(node)->keys.begin(), RO(node)->keys.end(), key) -
                       RO(node)->keys.begin();
@@ -254,7 +260,7 @@ void btree::insert_nonfull(shared_node &node, const tree_key &key, const tree_va
     } else {
         auto child = read_child(node, idx);
         if (!child) {
-            WARNING_PRINT("error: failed to read child node during insert\n");
+            set_damaged("insert");
             return;
         }
         if (RO(child)->num_keys == (2 * degree - 1)) {
@@ -263,7 +269,7 @@ void btree::insert_nonfull(shared_node &node, const tree_key &key, const tree_va
                 idx++;
                 child = read_child(node, idx);
                 if (!child) {
-                    WARNING_PRINT("error: failed to read child node after split during insert\n");
+                    set_damaged("insert");
                     return;
                 }
             }
@@ -277,9 +283,10 @@ void btree::insert(const tree_key &key, const tree_val &value) {
     version_.fetch_add(1, std::memory_order_acq_rel);
     DEBUG_PRINT("[BTREE]: insert(key={...,%" PRIu64 "},value={%" PRIu64 ",%" PRIu64 "})\n", key.pos, value.addr,
                 value.size);
+    if (is_damaged()) return;
     auto root = write_root();
     if (!root) {
-        WARNING_PRINT("error: failed to read root node for insert\n");
+        set_damaged("insert");
         return;
     }
     if (RO(root)->num_keys == (2 * degree - 1)) {
@@ -306,10 +313,14 @@ void btree::_remove_in_node(shared_node &node, uint64_t idx) {
     } else {
         auto child = read_child(node, idx);
         auto successor = read_child(node, idx + 1);
+        if (!child || !successor) {
+            set_damaged("remove");
+            return;
+        }
         if (RO(child)->num_keys >= degree) {
             auto max_res = find_max_in_node(child);
             if (!max_res) {
-                WARNING_PRINT("error: failed to find max in node during remove (corruption)\n");
+                set_damaged("remove");
                 return;
             }
             const auto [p_key, p_val] = *max_res;
@@ -319,7 +330,7 @@ void btree::_remove_in_node(shared_node &node, uint64_t idx) {
         } else if (RO(successor)->num_keys >= degree) {
             auto min_res = find_min_in_node(successor);
             if (!min_res) {
-                WARNING_PRINT("error: failed to find min in node during remove (corruption)\n");
+                set_damaged("remove");
                 return;
             }
             const auto [s_key, s_val] = *min_res;
@@ -328,8 +339,7 @@ void btree::_remove_in_node(shared_node &node, uint64_t idx) {
             _remove(successor, s_key);
         } else {
             const tree_key key = RO(node)->keys[idx];
-            merge_children(node, idx);
-            _remove(child, key);
+            if (merge_children(node, idx)) _remove(child, key);
         }
     }
 }
@@ -347,11 +357,10 @@ void btree::_remove(shared_node &node, const tree_key &key) {
         }
 
         auto child = read_child(node, idx);
-        if (RO(child)->num_keys < degree) {
-            child = populate_child(node, idx);
-            if (!child.ptr()) {
-                return;
-            }
+        if (child && RO(child)->num_keys < degree) child = populate_child(node, idx);
+        if (!child) {
+            set_damaged("remove");
+            return;
         }
 
         _remove(child, key);
@@ -362,8 +371,14 @@ void btree::remove(const tree_key &key) {
     std::unique_lock<std::shared_mutex> lock(mutex);
     version_.fetch_add(1, std::memory_order_acq_rel);
     DEBUG_PRINT("[BTREE]: remove(key={...,%" PRIu64 "})\n", key.pos);
+    if (is_damaged()) return;
     auto root = write_root();
+    if (!root) {
+        set_damaged("remove");
+        return;
+    }
     _remove(root, key);
+    if (is_damaged()) return;
     if (root->num_keys == 0 && !root->is_leaf) {
         archive_header->index_root = root->children[0];
         free_node(root);
@@ -547,7 +562,12 @@ void btree::_add_to_range(shared_node &node, int64_t addition, const tree_key &k
     if (!RO(node)->is_leaf) {
         // this child is in range
         auto child = read_child(node, idx);
-        if (child) _add_to_range(child, addition, key_min, key_max);
+        if (!child) {
+            set_damaged("shift");
+            return;
+        }
+        _add_to_range(child, addition, key_min, key_max);
+        if (is_damaged()) return;
     }
 
     // iterate through keys, that are in range
@@ -561,7 +581,12 @@ void btree::_add_to_range(shared_node &node, int64_t addition, const tree_key &k
             } else {
                 // otherwise, child #idx+1 is partially in range
                 auto child = read_child(node, idx + 1);
-                if (child) _add_to_range(child, addition, key_min, key_max);
+                if (!child) {
+                    set_damaged("shift");
+                    return;
+                }
+                _add_to_range(child, addition, key_min, key_max);
+                if (is_damaged()) return;
                 break;
             }
         }
@@ -583,8 +608,13 @@ void btree::add_to_range(int64_t addition, const tree_key &key_min, const tree_k
         return;
     }
 
+    if (is_damaged()) return;
     auto root = write_root();
-    if (root) _add_to_range(root, addition, key_min, key_max);
+    if (!root) {
+        set_damaged("shift");
+        return;
+    }
+    _add_to_range(root, addition, key_min, key_max);
 }
 
 void btree::_print(shared_node node, uint64_t depth) {
@@ -722,9 +752,13 @@ void btree::split_child(shared_node &parent, shared_node &child, const uint64_t 
     parent->validate();
 }
 
-void btree::merge_children(shared_node &parent, const uint64_t idx) {
+bool btree::merge_children(shared_node &parent, const uint64_t idx) {
     auto child = read_child(parent, idx);
     auto sibling = read_child(parent, idx + 1);
+    if (!child || !sibling) {
+        set_damaged("remove");
+        return false;
+    }
 
     child->num_keys += sibling->num_keys + 1;
     child->keys.push_back(parent->keys[idx]);
@@ -747,11 +781,13 @@ void btree::merge_children(shared_node &parent, const uint64_t idx) {
     parent->validate();
 
     free_node(sibling);
+    return true;
 }
 
-void btree::borrow_from_prev(shared_node &parent, const uint64_t idx) {
+bool btree::borrow_from_prev(shared_node &parent, const uint64_t idx) {
     auto child = read_child(parent, idx);
     auto sibling = read_child(parent, idx - 1);
+    if (!child || !sibling) return false;
     assert(child->is_leaf == sibling->is_leaf);
 
     child->keys.insert(child->keys.begin(), parent->keys[idx - 1]);
@@ -775,11 +811,13 @@ void btree::borrow_from_prev(shared_node &parent, const uint64_t idx) {
     }
     sibling->num_keys--;
     sibling->validate();
+    return true;
 }
 
-void btree::borrow_from_next(shared_node &parent, const uint64_t idx) {
+bool btree::borrow_from_next(shared_node &parent, const uint64_t idx) {
     auto child = read_child(parent, idx);
     auto sibling = read_child(parent, idx + 1);
+    if (!child || !sibling) return false;
     assert(child->is_leaf == sibling->is_leaf);
 
     child->keys.push_back(parent->keys[idx]);
@@ -803,6 +841,7 @@ void btree::borrow_from_next(shared_node &parent, const uint64_t idx) {
     }
     sibling->num_keys--;
     sibling->validate();
+    return true;
 }
 
 shared_node btree::populate_child(shared_node &node, uint64_t idx) {
@@ -813,25 +852,28 @@ shared_node btree::populate_child(shared_node &node, uint64_t idx) {
 
     if (idx > 0) {
         auto predecessor = read_child(node, idx - 1);
-        if (predecessor && RO(predecessor)->num_keys >= degree) {
-            borrow_from_prev(node, idx);
+        // Merging with a neighbour of unknown size can overflow the node.
+        if (!predecessor) return {};
+        if (RO(predecessor)->num_keys >= degree) {
+            if (!borrow_from_prev(node, idx)) return {};
             return read_child(node, idx);
         }
     }
 
     if (idx < RO(node)->num_keys) {
         auto successor = read_child(node, idx + 1);
-        if (successor && RO(successor)->num_keys >= degree) {
-            borrow_from_next(node, idx);
+        if (!successor) return {};
+        if (RO(successor)->num_keys >= degree) {
+            if (!borrow_from_next(node, idx)) return {};
             return read_child(node, idx);
         }
     }
 
     if (idx < RO(node)->num_keys) {
-        merge_children(node, idx);
+        if (!merge_children(node, idx)) return {};
         return read_child(node, idx);
     } else {
-        merge_children(node, idx - 1);
+        if (!merge_children(node, idx - 1)) return {};
         return read_child(node, idx - 1);
     }
 }

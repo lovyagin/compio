@@ -141,6 +141,9 @@ struct header : public infile_object {
     /** Write the header, reporting seek errors and incomplete writes. */
     bool write_checked(FILE *file, uint64_t addr) const;
 
+    /** Overwrite the slot at `addr`, so that no header is found there. */
+    static bool erase_slot(FILE *file, uint64_t addr);
+
     /** @brief On-disk size of this header */
     uint64_t disk_size() const { return disk_size_bytes; }
 
@@ -235,6 +238,9 @@ struct storage_block : public infile_object {
 
     /** @brief Codec of a block that is stored as is (the compression_type values name the others) */
     static constexpr uint32_t codec_stored = 0;
+
+    /** @brief Largest block, stored or unpacked; a damaged size must not make a reader allocate more */
+    static constexpr uint64_t max_size = 256ULL * 1024 * 1024;
 
     uint32_t codec;                  /**< codec_stored or the compression_type that packed the data */
     uint64_t size;                   /**< Size of data array */

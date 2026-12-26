@@ -292,7 +292,7 @@ typedef struct {
     int b_tree_degree;       /**< B-Tree branching factor (typically 3-10). Set to 0 to auto-detect on open. */
     int block_size;          /**< Block size for splitting files (in bytes). Set to 0 to auto-detect on open. */
     int block_size__minimum; /** Minimum size of an uncompressed block */
-    int block_size__maximum; /** Maximum size of an uncompressed block */
+    int block_size__maximum; /** Maximum size of an uncompressed block: at least twice block_size, at most 256 MiB */
 
     int cache_size__nodes;  /**< Maximum B-tree nodes kept in memory */
     int cache_size__blocks; /**< Maximum storage blocks kept in memory */
