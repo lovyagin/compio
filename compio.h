@@ -47,8 +47,8 @@
  *
  * @par Out of Memory:
  * No C++ exception leaves the library. A call that runs out of memory fails with ENOMEM, and since
- * it may have stopped halfway, further changes fail with EIO: aborting the transaction or opening
- * the archive again returns to the last good state.
+ * it may have stopped halfway, further reads and changes fail with EIO: aborting the transaction or
+ * opening the archive again returns to the last good state.
  */
 
 #ifndef COMPIO_COMPIO_H
@@ -287,8 +287,8 @@ typedef enum {
  * compio_open_file() does not commit the creation of a file by itself: it becomes durable with
  * the operation, flush or close that follows.
  *
- * A new archive has a header on disk from its creation only in ALWAYS mode; in the other
- * modes a crash before its first flush or close can leave it unopenable.
+ * A new archive has a header from its creation, in NORMAL mode without a sync: a power cut
+ * before its first flush or close can leave it unopenable. With OFF a kill can do that too.
  *
  * A failed fsync of the archive or the journal makes the archive refuse further
  * writes (errno EIO) and publish nothing; reopening recovers the last durable state.

@@ -385,7 +385,7 @@ private:
      * @param key The key to insert
      * @param value The value to insert
      */
-    void insert_nonfull(shared_node &node, const tree_key &key, const tree_val &value);
+    void insert_nonfull(shared_node &node, const tree_key &key, const tree_val &value, unsigned depth = 0);
 
     /**
      * @brief Split a full child node
@@ -475,7 +475,7 @@ private:
      * @param node The current node being processed
      * @param idx Index of key to remove
      */
-    void _remove_in_node(shared_node &node, uint64_t idx);
+    void _remove_in_node(shared_node &node, uint64_t idx, unsigned depth = 0);
 
     /**
      * @brief Recursive helper for removing a key
@@ -486,7 +486,7 @@ private:
      * @param node The current node being processed
      * @param key The key to remove
      */
-    void _remove(shared_node &node, const tree_key &key);
+    void _remove(shared_node &node, const tree_key &key, unsigned depth = 0);
 
     /**
      * @brief Recursive helper for range queries
@@ -501,7 +501,7 @@ private:
      * @return true on success, false on read failure
      */
     bool _get_range(shared_node &node, const tree_key &key_min, const tree_key &key_max,
-                    std::vector<std::pair<tree_key, tree_val>> &result);
+                    std::vector<std::pair<tree_key, tree_val>> &result, unsigned depth = 0);
 
     /**
      * @brief Recursive helper for updating a key-value pair
@@ -514,7 +514,7 @@ private:
      * @param new_value The new value to associate with the key
      * @return true if the key was found and updated, false otherwise
      */
-    bool _update(shared_node &node, const tree_key &key, const tree_val &new_value);
+    bool _update(shared_node &node, const tree_key &key, const tree_val &new_value, unsigned depth = 0);
 
     /**
      * @brief Recursive helper for adding values to keys in range
@@ -528,7 +528,7 @@ private:
      * @param key_max Maximum key (inclusive)
      */
     void _add_to_range(shared_node &node, int64_t value, const tree_key &key_min,
-                       const tree_key &key_max);
+                       const tree_key &key_max, unsigned depth = 0);
 
     /**
      * @brief Recursive helper for printing the B-Tree
@@ -595,6 +595,7 @@ private:
      * @param idx The index of the child to read
      * @return shared_node Smart pointer to the child node
      */
+    static bool belongs(const shared_node &node, uint64_t idx, const shared_node &child);
     shared_node read_child(shared_node &node, uint64_t idx);
     shared_node read_child_view(const shared_node &node, uint64_t idx);
 

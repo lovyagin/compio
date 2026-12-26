@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <type_traits>
 #include <atomic>
+#include <memory>
 #include <mutex>
 
 /**
@@ -267,6 +268,14 @@ private:
 
     storage *S; /**< Pointer to the shared storage structure */
 
+    // Owns `data` from the call on, also when there is no memory for the storage.
+    static storage *take(FILE *file, uint64_t addr, T *data, std::mutex *io_mutex, bool loaded_from_disk) {
+        std::unique_ptr<T> owned(data);
+        auto *taken = new storage(file, addr, data, io_mutex, loaded_from_disk);
+        owned.release();
+        return taken;
+    }
+
 public:
     /**
      * @brief Default constructor
@@ -285,7 +294,7 @@ public:
      * @param loaded_from_disk If true, object is considered clean
      */
     smart_infile_object(FILE *file, uint64_t addr, T *data, std::mutex *io_mutex, bool loaded_from_disk) 
-        : S(new storage(file, addr, data, io_mutex, loaded_from_disk)) {}
+        : S(take(file, addr, data, io_mutex, loaded_from_disk)) {}
 
     /**
      * @brief Construct by taking ownership of existing data
@@ -298,7 +307,7 @@ public:
      * @param data Pointer to existing object data (ownership is transferred)
      */
     smart_infile_object(FILE *file, uint64_t addr, T *data, std::mutex *io_mutex = nullptr) 
-        : S(new storage(file, addr, data, io_mutex)) {}
+        : S(take(file, addr, data, io_mutex, false)) {}
 
     /**
      * @brief Construct by reading from file

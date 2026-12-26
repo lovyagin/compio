@@ -485,7 +485,15 @@ bool WalManager::recover(FILE* archive_file, uint64_t epoch, std::vector<uint8_t
         readable = !ferror(wal_in);
         return false;
     };
-    while (epoch != genesis_epoch && read_next() && rec.epoch == epoch) {
+    while (epoch != genesis_epoch && read_next()) {
+        // The header this journal extends was published and is unreadable now. The previous one
+        // refers to space that was free to be reused since.
+        if (rec.epoch > epoch && valid_limit == 0) {
+            fprintf(stderr, "[WAL] The journal belongs to a newer header than the archive has.\n");
+            fclose(wal_in);
+            return false;
+        }
+        if (rec.epoch != epoch) break;
         if (rec.type == static_cast<uint8_t>(WalRecordType::COMMIT)) {
             if (rec.addr != 0 || !rec.payload.empty()) break;
             valid_limit = ftell64(wal_in);

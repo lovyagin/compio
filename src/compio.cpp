@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <cinttypes>
 #include <memory>
 #include <utility>
@@ -107,10 +108,24 @@ int compio_get_compression_type(const char *fp, compio_compression_type *t) try 
 static bool flush_header_double_buffered(compio_archive *archive);
 static bool flush_impl(compio_archive *archive, bool *stale_space_over_threshold = nullptr);
 
-// Exclusive access to the archive, counted as a change for compio_flush.
-struct change_lock {
+// Exclusive access to the archive. Other threads must not see what an exception interrupted, so
+// the archive is marked before the lock is released.
+struct exclusive_lock {
+    compio_archive *const archive;
+    const int exceptions = std::uncaught_exceptions();
     std::unique_lock<std::shared_mutex> lock;
-    explicit change_lock(compio_archive *archive) : lock(archive->mutex) { ++archive->changes; }
+
+    explicit exclusive_lock(compio_archive *archive) : archive(archive), lock(archive->mutex) {}
+    ~exclusive_lock() {
+        if (std::uncaught_exceptions() > exceptions) archive->half_changed = true;
+    }
+    exclusive_lock(const exclusive_lock &) = delete;
+    exclusive_lock &operator=(const exclusive_lock &) = delete;
+};
+
+// Counted as a change for compio_flush.
+struct change_lock : exclusive_lock {
+    explicit change_lock(compio_archive *archive) : exclusive_lock(archive) { ++archive->changes; }
 };
 
 static uint64_t read_le(const uint8_t *p, unsigned bytes) {
@@ -235,16 +250,16 @@ static smart_infile_object<compio::header> load_header_double_buffered(FILE *fil
          return smart_infile_object<header>(file, 0, new compio::header(), io_mutex);
     }
 
-    auto *chosen = new compio::header();
+    auto chosen = std::make_unique<compio::header>();
     out_slot = select_header_slot(file, *chosen, false);
     if (out_slot < 0) {
-        delete chosen;
         WARNING_PRINT("CRITICAL: Both archive headers are corrupted. Unable to open archive.\n");
         throw std::runtime_error("Both archive headers are corrupted");
     }
 
     // Return smart object marked as 'loaded_from_disk' (clean)
-    return smart_infile_object<compio::header>(file, out_slot == 0 ? 0 : chosen->disk_size(), chosen, io_mutex, true);
+    const uint64_t addr = out_slot == 0 ? 0 : chosen->disk_size();
+    return smart_infile_object<compio::header>(file, addr, chosen.release(), io_mutex, true);
 }
 
 // A header whose publication failed may be on the disk all the same. The next open would take it,
@@ -262,7 +277,9 @@ static bool remove_failed_header(compio_archive *archive) {
 // The free list cannot be read. It only speeds up allocation, so the archive stays usable: the list
 // is derived from the index, or else everything new is appended.
 static void restore_free_space(compio_archive *archive) {
-    WARNING_PRINT("warning: allocator state unreadable; reconstructing the free list\n");
+    if (readonly(archive->header, header)->allocator_state_size != 0) {
+        WARNING_PRINT("warning: allocator state unreadable; reconstructing the free list\n");
+    }
     archive->header->allocator_state_offset = 0;
     archive->header->allocator_state_size = 0;
     if (archive->is_readonly() || archive->allocator->rebuild_from_index()) return;
@@ -345,14 +362,24 @@ static unsigned compression_threads(const compio_config &config) {
     return hardware == 0 ? 1 : hardware;
 }
 
-static bool valid_compression_type(compio_compression_type t) {
+// The caller may pass a value that the enumeration does not have; reading it through its type
+// is undefined in C++.
+template <typename E>
+static int raw_value(const E &value) {
+    static_assert(std::is_enum<E>::value && sizeof(E) == sizeof(int), "a C enumeration is an int");
+    int raw = 0;
+    memcpy(&raw, &value, sizeof(raw));
+    return raw;
+}
+
+static bool valid_compression_type(int t) {
     return (t >= COMPIO_COMPRESS_DUMMY && t <= COMPIO_COMPRESS_BROTLI) || t >= COMPIO_COMPRESS_CUSTOM;
 }
 
 static bool validate_config(const compio_config *c, bool allow_zeros = false) {
-    if (!valid_compression_type(c->compressor.compression_type)) {
+    if (!valid_compression_type(raw_value(c->compressor.compression_type))) {
         WARNING_PRINT("warning: compression_type=%d is neither built-in nor >= COMPIO_COMPRESS_CUSTOM\n",
-                      (int)c->compressor.compression_type);
+                      raw_value(c->compressor.compression_type));
         return false;
     }
     if (!c->compressor.compress || !c->compressor.decompress || !c->compressor.get_bufsize) {
@@ -387,8 +414,9 @@ static bool validate_config(const compio_config *c, bool allow_zeros = false) {
             return false;
         }
     }
-    if (c->compression_goal < COMPIO_GOAL_NONE || c->compression_goal > COMPIO_GOAL_SMALL) {
-        WARNING_PRINT("warning: unknown compression_goal=%d\n", static_cast<int>(c->compression_goal));
+    const int goal = raw_value(c->compression_goal);
+    if (goal < COMPIO_GOAL_NONE || goal > COMPIO_GOAL_SMALL) {
+        WARNING_PRINT("warning: unknown compression_goal=%d\n", goal);
         return false;
     }
     if (c->byte_shuffle && c->compression_goal == COMPIO_GOAL_NONE) {
@@ -419,6 +447,22 @@ static bool validate_config(const compio_config *c, bool allow_zeros = false) {
                       COMPIO_MAX_FILES_LIMIT);
         return false;
     }
+    return true;
+}
+
+// Gives a new archive a header without a sync. It refers to nothing, not even to the root node, so
+// whatever part of the file a power cut keeps, a header that is there describes an empty archive.
+static bool write_first_header(compio_archive *archive) {
+    compio::header first(*readonly(archive->header, header));
+    first.index_root = 0;
+    first.file_size = first.reserved_size();
+    ++first.sequence_id;
+    const int slot = 1 - archive->current_header_slot;
+    if (!first.write_checked(archive->file, slot == 0 ? 0 : first.disk_size()) || fflush(archive->file) != 0) return false;
+    archive->header->sequence_id = first.sequence_id;
+    archive->current_header_slot = slot;
+    archive->published_file_size = first.file_size;
+    archive->wal->set_epoch(first.sequence_id);
     return true;
 }
 
@@ -638,9 +682,9 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
         // Validate that file is large enough to contain a complete header
         fseek64(file, 0, SEEK_END);
         int64_t actual_size = ftell64(file);
-        if (actual_size < static_cast<int64_t>(sizeof(compio::header))) {
+        if (actual_size < static_cast<int64_t>(compio::header::slot_bytes)) {
             WARNING_PRINT("warning: archive file truncated (size=%lld, need>=%" PRIu64 ")\n",
-                          (long long)actual_size, (uint64_t)sizeof(compio::header));
+                          (long long)actual_size, static_cast<uint64_t>(compio::header::slot_bytes));
             errno = EINVAL;
             goto no_allocator;
         }
@@ -778,13 +822,13 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
         }
     }
 
-    // A new archive has no header on disk yet, so a kill before its first flush leaves
-    // nothing to open. ALWAYS promises every committed operation: publish the empty header
-    // now, so the journal of every later operation has one to extend. The other modes keep
-    // the cheaper creation and gain the header with the first flush or close.
-    publish_at_creation =
-        is_new_file && !archive->is_readonly() && archive->wal && local_config.wal_sync_mode == COMPIO_WAL_SYNC_ALWAYS;
-    if (publish_at_creation && !flush_impl(archive)) {
+    // Without a header on disk a kill before the first flush would leave nothing the journal
+    // can extend. ALWAYS syncs it; NORMAL promises nothing after a power cut and only writes it.
+    publish_at_creation = is_new_file && !archive->is_readonly() && archive->wal &&
+                          local_config.wal_sync_mode == COMPIO_WAL_SYNC_ALWAYS;
+    if ((publish_at_creation && !flush_impl(archive)) ||
+        (is_new_file && !archive->is_readonly() && archive->wal &&
+         local_config.wal_sync_mode == COMPIO_WAL_SYNC_NORMAL && !write_first_header(archive))) {
         WARNING_PRINT("warning: failed to publish the header of a new archive\n");
         if (errno == 0) errno = EIO;
         archive->header.unmodify();
@@ -1624,7 +1668,7 @@ int compio_defragment(compio_archive *archive) try {
 }
 
 static bool compressor_is_valid(const compio_compressor *c) {
-    return c && valid_compression_type(c->compression_type) && compio::compressor_set::is_usable(*c);
+    return c && valid_compression_type(raw_value(c->compression_type)) && compio::compressor_set::is_usable(*c);
 }
 
 int compio_set_compressor(compio_archive *archive, const compio_compressor *compressor) try {
@@ -1824,7 +1868,9 @@ static bool publish_and_drop_caches(compio_archive *archive, int &close_error) {
         close_error = errno ? errno : EIO;
     }
 
-    if (archive->block_reader && !archive->block_reader->flush_cache()) {
+    // What a change that stopped halfway left is not worth writing.
+    const bool abandoned = archive->half_changed || (archive->index && archive->index->is_damaged());
+    if (!abandoned && archive->block_reader && !archive->block_reader->flush_cache()) {
         durable = false;
         if (!close_error) close_error = errno ? errno : EIO;
     }
@@ -1838,6 +1884,7 @@ static bool publish_and_drop_caches(compio_archive *archive, int &close_error) {
         close_error = errno ? errno : EIO;
     }
 
+    if (abandoned && archive->index) archive->index->discard_cache();
     if (archive->index && !archive->index->flush_cache()) {
         durable = false;
         if (!close_error) close_error = errno ? errno : EIO;
@@ -2465,7 +2512,8 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) try {
 
     const auto *archive = file->archive;
     const auto block_reader = archive->block_reader;
-    if (!archive->index || !block_reader) {
+    // A change that stopped halfway leaves an index that may lead to wrong data.
+    if (!archive->index || !block_reader || archive->half_changed || archive->index->is_damaged()) {
         errno = EIO;
         return 0;
     }
@@ -2577,6 +2625,11 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) try {
 
                 const uint64_t block_start = key.pos;
                 const uint64_t block_end = key.pos + b->size();
+                if (file->cursor < block_start || file->cursor >= block_end) {
+                    WARNING_PRINT("warning: the block at addr=%" PRIu64 " is not the one the index describes\n", b->addr());
+                    errno = EIO;
+                    break;
+                }
                 const uint64_t copy_end = std::min(read_end, block_end); // Clamped by read_end
                 
                 // We always copy starting from current cursor
@@ -2720,6 +2773,11 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) try {
 
         const uint64_t block_start = key.pos;
         const uint64_t block_end = key.pos + b->size();
+        if (file->cursor < block_start || file->cursor >= block_end) {
+            WARNING_PRINT("warning: the block at addr=%" PRIu64 " is not the one the index describes\n", b->addr());
+            errno = EIO;
+            break;
+        }
         const uint64_t copy_end = std::min(read_end, block_end); // Clamped by read_end
         
         // We always copy starting from current cursor
@@ -3433,7 +3491,7 @@ static bool flush_impl(compio_archive *archive, bool *stale_space_over_threshold
 }
 
 static bool flush_archive_impl(compio_archive *archive, bool skip_unchanged) {
-    std::unique_lock<std::shared_mutex> lock(archive->mutex);
+    const exclusive_lock lock(archive);
     if (skip_unchanged && unchanged_since_publication(archive)) return true;
 
     // Finish automatic batches; explicit batches keep deferring publication.
