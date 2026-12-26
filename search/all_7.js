@@ -1,0 +1,28 @@
+var searchData=
+[
+  ['b_20tree_0',['4. Indexing (B-Tree)',['../md_docs_2architecture.html#autotoc_md4-indexing-b-tree',1,'']]],
+  ['b_5ftree_5fdegree_1',['b_tree_degree',['../structcompio__config.html#a5e9dab37c99928efd3174f8fa38a7e42',1,'compio_config::b_tree_degree'],['../structcompio_1_1header.html#a198f7d4444d6e36b7fcc0cab23d16ef7',1,'compio::header::b_tree_degree']]],
+  ['based_20storage_2',['Block-based Storage',['../md_docs_2architecture.html#block-based-storage',1,'']]],
+  ['basic_20operations_3',['Basic Operations',['../md_docs_2api__usage.html#basic-operations',1,'']]],
+  ['batch_4',['Batch',['../classcompio_1_1Batch.html',1,'compio::Batch'],['../md_docs_2cpp__wrapper.html#transaction-and-batch',1,'Transaction and Batch']]],
+  ['begin_5fbatch_5',['begin_batch',['../classcompio_1_1Archive.html#a138d9f76ed4de13812e05a833f4386f5',1,'compio::Archive::begin_batch()'],['../classcompio_1_1WalManager.html#a14c4a1d3041cc818d8faf98c5144dbe3',1,'compio::WalManager::begin_batch()']]],
+  ['begin_5ftransaction_6',['begin_transaction',['../classcompio_1_1Archive.html#a94a8624c962ea57b66a44fd1f8b3bcc7',1,'compio::Archive::begin_transaction()'],['../classcompio_1_1WalManager.html#a3eb1bad358857652cdeb84e70c0487fc',1,'compio::WalManager::begin_transaction()']]],
+  ['best_5ffit_7',['BEST_FIT',['../allocator_8hpp.html#a6f723656810448917ba96a61cb54e967a56d2ed79b9f1a8caa101404e957b9f01',1,'compio']]],
+  ['block_8',['BLOCK',['../wal_8hpp.html#a1a48920952596814d9f2ccbc52601441a4d34f53389ed7f28ca91fc31ea360a66',1,'compio']]],
+  ['block_9',['block',['../classcompio_1_1block.html',1,'compio::block'],['../classcompio_1_1block.html#a9ec3875077e4b2ab23f523f6a07ffb40',1,'compio::block::block(context_t &amp;context, const tree_key &amp;key, uint64_t addr)'],['../classcompio_1_1block.html#a344c1994afaac3e51f2dd80814e28a31',1,'compio::block::block(context_t &amp;context, const tree_key &amp;key, uint64_t size, bool unused)'],['../md_docs_2architecture.html#compressor-per-block',1,'Compressor per block']]],
+  ['block_20allocator_10',['Block Allocator',['../md_docs_2architecture.html#block-allocator',1,'']]],
+  ['block_20based_20storage_11',['Block-based Storage',['../md_docs_2architecture.html#block-based-storage',1,'']]],
+  ['block_5fallocator_12',['block_allocator',['../classcompio_1_1block__allocator.html',1,'compio::block_allocator'],['../classcompio_1_1block__allocator.html#a2d9dbe20ef99da4c5c0db6f07b4873de',1,'compio::block_allocator::block_allocator(compio_archive *archive, WalManager *wal=nullptr)']]],
+  ['block_5ffootprint_13',['block_footprint',['../classcompio_1_1block__allocator.html#a8307d46deb80ffea11c393a4fa69c2e2',1,'compio::block_allocator']]],
+  ['block_5fsharing_14',['block_sharing',['../classcompio_1_1block__sharing.html',1,'compio']]],
+  ['block_5fsize_15',['block_size',['../structcompio__config.html#afbcb565db3949ee25176af6e47183433',1,'compio_config::block_size'],['../structcompio_1_1header.html#ae147888827966a9d8ab359a5d10d0bcb',1,'compio::header::block_size']]],
+  ['block_5fsize_5f_5fmaximum_16',['block_size__maximum',['../structcompio__config.html#ac233fd1b504279be48d7d5a56d72f094',1,'compio_config']]],
+  ['block_5fsize_5f_5fminimum_17',['block_size__minimum',['../structcompio__config.html#abd5e42403a8ba86ba1ec071c87de3cc5',1,'compio_config']]],
+  ['blocks_18',['blocks',['../md_docs_2architecture.html#shared-blocks',1,'Shared blocks'],['../md_docs_2architecture.html#shuffled-blocks',1,'Shuffled blocks']]],
+  ['btree_19',['btree',['../structcompio_1_1btree.html',1,'compio::btree'],['../structcompio_1_1btree.html#a820602db9aad820ea01f9822cad4f44c',1,'compio::btree::btree()']]],
+  ['building_20',['Building',['../index.html#building',1,'']]],
+  ['by_20another_20version_21',['Archives Written by Another Version',['../md_docs_2api__usage.html#archives-written-by-another-version',1,'']]],
+  ['by_20the_20data_22',['Codec chosen by the data',['../md_docs_2architecture.html#codec-chosen-by-the-data',1,'']]],
+  ['by_5ftype_23',['by_type',['../namespacecompio_1_1compressors.html#aa178bfe0b8b53ac9790f38c6453e5b74',1,'compio::compressors']]],
+  ['byte_5fshuffle_24',['byte_shuffle',['../structcompio__config.html#af3be681f610eb851595f848373cd5a70',1,'compio_config']]]
+];

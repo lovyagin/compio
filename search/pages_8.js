@@ -1,0 +1,26 @@
+var searchData=
+[
+  ['c_20api_0',['C API',['../md_docs_2cpp__wrapper.html#c-api',1,'']]],
+  ['c_20wrapper_20api_1',['C++ Wrapper API',['../md_docs_2cpp__wrapper.html',1,'']]],
+  ['caching_2',['5. Caching',['../md_docs_2architecture.html#autotoc_md5-caching',1,'']]],
+  ['chosen_20by_20the_20data_3',['Codec chosen by the data',['../md_docs_2architecture.html#codec-chosen-by-the-data',1,'']]],
+  ['codec_20chosen_20by_20the_20data_4',['Codec chosen by the data',['../md_docs_2architecture.html#codec-chosen-by-the-data',1,'']]],
+  ['compatibility_5',['Compatibility',['../md_docs_2architecture.html#compatibility',1,'']]],
+  ['compio_6',['Compio',['../index.html#compio',1,'']]],
+  ['compio_7',['compio',['../index.html',1,'']]],
+  ['compio_5frepair_8',['compio_repair',['../md_docs_2api__usage.html#compio_repair',1,'']]],
+  ['compio_5funpack_9',['compio_unpack',['../md_docs_2api__usage.html#compio_unpack',1,'']]],
+  ['components_10',['Core Components',['../md_docs_2architecture.html#core-components',1,'']]],
+  ['compression_20algorithm_11',['Selecting Compression Algorithm',['../md_docs_2api__usage.html#selecting-compression-algorithm',1,'']]],
+  ['compression_20algorithms_12',['Compression Algorithms',['../md_docs_2api__usage.html#compression-algorithms',1,'']]],
+  ['compression_20level_13',['Selecting Compression Level',['../md_docs_2api__usage.html#selecting-compression-level',1,'']]],
+  ['compression_20system_14',['2. Compression System',['../md_docs_2architecture.html#autotoc_md2-compression-system',1,'']]],
+  ['compression_20type_20persistence_15',['Compression Type Persistence',['../md_docs_2architecture.html#compression-type-persistence',1,'']]],
+  ['compressor_20per_20block_16',['Compressor per block',['../md_docs_2architecture.html#compressor-per-block',1,'']]],
+  ['compressors_17',['Compressors',['../md_docs_2cpp__wrapper.html#compressors',1,'Compressors'],['../md_docs_2api__usage.html#custom-compressors',1,'Custom Compressors']]],
+  ['config_18',['Config',['../md_docs_2cpp__wrapper.html#config',1,'']]],
+  ['configuration_20options_19',['Configuration Options',['../md_docs_2api__usage.html#configuration-options',1,'']]],
+  ['core_20components_20',['Core Components',['../md_docs_2architecture.html#core-components',1,'']]],
+  ['crash_20safety_21',['6. Crash Safety',['../md_docs_2architecture.html#autotoc_md6-crash-safety',1,'']]],
+  ['custom_20compressors_22',['Custom Compressors',['../md_docs_2api__usage.html#custom-compressors',1,'']]]
+];
