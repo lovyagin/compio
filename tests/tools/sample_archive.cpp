@@ -4,12 +4,13 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "compio.h"
 
 int main(int argc, char **argv) {
-    if (argc != 4) return 2;
+    if (argc < 4) return 2;
     compio_config config;
     compio_build_default_config(&config);
     config.block_size = 1024;
@@ -26,6 +27,16 @@ int main(int argc, char **argv) {
     compio_archive *archive = compio_open_archive(argv[1], "w", &config);
     if (!archive) return 1;
 
+    // Files of the given names, each holding its own name, in an archive that is closed.
+    if (argc > 4) {
+        for (int i = 4; i < argc; ++i) {
+            compio_file *file = compio_open_file(argv[i], archive);
+            const size_t size = strlen(argv[i]);
+            if (!file || compio_write(argv[i], size, file) != size) return 1;
+            compio_close_file(file);
+        }
+        return compio_close_archive(archive) == 0 ? 0 : 1;
+    }
     std::vector<uint8_t> numbers;
     for (uint64_t i = 0; i < 4000; ++i) {
         const uint64_t value = i * i * 77 + i * 1000003;

@@ -48,6 +48,8 @@ Args parse_args(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--force" || arg == "-f") {
             args.force = true;
+        } else {
+            args.bad_usage = true;
         }
     }
     return args;
