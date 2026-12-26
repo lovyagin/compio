@@ -953,7 +953,8 @@ int compio_abort_transaction(compio_archive *archive);
  *   archive may appear.
  *
  * @par Names
- * Only the last component of a name is used. When it is taken already the file id is appended.
+ * Only the last component of a name is used. When it is taken already, or belongs to the archive or its
+ * journal, the file id is appended. Other files of the directory are overwritten.
  *
  * @par Limitations
  * The journal is not read: operations that only the .wal file holds are recovered by opening the

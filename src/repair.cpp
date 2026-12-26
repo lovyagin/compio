@@ -65,7 +65,7 @@ struct tree {
 
 class salvage {
 public:
-    explicit salvage(FILE *file) : file_(file) {}
+    salvage(FILE *file, std::string path) : file_(file), path_(std::move(path)) {}
 
     int run(const fs::path &out_dir);
 
@@ -85,6 +85,7 @@ private:
     bool write(const std::vector<part> &parts, FILE *out) const;
 
     FILE *file_;
+    std::string path_;
     uint64_t file_size_ = 0;
     header header_;
     bool has_header_ = false;
@@ -437,8 +438,12 @@ fs::path salvage::create(const fs::path &out_dir, uint64_t id, file_ptr &out) {
         const std::string last = fs::path(known->second).filename().string();
         if (!last.empty() && last != "." && last != "..") name = last;
     }
-    // Some file systems do not tell cases apart.
-    const auto claim = [this](std::string candidate) {
+    // Some file systems do not tell cases apart. The archive and its journal may be in the same directory.
+    const auto claim = [&](std::string candidate) {
+        for (const std::string &own : {path_, path_ + ".wal"}) {
+            std::error_code ec;
+            if (fs::equivalent(out_dir / candidate, own, ec) && !ec) return false;
+        }
         std::transform(candidate.begin(), candidate.end(), candidate.begin(),
                        [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
         return used_names_.insert(candidate).second;
@@ -572,7 +577,7 @@ int compio_repair(const char *path, const char *output_dir) {
             WARNING_PRINT("error: the archive is open for writing: %s\n", path);
             return COMPIO_ERROR;
         }
-        return compio::salvage(file.get()).run(out_dir);
+        return compio::salvage(file.get(), path).run(out_dir);
     } catch (const std::bad_alloc &) {
         errno = ENOMEM;
     } catch (const std::exception &e) {
