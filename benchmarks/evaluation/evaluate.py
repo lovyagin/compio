@@ -27,6 +27,7 @@ Experiments:
   sparse      defragmentation with and without hole punching: container size against disk usage
   compare     compio against stdio, Seekable Zstd and zran (needs --compare-bin)
   hotregion   the same libraries under reads that concentrate in a moving hot region
+  memory      memory of the same libraries against the file size, compio with several cache sizes
 """
 
 import argparse
@@ -100,6 +101,15 @@ def hot_runs(file_mb):
             for sw in (1, 64, 4096) for cold in (0, 1) for r in runs]
 
 
+def memory_runs(file_mb):
+    """Equal granularity of 32 KiB. The memory of compio is mostly its cache: 4096 blocks of this size
+    take as much as the default configuration, 128 MiB."""
+    runs = [{"lib": "stdio"}, {"lib": "zstd-seekable", "level": 5}, {"lib": "zran"}]
+    runs += [{"lib": "compio", "compressor": "zstd", "cache-blocks": blocks, "threads": threads}
+             for threads in (1, 8) for blocks in (16, 64, 256, 1024, 4096)]
+    return [dict(r, **{"file-mb": size, "block": 32768, "reads": 2000}) for size in (file_mb // 16, file_mb // 4, file_mb) for r in runs]
+
+
 def run_once(binary, params, disk_dir, data):
     cmd = [binary, f"--dir={disk_dir}"]
     if data:
@@ -144,7 +154,8 @@ def run_compare(args, name, runs):
         print(f"[{name}] skipped: needs --compare-bin and --data", file=sys.stderr)
         return
     header = ("lib,compressor,file_mb,block,container_bytes,index_bytes,ratio,build_mib_s,seq_read_mib_s,"
-              "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s,cold,pattern,switch").split(",")
+              "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s,cold,pattern,switch,"
+              "cache_blocks,build_memory_mib,read_memory_mib,overwrite_memory_mib").split(",")
     rows = []
     for idx, params in enumerate(runs):
         reps = []
@@ -156,7 +167,7 @@ def run_compare(args, name, runs):
             if out.returncode != 0:
                 print(f"  failed: {out.stderr.strip()}", file=sys.stderr)
                 break
-            reps.append(dict(zip(header, out.stdout.strip().split(","))))
+            reps.append({**dict(zip(header, out.stdout.strip().split(","))), "threads": params.get("threads", 0)})
         if reps:
             rows.append(aggregate(reps))
     write_csv(os.path.join(args.out, f"{name}.csv"), rows)
@@ -203,6 +214,8 @@ def cmd_run(args):
         run_compare(args, "compare", compare_runs(args.compare_mb))
     if not args.only or "hotregion" in args.only:
         run_compare(args, "hotregion", hot_runs(args.hot_mb))
+    if not args.only or "memory" in args.only:
+        run_compare(args, "memory", memory_runs(args.compare_mb))
 
 
 def write_csv(path, rows):
@@ -245,6 +258,36 @@ def plot_sequential(plt, out_dir, name):
     axes[0].legend(fontsize=7)
     fig.tight_layout()
     fig.savefig(os.path.join(out_dir, f"{name}.pdf"))
+    plt.close(fig)
+
+
+def plot_memory(plt, out_dir, rows):
+    """Peak memory against the file size; compio on one thread, as the other libraries."""
+    lines = {}
+    for r in rows:
+        if r["lib"] != "compio":
+            lines.setdefault(r["lib"], []).append(r)
+        elif r["threads"] == "1" and r["cache_blocks"] in ("16", "256", "4096"):
+            mib = int(r["cache_blocks"]) * int(r["block"]) / 2**20
+            lines.setdefault(f"compio, cache {mib:g} MiB", []).append(r)
+    fig, axes = plt.subplots(1, 2, figsize=(9.6, 3.4), sharey=True)
+    for ax, (col, label) in zip(axes, [("build_memory_mib", "writing"), ("read_memory_mib", "reading")]):
+        for name, pts in lines.items():
+            if name == "stdio":
+                continue
+            ax.plot([int(r["file_mb"]) for r in pts], [float(r[col]) for r in pts], label=name,
+                    marker="o", markersize=4, linestyle="-" if name.startswith("compio") else "--")
+        ax.set_xscale("log", base=2)
+        ax.set_yscale("log")
+        sizes = sorted({int(r["file_mb"]) for r in rows})
+        ax.set_xticks(sizes, [str(size) for size in sizes])
+        ax.set_xlabel("file size, MiB")
+        ax.set_title(label, fontsize=10)
+        ax.grid(alpha=0.3)
+    axes[0].set_ylabel("peak memory, MiB")
+    axes[1].legend(fontsize=7, loc="center left", bbox_to_anchor=(1, 0.5))
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, "memory.pdf"))
     plt.close(fig)
 
 
@@ -304,6 +347,10 @@ def cmd_plot(args):
         fig.tight_layout()
         fig.savefig(os.path.join(args.out, "compare.pdf"))
         plt.close(fig)
+
+    summary = os.path.join(args.out, "memory.csv")
+    if os.path.exists(summary):
+        plot_memory(plt, args.out, read_csv(summary))
 
     summary = os.path.join(args.out, "blocksize.csv")
     if os.path.exists(summary):

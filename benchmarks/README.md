@@ -79,6 +79,11 @@ runs it as the `hotregion` experiment, and the `sparse` experiment compares defr
 without hole punching (`--punch-holes=1`), where the container size and the disk usage differ.
 On macOS cold reads fall back to warm ones: there is no `posix_fadvise` there.
 
+Each row also has the memory a library takes while it builds, reads and overwrites the container: the growth
+of the resident size at its peak, without the payload and without the page cache of the system (Linux only).
+`--cache-blocks` and `--threads` set the two options that decide it for compio. The `memory` experiment of
+`evaluate.py` compares the libraries for three file sizes and compio with several caches.
+
 Seekable Zstd needs the xxhash development package. Pass `--compare-bin` to `evaluate.py run`
 to include this comparison in the sweeps. Without `--cold=1` the files stay in the page cache, so read speeds
 compare the libraries' own overhead, not the disk; with it every read measurement starts from the disk.

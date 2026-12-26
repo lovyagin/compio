@@ -5,6 +5,10 @@
 // random overwrites and the same read speeds after them. Every read is verified against the
 // payload. Output is one CSV row; --header prints the header first.
 //
+// Memory is the largest resident size during a phase (from opening the container to closing it) less
+// the size before it, so the payload and the program itself do not count. Pages of the container in
+// the page cache of the system do not count either. Linux only, -1 elsewhere.
+//
 // Libraries (see benchmarks/evaluation/fetch_baselines.sh for the two that are not part of
 // this repository; they are built in only when their sources have been fetched):
 //   stdio          plain file, no compression, modifies in place
@@ -16,6 +20,7 @@
 //                     [--reads=20000] [--read-size=4096] [--writes=5000] [--write-size=4096]
 //                     [--compressor=zstd] [--level=N] [--span=1048576] [--wal=1] [--seed=1]
 //                     [--pattern=uniform|hot] [--switch=1] [--header]
+//                     [--cache-blocks=N] [--threads=N]   compio only: blocks in the cache, compression threads
 //
 // --pattern=hot reads with the access profile of the optimal-usage experiment: the size of a read is
 // gamma distributed (shape 2, scale 4096, at most 128 KiB), the offset is uniform inside a hot
@@ -24,6 +29,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -74,6 +82,38 @@ uint64_t file_size_of(const std::string &path) {
     struct stat st;
     return stat(path.c_str(), &st) == 0 ? static_cast<uint64_t>(st.st_size) : 0;
 }
+
+// Growth of the resident size at its peak since the object was made.
+class memory_meter {
+public:
+    memory_meter() {
+#ifdef __GLIBC__
+        malloc_trim(0); // what earlier phases freed must not hide what this one takes
+#endif
+        if (FILE *file = fopen("/proc/self/clear_refs", "w")) {
+            const bool written = fputs("5", file) >= 0; // resets the peak
+            if (fclose(file) == 0 && written) before_ = status("VmRSS:");
+        }
+    }
+    double peak_mib() const {
+        const long peak = status("VmHWM:");
+        return before_ < 0 || peak < 0 ? -1 : static_cast<double>(std::max(0L, peak - before_)) / 1024;
+    }
+
+private:
+    static long status(const char *key) {
+        FILE *file = fopen("/proc/self/status", "r");
+        if (!file) return -1;
+        char line[256];
+        long kib = -1;
+        while (kib < 0 && fgets(line, sizeof(line), file)) {
+            if (strncmp(line, key, strlen(key)) == 0) kib = strtol(line + strlen(key), nullptr, 10);
+        }
+        fclose(file);
+        return kib;
+    }
+    long before_ = -1;
+};
 
 // One backend: how to build the container and how to read or modify it.
 struct backend {
@@ -131,6 +171,8 @@ struct compio_backend : backend {
         cfg.max_files = 4;
         cfg.block_size = block;
         cfg.enable_wal = wal;
+        cfg.cache_size__blocks = static_cast<int>(number("cache-blocks", cfg.cache_size__blocks));
+        cfg.compression_threads = static_cast<int>(number("threads", cfg.compression_threads));
         if (compressor == "lz4") compio_build_lz4_compressor(&cfg.compressor);
         else if (compressor == "zlib") compio_build_zlib_compressor(&cfg.compressor);
         else if (compressor == "none") compio_build_dummy_compressor(&cfg.compressor);
@@ -297,6 +339,7 @@ bool verify(const std::vector<uint8_t> &payload, uint64_t offset, const uint8_t 
 struct read_speeds {
     double sequential_mib_s;
     double random_ops_s;
+    double memory_mib;
 };
 
 // Drops the clean pages of a file from the page cache, so that the next read goes to the disk.
@@ -344,8 +387,9 @@ uint64_t g_switch = 1;
 bool measure_reads(backend &b, const std::string &path, bool cold, const std::vector<uint8_t> &payload, int reads, uint64_t read_size,
                    uint64_t seed, read_speeds *out) {
     if (cold) drop_page_cache(path);
-    if (!b.open_for_read()) return false;
     std::vector<uint8_t> buffer(1 << 20);
+    const memory_meter memory;
+    if (!b.open_for_read()) return false;
 
     auto start = clock_type::now();
     uint64_t done = 0;
@@ -382,6 +426,7 @@ bool measure_reads(backend &b, const std::string &path, bool cold, const std::ve
         }
     }
     out->random_ops_s = reads / seconds_since(start);
+    out->memory_mib = memory.peak_mib();
     b.close_read();
     return true;
 }
@@ -404,7 +449,8 @@ int main(int argc, char **argv) {
     }
     if (header) {
         printf("lib,compressor,file_mb,block,container_bytes,index_bytes,ratio,build_mib_s,seq_read_mib_s,"
-               "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s,cold,pattern,switch\n");
+               "rand_read_ops_s,overwrite_ops_s,seq_read_after_mib_s,rand_read_after_ops_s,cold,pattern,switch,"
+               "cache_blocks,build_memory_mib,read_memory_mib,overwrite_memory_mib\n");
         if (g_opts.empty()) return 0;
     }
 
@@ -459,22 +505,25 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    const memory_meter build_memory;
     const auto build_start = clock_type::now();
     if (!b->build(payload)) {
         fprintf(stderr, "build failed\n");
         return 1;
     }
     const double build_speed = static_cast<double>(payload.size()) / (1 << 20) / seconds_since(build_start);
+    const double build_memory_mib = build_memory.peak_mib();
     const uint64_t container = b->container_bytes();
 
     read_speeds before{};
     if (!measure_reads(*b, path, cold, payload, reads, read_size, seed, &before)) return 1;
 
-    double overwrite_ops = -1, seq_after = -1, rand_after = -1;
+    double overwrite_ops = -1, seq_after = -1, rand_after = -1, overwrite_memory_mib = -1;
     if (b->can_modify()) {
         std::vector<uint8_t> modified = payload;
         std::mt19937_64 rng(seed + 1);
         std::vector<uint8_t> noise(write_size);
+        const memory_meter overwrite_memory;
         if (!b->open_for_write()) return 1;
         const auto start = clock_type::now();
         for (int i = 0; i < writes; i++) {
@@ -485,19 +534,21 @@ int main(int argc, char **argv) {
         }
         b->close_write();
         overwrite_ops = writes / seconds_since(start);
+        overwrite_memory_mib = overwrite_memory.peak_mib();
         read_speeds after{};
         if (!measure_reads(*b, path, cold, modified, reads, read_size, seed, &after)) return 1;
         seq_after = after.sequential_mib_s;
         rand_after = after.random_ops_s;
     }
 
-    printf("%s,%s,%llu,%d,%llu,%llu,%.4f,%.1f,%.1f,%.0f,%.0f,%.1f,%.0f,%d,%s,%llu\n", lib.c_str(),
+    printf("%s,%s,%llu,%d,%llu,%llu,%.4f,%.1f,%.1f,%.0f,%.0f,%.1f,%.0f,%d,%s,%llu,%lld,%.1f,%.1f,%.1f\n", lib.c_str(),
            lib == "compio" ? compressor.c_str() : (lib == "stdio" ? "none" : (lib == "zran" ? "zlib" : "zstd")),
            static_cast<unsigned long long>(payload.size() >> 20), block,
            static_cast<unsigned long long>(container), static_cast<unsigned long long>(b->index_bytes()),
            static_cast<double>(container + b->index_bytes()) / payload.size(), build_speed,
            before.sequential_mib_s, before.random_ops_s, overwrite_ops, seq_after, rand_after, cold ? 1 : 0, g_hot ? "hot" : "uniform",
-           static_cast<unsigned long long>(g_hot ? g_switch : 0));
+           static_cast<unsigned long long>(g_hot ? g_switch : 0), static_cast<long long>(number("cache-blocks", 0)),
+           build_memory_mib, before.memory_mib, overwrite_memory_mib);
 
     remove(path.c_str());
     remove((path + ".wal").c_str());
