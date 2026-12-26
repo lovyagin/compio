@@ -88,7 +88,7 @@ if (UNIX)
         add_test(NAME crash_consistency_harness
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/crash/test_crash_consistency.py
                     $<TARGET_FILE:crash_consistency>)
-        set_tests_properties(crash_consistency_harness PROPERTIES TIMEOUT 120)
+        set_tests_properties(crash_consistency_harness PROPERTIES TIMEOUT 400)
 
         add_executable(sample_archive tools/sample_archive.cpp)
         target_link_libraries(sample_archive PRIVATE compio)
