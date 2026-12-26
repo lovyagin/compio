@@ -1,3 +1,5 @@
+#include <string>
+#include <random>
 #include <algorithm>
 #include <gtest/gtest.h>
 #include <vector>
@@ -851,4 +853,46 @@ TEST(InsertEraseShiftTest, ShiftedBlocksSurviveEviction) {
         remove(fn);
         remove((std::string(fn) + ".wal").c_str());
     }
+}
+
+// A block that becomes too small takes a part of a neighbour that is too large to merge with,
+// on either side of it.
+TEST(SmallBlocksTest, EdgesOfAnErasedRangeAreEvenedOut) {
+    const std::string name = tmp_name();
+    compio_config config;
+    compio_build_default_config(&config);
+    config.enable_wal = false;
+    config.block_size = 512;
+    config.block_size__minimum = 500;
+    config.block_size__maximum = 1024;
+    config.b_tree_degree = 3;
+    compio_archive *archive = compio_open_archive(name.c_str(), "w", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("a", archive);
+    ASSERT_NE(file, nullptr);
+    std::vector<uint8_t> model;
+    std::mt19937 rng(1);
+    for (int step = 0; step < 4000; ++step) {
+        const size_t at = rng() % (model.size() + 1);
+        ASSERT_EQ(compio_seek(file, static_cast<int64_t>(at), COMPIO_SEEK_SET), 0);
+        if (model.size() < 6000 || rng() % 2) {
+            std::vector<uint8_t> more(1 + rng() % 700);
+            for (auto &byte : more) byte = static_cast<uint8_t>(rng());
+            ASSERT_EQ(compio_insert(more.data(), more.size(), file), more.size());
+            model.insert(model.begin() + static_cast<std::ptrdiff_t>(at), more.begin(), more.end());
+        } else {
+            const size_t size = std::min<size_t>(1 + rng() % 900, model.size() - at);
+            ASSERT_EQ(compio_erase(size, file), size);
+            const auto from = model.begin() + static_cast<std::ptrdiff_t>(at);
+            model.erase(from, from + static_cast<std::ptrdiff_t>(size));
+        }
+        if (step % 50 == 0) {
+            std::vector<uint8_t> back(model.size());
+            compio_seek(file, 0, COMPIO_SEEK_SET);
+            ASSERT_EQ(compio_read(back.data(), back.size(), file), back.size()) << step;
+            ASSERT_TRUE(back == model) << step;
+        }
+    }
+    compio_close_file(file);
+    EXPECT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
 }

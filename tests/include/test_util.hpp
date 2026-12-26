@@ -69,4 +69,10 @@ inline void generate_tmp_fn(char *fn, std::size_t max_size) {
     tmp_file_registry::instance().add(result);
 }
 
+inline std::string tmp_name() {
+    char name[256];
+    generate_tmp_fn(name, sizeof(name));
+    return name;
+}
+
 #endif // TEST_UTIL_HPP_
