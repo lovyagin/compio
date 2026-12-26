@@ -341,7 +341,7 @@ TEST_P(HeaderPublicationTest, ReadOnlyFlushAndCloseDoNotPersist) {
     fault.publishing = true;
     fault.every_seek = true;
 
-    compio_flush(archive);
+    EXPECT_EQ(compio_flush(archive), COMPIO_SUCCESS);
     EXPECT_FALSE(fault.triggered);
     EXPECT_EQ(archive->current_header_slot, slot);
     EXPECT_EQ(readonly(archive->header, compio::header)->sequence_id, sequence);
@@ -372,7 +372,7 @@ TEST_P(HeaderPublicationTest, FlushFailureKeepsWalAndSkipsTruncation) {
     write_file();
     arm();
     archive->truncate_after_publish = true;
-    compio_flush(archive);
+    EXPECT_EQ(compio_flush(archive), COMPIO_ERROR);
     expect_old_slot();
     expect_wal_retained();
     EXPECT_TRUE(archive->truncate_after_publish);
@@ -545,7 +545,7 @@ TEST_P(HeaderPublicationTest, FilesTableFailureKeepsCheckpointAndRetriesTable) {
     const auto old_addr = readonly(archive->header, compio::header)->files_table_addr;
     const auto old_checksum = readonly(archive->header, compio::header)->files_table_checksum;
     prepare_table_failure();
-    compio_flush(archive);
+    EXPECT_EQ(compio_flush(archive), COMPIO_ERROR);
     expect_old_slot();
     expect_wal_retained();
     if (fault.kind != failure::sync) {
@@ -558,7 +558,7 @@ TEST_P(HeaderPublicationTest, FilesTableFailureKeepsCheckpointAndRetriesTable) {
     }
     fault = {};
     clearerr(archive->file);
-    compio_flush(archive);
+    EXPECT_EQ(compio_flush(archive), COMPIO_SUCCESS);
     EXPECT_GT(readonly(archive->header, compio::header)->sequence_id, sequence);
     compio::files_table recovered;
     const auto &h = readonly(archive->header, compio::header);
@@ -1362,7 +1362,7 @@ TEST_P(BlockWriteTest, EvictionFailurePreventsAutomaticWalCheckpoint) {
 TEST_P(BlockWriteTest, FailedFlushPreventsAutomaticWalCheckpointUntilRetry) {
     if (!config.enable_wal) GTEST_SKIP();
     arm(failure::seek);
-    compio_flush(archive);
+    EXPECT_EQ(compio_flush(archive), COMPIO_ERROR);
     expect_checkpoint_unchanged();
     fault = {};
     clearerr(archive->file);
@@ -1551,7 +1551,7 @@ TEST(WalSyncFailure, WalSyncFailureBreaksArchive) {
     compio_file *file = compio_open_file("a", archive);
     ASSERT_NE(file, nullptr);
     ASSERT_EQ(compio_write("base", 4, file), 4u);
-    compio_flush(archive);
+    EXPECT_EQ(compio_flush(archive), COMPIO_SUCCESS);
     const uint64_t sequence = readonly(archive->header, compio::header)->sequence_id;
 
     fault = {};
@@ -1561,7 +1561,7 @@ TEST(WalSyncFailure, WalSyncFailureBreaksArchive) {
     fault.kind = failure::sync;
     compio_seek(file, 0, COMPIO_SEEK_SET);
     compio_write("neww", 4, file);
-    compio_flush(archive);
+    EXPECT_EQ(compio_flush(archive), COMPIO_ERROR);
     EXPECT_TRUE(fault.triggered);
     EXPECT_TRUE(archive->is_broken());
 
@@ -1569,7 +1569,7 @@ TEST(WalSyncFailure, WalSyncFailureBreaksArchive) {
     errno = 0;
     EXPECT_EQ(compio_write("more", 4, file), 0u);
     EXPECT_EQ(errno, EIO);
-    compio_flush(archive);
+    EXPECT_EQ(compio_flush(archive), COMPIO_ERROR);
     EXPECT_EQ(readonly(archive->header, compio::header)->sequence_id, sequence);
     compio_close_file(file);
     EXPECT_EQ(compio_close_archive(archive), COMPIO_ERROR);
@@ -1923,7 +1923,7 @@ TEST(OperationJournalTest, LogFailureStopsWritesUntilFlush) {
     EXPECT_EQ(compio_write("still refused", 13, file), 0u);
     EXPECT_EQ(compio_open_file("other", archive), nullptr);
 
-    compio_flush(archive);
+    EXPECT_EQ(compio_flush(archive), COMPIO_SUCCESS);
     ASSERT_EQ(compio_seek(file, 0, COMPIO_SEEK_SET), 0);
     EXPECT_EQ(compio_write("kept", 4, file), 4u);
     EXPECT_EQ(compio_close_file(file), COMPIO_SUCCESS);

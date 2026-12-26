@@ -173,7 +173,7 @@ TEST(ApiNullHandleTest, NullHandlesAreRejected) {
     EXPECT_EQ(compio_get_size(nullptr), 0u);
     EXPECT_EQ(errno, EINVAL);
 
-    compio_flush(nullptr);
+    EXPECT_NE(compio_flush(nullptr), 0);
     EXPECT_NE(compio_remove_file(nullptr, "name"), 0);
     EXPECT_NE(compio_close_file(nullptr), 0);
     EXPECT_NE(compio_close_archive(nullptr), 0);

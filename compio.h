@@ -662,6 +662,10 @@ uint64_t compio_get_size(compio_file *file);
  * caches keep their contents, so reads after a flush do not go back to the file.
  *
  * @param[in] archive Opened archive handle
+ * @return COMPIO_SUCCESS once the changes are durable, COMPIO_ERROR otherwise
+ *
+ * Inside a transaction or an explicit batch success only means the data was written out:
+ * nothing is published before the commit or the end of the batch.
  *
  * @par Thread Safety:
  * Can be called concurrently with read/write operations, but should not be
@@ -674,7 +678,7 @@ uint64_t compio_get_size(compio_file *file);
  *
  * @see compio_close_archive()
  */
-void compio_flush(compio_archive *archive);
+int compio_flush(compio_archive *archive);
 
 /**
  * @brief Removes a file from the archive
