@@ -32,6 +32,22 @@ ctest --test-dir build --build-config Release
 
 To use your own dependencies pass `-DCMAKE_TOOLCHAIN_FILE=...` or `-DCMAKE_PREFIX_PATH=...`.
 
+### Using it from another project
+
+Install the library with `cmake --install build --prefix <where>`, then:
+
+```cmake
+find_package(compio 1.0 CONFIG REQUIRED)
+target_link_libraries(app PRIVATE compio::compio)
+```
+
+Or add the sources with `add_subdirectory(compio)`; only the library is built then. Both need the dependencies
+(zlib, lz4, zstd, brotli) where `find_package` sees them. The project has to enable C++, even if it only
+calls the C API.
+
+`COMPIO_BUILD_TESTS`, `COMPIO_BUILD_BENCHMARKS`, `COMPIO_BUILD_EXAMPLES` and `COMPIO_BUILD_TOOLS` turn the other parts
+on and off.
+
 ## Usage
 
 ```c

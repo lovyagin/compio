@@ -192,3 +192,21 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cl
     endforeach()
     set_tests_properties(power_loss_mixed power_loss_no_journal power_loss_every_cut PROPERTIES TIMEOUT 120)
 endif()
+
+# Another project must be able to use the library, installed or as a subdirectory.
+if (COMPIO_INSTALL)
+    set(package_dependencies ${CMAKE_PREFIX_PATH})
+    if (VCPKG_INSTALLED_DIR AND VCPKG_TARGET_TRIPLET)
+        list(APPEND package_dependencies ${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET})
+    endif()
+    list(REMOVE_DUPLICATES package_dependencies)
+    foreach (mode installed subdirectory)
+        # On Windows the programs would not find the DLLs of the dependencies.
+        add_test(NAME package_${mode}
+            COMMAND ${CMAKE_COMMAND} -DMODE=${mode} -DBUILD_DIR=${PROJECT_BINARY_DIR} -DSOURCE_DIR=${PROJECT_SOURCE_DIR}
+                    -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/package_${mode} -DCONFIG=$<CONFIG> "-DGENERATOR=${CMAKE_GENERATOR}"
+                    "-DDEPENDENCIES=${package_dependencies}" -DRUN=$<NOT:$<BOOL:${WIN32}>>
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/package/check_package.cmake)
+        set_tests_properties(package_${mode} PROPERTIES TIMEOUT 300)
+    endforeach()
+endif()
