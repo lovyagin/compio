@@ -1,7 +1,9 @@
 // golden_archive <directory> <prefix> [features]: writes the archives of tests/golden with the library it is linked to.
 // Uses only calls that every version since the first format with feature flags has.
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -61,9 +63,14 @@ int main(int argc, char **argv) {
         require(compio_erase(900, file) == 900);
         compio_close_file(file);
         file = compio_open_file("numbers", archive);
-        std::vector<double> numbers(600);
-        for (size_t i = 0; i < numbers.size(); ++i) numbers[i] = 1.0 / static_cast<double>(i + 3);
-        for (int i = 0; i < 2; ++i) require(compio_write(numbers.data(), numbers.size() * 8, file) == numbers.size() * 8);
+        std::vector<unsigned char> numbers(600 * sizeof(double));
+        for (size_t i = 0; i < 600; ++i) {
+            const double value = 1.0 / static_cast<double>(i + 3);
+            uint64_t bits;
+            std::memcpy(&bits, &value, sizeof(bits));
+            for (size_t b = 0; b < sizeof(bits); ++b) numbers[i * sizeof(bits) + b] = static_cast<unsigned char>(bits >> (8 * b));
+        }
+        for (int i = 0; i < 2; ++i) require(compio_write(numbers.data(), numbers.size(), file) == numbers.size());
         compio_close_file(file);
         file = compio_open_file("removed", archive);
         require(compio_write("gone", 4, file) == 4);

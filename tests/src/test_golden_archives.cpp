@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "compio.h"
+#include "compio/utils.hpp"
 #include "test_util.hpp"
 
 namespace {
@@ -28,11 +29,15 @@ bytes edited() {
     return data;
 }
 
+// Little-endian on every machine, like the archives themselves.
 bytes numbers() {
     bytes data(2 * 600 * sizeof(double));
     for (size_t i = 0; i < 1200; ++i) {
         const double value = 1.0 / static_cast<double>(i % 600 + 3);
-        std::memcpy(&data[i * sizeof(double)], &value, sizeof(value));
+        uint64_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        if (compio::is_big_endian()) compio::swap_uint64(&bits);
+        std::memcpy(&data[i * sizeof(bits)], &bits, sizeof(bits));
     }
     return data;
 }
