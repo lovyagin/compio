@@ -298,7 +298,7 @@ public:
 
     Archive& operator=(Archive&& other) noexcept {
         if (this != &other) {
-            close();
+            release();
             archive_ = other.archive_;
             other.archive_ = nullptr;
         }
@@ -306,7 +306,7 @@ public:
     }
 
     ~Archive() {
-        close();
+        release();
     }
 
     /**
@@ -417,16 +417,23 @@ public:
     }
 
     /**
-     * @brief Close the archive explicitly
+     * @brief Close the archive explicitly; throws if the last changes could not be written
+     *
+     * The destructor closes it as well, but cannot report a failure.
      */
     void close() {
-        if (archive_) {
-            compio_close_archive(archive_);
-            archive_ = nullptr;
+        if (archive_ && !release()) {
+            throw Exception("Failed to close archive");
         }
     }
 
 private:
+    bool release() noexcept {
+        compio_archive *archive = archive_;
+        archive_ = nullptr;
+        return !archive || compio_close_archive(archive) == COMPIO_SUCCESS;
+    }
+
     compio_archive* archive_;
 };
 

@@ -44,6 +44,11 @@
  * that cannot be written is reported by the next compio_flush() or
  * compio_close_archive(). If the journal cannot be written, further changes fail
  * with EIO until a flush succeeds.
+ *
+ * @par Out of Memory:
+ * No C++ exception leaves the library. A call that runs out of memory fails with ENOMEM, and since
+ * it may have stopped halfway, further changes fail with EIO: aborting the transaction or opening
+ * the archive again returns to the last good state.
  */
 
 #ifndef COMPIO_COMPIO_H
@@ -720,7 +725,7 @@ int compio_close_file(compio_file *file);
  * @brief Closes the archive
  *
  * Closes the archive, flushing all buffered data and syncing metadata to disk.
- * All open files should be closed before calling this (or close them implicitly).
+ * Files should be closed before. A handle left open can then only be passed to compio_close_file().
  *
  * @param[in] archive Opened archive handle
  * @return COMPIO_SUCCESS (0) on success

@@ -138,6 +138,12 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Cl
     target_link_options(read_error_tests PRIVATE -Wl,--wrap=fseeko -Wl,--wrap=fread)
     add_test(NAME read_error_tests COMMAND read_error_tests)
 
+    # Replaces operator new, which the other tests must not share.
+    add_executable(out_of_memory_tests src/test_out_of_memory.cpp)
+    target_link_libraries(out_of_memory_tests PRIVATE compio GTest::GTest GTest::Main)
+    target_include_directories(out_of_memory_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME out_of_memory_tests COMMAND out_of_memory_tests)
+
     # Builds the disk images a power cut may leave and opens them.
     add_executable(power_loss crash/power_loss.cpp)
     target_link_libraries(power_loss PRIVATE compio)
