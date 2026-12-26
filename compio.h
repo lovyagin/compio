@@ -47,8 +47,8 @@
  *
  * @par Out of Memory:
  * No C++ exception leaves the library. A call that runs out of memory fails with ENOMEM, and since
- * it may have stopped halfway, further changes fail with EIO: aborting the transaction or opening
- * the archive again returns to the last good state.
+ * it may have stopped halfway, further reads and changes fail with EIO: aborting the transaction or
+ * opening the archive again returns to the last good state.
  */
 
 #ifndef COMPIO_COMPIO_H

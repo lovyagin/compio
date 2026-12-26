@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <cinttypes>
 #include <memory>
 #include <utility>
@@ -107,10 +108,24 @@ int compio_get_compression_type(const char *fp, compio_compression_type *t) try 
 static bool flush_header_double_buffered(compio_archive *archive);
 static bool flush_impl(compio_archive *archive, bool *stale_space_over_threshold = nullptr);
 
-// Exclusive access to the archive, counted as a change for compio_flush.
-struct change_lock {
+// Exclusive access to the archive. Other threads must not see what an exception interrupted, so
+// the archive is marked before the lock is released.
+struct exclusive_lock {
+    compio_archive *const archive;
+    const int exceptions = std::uncaught_exceptions();
     std::unique_lock<std::shared_mutex> lock;
-    explicit change_lock(compio_archive *archive) : lock(archive->mutex) { ++archive->changes; }
+
+    explicit exclusive_lock(compio_archive *archive) : archive(archive), lock(archive->mutex) {}
+    ~exclusive_lock() {
+        if (std::uncaught_exceptions() > exceptions) archive->half_changed = true;
+    }
+    exclusive_lock(const exclusive_lock &) = delete;
+    exclusive_lock &operator=(const exclusive_lock &) = delete;
+};
+
+// Counted as a change for compio_flush.
+struct change_lock : exclusive_lock {
+    explicit change_lock(compio_archive *archive) : exclusive_lock(archive) { ++archive->changes; }
 };
 
 static uint64_t read_le(const uint8_t *p, unsigned bytes) {
@@ -235,16 +250,16 @@ static smart_infile_object<compio::header> load_header_double_buffered(FILE *fil
          return smart_infile_object<header>(file, 0, new compio::header(), io_mutex);
     }
 
-    auto *chosen = new compio::header();
+    auto chosen = std::make_unique<compio::header>();
     out_slot = select_header_slot(file, *chosen, false);
     if (out_slot < 0) {
-        delete chosen;
         WARNING_PRINT("CRITICAL: Both archive headers are corrupted. Unable to open archive.\n");
         throw std::runtime_error("Both archive headers are corrupted");
     }
 
     // Return smart object marked as 'loaded_from_disk' (clean)
-    return smart_infile_object<compio::header>(file, out_slot == 0 ? 0 : chosen->disk_size(), chosen, io_mutex, true);
+    const uint64_t addr = out_slot == 0 ? 0 : chosen->disk_size();
+    return smart_infile_object<compio::header>(file, addr, chosen.release(), io_mutex, true);
 }
 
 // A header whose publication failed may be on the disk all the same. The next open would take it,
@@ -347,14 +362,24 @@ static unsigned compression_threads(const compio_config &config) {
     return hardware == 0 ? 1 : hardware;
 }
 
-static bool valid_compression_type(compio_compression_type t) {
+// The caller may pass a value that the enumeration does not have; reading it through its type
+// is undefined in C++.
+template <typename E>
+static int raw_value(const E &value) {
+    static_assert(std::is_enum<E>::value && sizeof(E) == sizeof(int), "a C enumeration is an int");
+    int raw = 0;
+    memcpy(&raw, &value, sizeof(raw));
+    return raw;
+}
+
+static bool valid_compression_type(int t) {
     return (t >= COMPIO_COMPRESS_DUMMY && t <= COMPIO_COMPRESS_BROTLI) || t >= COMPIO_COMPRESS_CUSTOM;
 }
 
 static bool validate_config(const compio_config *c, bool allow_zeros = false) {
-    if (!valid_compression_type(c->compressor.compression_type)) {
+    if (!valid_compression_type(raw_value(c->compressor.compression_type))) {
         WARNING_PRINT("warning: compression_type=%d is neither built-in nor >= COMPIO_COMPRESS_CUSTOM\n",
-                      (int)c->compressor.compression_type);
+                      raw_value(c->compressor.compression_type));
         return false;
     }
     if (!c->compressor.compress || !c->compressor.decompress || !c->compressor.get_bufsize) {
@@ -389,8 +414,9 @@ static bool validate_config(const compio_config *c, bool allow_zeros = false) {
             return false;
         }
     }
-    if (c->compression_goal < COMPIO_GOAL_NONE || c->compression_goal > COMPIO_GOAL_SMALL) {
-        WARNING_PRINT("warning: unknown compression_goal=%d\n", static_cast<int>(c->compression_goal));
+    const int goal = raw_value(c->compression_goal);
+    if (goal < COMPIO_GOAL_NONE || goal > COMPIO_GOAL_SMALL) {
+        WARNING_PRINT("warning: unknown compression_goal=%d\n", goal);
         return false;
     }
     if (c->byte_shuffle && c->compression_goal == COMPIO_GOAL_NONE) {
@@ -1642,7 +1668,7 @@ int compio_defragment(compio_archive *archive) try {
 }
 
 static bool compressor_is_valid(const compio_compressor *c) {
-    return c && valid_compression_type(c->compression_type) && compio::compressor_set::is_usable(*c);
+    return c && valid_compression_type(raw_value(c->compression_type)) && compio::compressor_set::is_usable(*c);
 }
 
 int compio_set_compressor(compio_archive *archive, const compio_compressor *compressor) try {
@@ -1842,7 +1868,9 @@ static bool publish_and_drop_caches(compio_archive *archive, int &close_error) {
         close_error = errno ? errno : EIO;
     }
 
-    if (archive->block_reader && !archive->block_reader->flush_cache()) {
+    // What a change that stopped halfway left is not worth writing.
+    const bool abandoned = archive->half_changed || (archive->index && archive->index->is_damaged());
+    if (!abandoned && archive->block_reader && !archive->block_reader->flush_cache()) {
         durable = false;
         if (!close_error) close_error = errno ? errno : EIO;
     }
@@ -1856,6 +1884,7 @@ static bool publish_and_drop_caches(compio_archive *archive, int &close_error) {
         close_error = errno ? errno : EIO;
     }
 
+    if (abandoned && archive->index) archive->index->discard_cache();
     if (archive->index && !archive->index->flush_cache()) {
         durable = false;
         if (!close_error) close_error = errno ? errno : EIO;
@@ -2483,7 +2512,8 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) try {
 
     const auto *archive = file->archive;
     const auto block_reader = archive->block_reader;
-    if (!archive->index || !block_reader) {
+    // A change that stopped halfway leaves an index that may lead to wrong data.
+    if (!archive->index || !block_reader || archive->half_changed || archive->index->is_damaged()) {
         errno = EIO;
         return 0;
     }
@@ -3461,7 +3491,7 @@ static bool flush_impl(compio_archive *archive, bool *stale_space_over_threshold
 }
 
 static bool flush_archive_impl(compio_archive *archive, bool skip_unchanged) {
-    std::unique_lock<std::shared_mutex> lock(archive->mutex);
+    const exclusive_lock lock(archive);
     if (skip_unchanged && unchanged_since_publication(archive)) return true;
 
     // Finish automatic batches; explicit batches keep deferring publication.

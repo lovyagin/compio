@@ -1264,6 +1264,7 @@ TEST_P(BlockWriteTest, BatchReportsBlockWriteFailure) {
 
 TEST_P(BlockWriteTest, CloseReportsBlockWriteFailureWithoutPublishing) {
     arm(failure::short_write);
+    block.reset();
     EXPECT_EQ(compio_close_archive(archive), COMPIO_ERROR);
     archive = nullptr;
     EXPECT_TRUE(fault.triggered);

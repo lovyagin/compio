@@ -40,6 +40,9 @@ COMPIO_TEST_NOINLINE void *operator new(size_t size) {
     if (!p) throw std::bad_alloc();
     return p;
 }
+COMPIO_TEST_NOINLINE void *operator new(size_t size, const std::nothrow_t &) noexcept {
+    return fails() ? nullptr : std::malloc(size ? size : 1);
+}
 COMPIO_TEST_NOINLINE void operator delete(void *p) noexcept { std::free(p); }
 COMPIO_TEST_NOINLINE void operator delete(void *p, size_t) noexcept { std::free(p); }
 
@@ -131,6 +134,35 @@ TEST_P(OutOfMemoryTest, ChangeFailsAsAWhole) {
     after = before;
     std::copy(more.begin(), more.end(), after.begin() + 1000);
     sweep(after, [&](compio_archive *, compio_file *file) { return compio_write(more.data(), more.size(), file) == more.size(); });
+}
+
+// The index may be changed halfway, so what it leads to is not the contents of any moment.
+TEST_P(OutOfMemoryTest, NothingIsReadAfterAnInterruptedChange) {
+    bool interrupted = false;
+    for (int skip = 0; skip < 200; ++skip) {
+        create();
+        compio_archive *archive = compio_open_archive(fn, "r+", &config);
+        ASSERT_NE(archive, nullptr);
+        compio_file *file = compio_open_file("a", archive);
+        ASSERT_NE(file, nullptr);
+        ASSERT_EQ(compio_seek(file, 1000, COMPIO_SEEK_SET), 0);
+        failing = {true, skip, false};
+        const bool erased = compio_erase(900, file) == 900;
+        const bool hit = failing.hit;
+        failing = {};
+        if (!erased) {
+            interrupted = true;
+            uint8_t byte;
+            compio_seek(file, 0, COMPIO_SEEK_SET);
+            errno = 0;
+            EXPECT_EQ(compio_read(&byte, 1, file), 0u) << skip;
+            EXPECT_EQ(errno, EIO) << skip;
+        }
+        compio_close_file(file);
+        compio_close_archive(archive);
+        if (!hit) break;
+    }
+    EXPECT_TRUE(interrupted);
 }
 
 TEST_P(OutOfMemoryTest, OtherCallsKeepTheContents) {

@@ -1000,7 +1000,13 @@ shared_node btree::read_child_view(const shared_node &node, uint64_t idx) {
     return shared_node(nullptr, child.addr(), copy, nullptr, true);
 }
 
-shared_node btree::read_root() { return read_node(readonly(archive_header, header)->index_root); }
+shared_node btree::read_root() {
+    if (is_damaged()) {
+        errno = EIO;
+        return {};
+    }
+    return read_node(readonly(archive_header, header)->index_root);
+}
 
 shared_node btree::find_node(const tree_key &key) {
     std::shared_lock<std::shared_mutex> lock(mutex);
