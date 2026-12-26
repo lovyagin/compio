@@ -42,6 +42,7 @@ add_executable(compio_gtest
     src/test_concurrency.cpp
     src/test_concurrency_advanced.cpp
     src/test_header_validation.cpp
+    src/test_golden_archives.cpp
     src/test_hole_punching.cpp
     src/test_max_files_scalability.cpp
     src/test_crash_protection.cpp
@@ -71,6 +72,7 @@ add_executable(compio_gtest
 
 target_link_libraries(compio_gtest PRIVATE compio GTest::GTest GTest::Main)
 target_include_directories(compio_gtest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(compio_gtest PRIVATE COMPIO_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden")
 
 # Checks that are run by hand and are not part of the test suite: they report
 # how an archive survives a SIGKILL (crash_consistency) and a damaged index
