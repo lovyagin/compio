@@ -136,9 +136,11 @@ void salvage::scan() {
         const uint8_t signature = buffer[at - start];
         if (signature == index_node::signature) {
             index_node node(static_cast<int>(degree_));
+            node.quiet = true;
             if (node.read_from(file_, at)) nodes_.emplace(at, std::move(node));
         } else if (signature == storage_block::signature || signature == storage_block::signature_crc32c) {
             storage_block b;
+            b.quiet = true;
             if (b.read_from(file_, at)) {
                 const uint64_t stored_size = STORAGE_BLOCK_METASIZE + b.size;
                 blocks_.emplace(at, found_block{b.src_key, b.original_size, stored_size, b.codec});

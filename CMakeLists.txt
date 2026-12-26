@@ -37,15 +37,6 @@ option(COMPIO_BENCHMARK_BLOCKS_COUNTER "compio: enable blocks counting for bench
 option(COMPIO_BENCHMARK_COMPRESSION_BYTES "compio: enable compression bytes counting" OFF)
 option(COMPIO_DISABLE_INSERT_ERASE "compio: disable insert/erase operations" OFF)
 
-if (CMAKE_BUILD_TYPE STREQUAL "Debug" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
-    if (NOT DEFINED COMPIO_DEBUG_PRINT)
-        set(COMPIO_DEBUG_PRINT ON)
-    endif()
-    if (NOT DEFINED COMPIO_BENCHMARK_FILE_OPERATIONS_COUNTER)
-        set(COMPIO_BENCHMARK_FILE_OPERATIONS_COUNTER ON)
-    endif()
-endif()
-
 if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     add_compile_options(-Wall -Wextra -Wpedantic)
 endif()

@@ -83,7 +83,6 @@ struct files_table {
      */
     bool read_from(FILE *file, uint64_t addr, uint64_t size, uint64_t count, uint32_t checksum,
                    uint32_t encoding, bool quiet = false);
-    bool write_to(FILE *file, uint64_t addr) const;
 
 private:
     void rebuild_index();
@@ -201,6 +200,7 @@ struct index_node : public infile_object {
         key_additions; /**< Additions for keys pos in children (used in segment operations) */
 
     int tree_degree; /**< B-Tree degree (not saved in file) */
+    bool quiet = false; /**< Say nothing about bytes that are not a node: compio_repair tries every address */
 
     /**
      * @brief Construct empty index node
@@ -261,6 +261,7 @@ struct storage_block : public infile_object {
     uint32_t data_checksum;          /**< Checksum of the uncompressed bytes; 0 for a stored block */
 
     compio_checksum_type checksum_type; /**< Algorithm used for checksums */
+    bool quiet = false; /**< Say nothing about bytes that are not a block, as in index_node */
 
     /** @brief Owning B-tree key, kept in the block so that the index can be rebuilt from blocks alone */
     tree_key src_key{};

@@ -118,9 +118,6 @@ struct compio_file {
     bool is_auto_batching;         // Whether we're currently in an auto-batch
     
     // Range caching for B-tree operations
-    std::vector<std::pair<compio::tree_key, compio::tree_val>> cached_range;  // Cached range results
-    uint64_t cached_range_min;                                                // Minimum offset covered by cache
-    uint64_t cached_range_max;                                                // Maximum offset covered by cache
 };
 
 #endif // COMPIO_FILE_HEADER_

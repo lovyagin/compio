@@ -509,11 +509,9 @@ bool btree::_update_impl(const tree_key &key, const tree_val &new_value) {
         return false;
     }
     if (!_update(root, key, new_value)) {
-        fprintf(stderr, "ERROR: trying to update non-existing key {%" PRIu64 ",%" PRIu64 "}\n", key.hash, key.pos);
         WARNING_PRINT("warning: trying to update non-existing key {%" PRIu64 ",%" PRIu64 "}\n", key.hash, key.pos);
         return false;
     } else {
-        // fprintf(stderr, "DEBUG: Updated key {%" PRIu64 ",%" PRIu64 "}\n", key.hash, key.pos);
         return true;
     }
 }
@@ -628,29 +626,6 @@ void btree::add_to_range(int64_t addition, const tree_key &key_min, const tree_k
         return;
     }
     _add_to_range(root, addition, key_min, key_max);
-}
-
-void btree::_print(shared_node node, uint64_t depth) {
-    if (!node || too_deep(static_cast<unsigned>(depth))) return;
-    for (std::size_t i = 0; i <= node->num_keys; ++i) {
-        if (!node->is_leaf) {
-            _print(read_child_view(node, i), depth + 1);
-        }
-
-        if (i < node->num_keys) {
-            auto key = node->keys[i];
-            auto val = node->values[i];
-            UNUSED(key);
-            UNUSED(val);
-            DEBUG_PRINT("%s{%" PRIu64 ", %" PRIu64 "} -> {%" PRIu64 ", %" PRIu64 "}\n", std::string(depth * 2, ' ').c_str(),
-                        key.hash, key.pos, val.addr, val.size);
-        }
-    }
-}
-
-void btree::print() {
-    std::shared_lock<std::shared_mutex> lock(mutex);
-    _print(read_root(), 0);
 }
 
 bool btree::clear_cache() {

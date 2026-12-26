@@ -259,14 +259,6 @@ struct btree {
     void add_to_range(int64_t addition, const tree_key &key_min, const tree_key &key_max);
 
     /**
-     * @brief Print the B-Tree structure for debugging
-     *
-     * Outputs the entire B-Tree structure to debug output, showing
-     * the hierarchical relationship between nodes and their key-value pairs.
-     */
-    void print();
-
-    /**
      * @brief Clear the node cache
      *
      * Writes dirty nodes and removes unpinned nodes. Returns false on write failure.
@@ -315,20 +307,6 @@ struct btree {
      * fresh nodes is reset lazily by the next writer.
      */
     void end_epoch() { epoch.fetch_add(1, std::memory_order_release); }
-
-    /**
-     * @brief Get a lock object for the B-Tree mutex
-     * 
-     * @return std::unique_lock<std::shared_mutex> Lock object
-     */
-    std::unique_lock<std::shared_mutex> get_lock() const { return std::unique_lock<std::shared_mutex>(mutex); }
-
-    /**
-     * @brief Try to get a lock object for the B-Tree mutex
-     * 
-     * @return std::unique_lock<std::shared_mutex> Lock object (may not own lock)
-     */
-    std::unique_lock<std::shared_mutex> try_get_lock() const { return std::unique_lock<std::shared_mutex>(mutex, std::try_to_lock); }
 
     /**
      * @brief Get cache hit probability
@@ -529,17 +507,6 @@ private:
      */
     void _add_to_range(shared_node &node, int64_t value, const tree_key &key_min,
                        const tree_key &key_max, unsigned depth = 0);
-
-    /**
-     * @brief Recursive helper for printing the B-Tree
-     *
-     * Recursively prints the subtree rooted at the given node with
-     * proper indentation to show the hierarchical structure.
-     *
-     * @param node The current node to print
-     * @param depth The current depth in the tree (for indentation)
-     */
-    void _print(shared_node node, uint64_t depth);
 
     // Internal unlocked implementations for friend classes (block_allocator)
     bool _clear_cache();

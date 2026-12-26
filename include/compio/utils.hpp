@@ -25,21 +25,6 @@ enum mode_bit { r = 0b0001, w = 0b0010, a = 0b0100, plus = 0b1000 };
 uint8_t parse_mode(const char *mode);
 
 /**
- * @brief Hashes input string via fnv1a algorithm
- * @param s Input string
- * @return resulting hash
- */
-uint64_t fnv1a(const char *s);
-
-/**
- * @brief Hashes binary data via fnv1a algorithm
- * @param data Pointer to binary data
- * @param size Size of data in bytes
- * @return resulting hash
- */
-uint64_t fnv1a(const uint8_t *data, size_t size);
-
-/**
  * @brief Hashes binary data via 32-bit fnv1a algorithm (more space-efficient)
  * @param data Pointer to binary data
  * @param size Size of data in bytes

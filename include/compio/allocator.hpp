@@ -96,11 +96,6 @@ public:
     void defragment();
 
     /**
-     * @brief Print current free blocks list for debugging
-     */
-    void print_list() const;
-
-    /**
      * @brief Statistics about free blocks fragmentation
      */
     struct fragmentation_stats {
@@ -129,11 +124,6 @@ public:
      * @return Fragmentation percentage (0-100)
      */
     uint8_t calculate_fragmentation() const;
-
-    /**
-     * @brief Mark the cached fragmentation value as stale (triggers recalculation on next read)
-     */
-    void update_fragmentation();
 
     /**
      * @brief Check if a region is already marked as free
@@ -428,28 +418,5 @@ private:
 };
 
 } // namespace compio
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-typedef void *compio_allocator_handle;
-
-/**
- * @brief Create a new block allocator
- * @param archive Pointer to the archive
- * @return Handle to the created allocator
- */
-compio_allocator_handle compio_create_allocator(compio_archive *archive);
-
-/**
- * @brief Destroy an existing block allocator
- * @param handle Handle to the allocator
- */
-void compio_destroy_allocator(compio_allocator_handle handle);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif // COMPIO_ALLOCATOR_HPP
