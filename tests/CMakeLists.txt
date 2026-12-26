@@ -127,6 +127,34 @@ enable_testing()
 
 add_test(NAME compio_gtest_tests COMMAND compio_gtest)
 
+# The library built again with its system calls replaced by ones that can fail, see stress/.
+get_target_property(compio_sources compio SOURCES)
+list(TRANSFORM compio_sources PREPEND "${PROJECT_SOURCE_DIR}/")
+get_target_property(compio_libraries compio LINK_LIBRARIES)
+add_library(compio_faulty STATIC ${compio_sources})
+target_include_directories(compio_faulty PUBLIC ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(compio_faulty PRIVATE ${compio_libraries})
+if (MSVC)
+    target_compile_options(compio_faulty PRIVATE /FI${CMAKE_CURRENT_SOURCE_DIR}/stress/faulty_calls.h)
+else()
+    target_compile_options(compio_faulty PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/stress/faulty_calls.h)
+endif()
+
+add_executable(compio_stress
+    stress/main.cpp
+    stress/faults.cpp
+    stress/operations.cpp
+    stress/threads.cpp
+    stress/damage.cpp
+    stress/failures.cpp
+    stress/large.cpp
+)
+target_link_libraries(compio_stress PRIVATE compio_faulty)
+foreach (scenario operations threads damage failures failures_in_threads)
+    add_test(NAME stress_${scenario} COMMAND compio_stress ${scenario} --seconds=10 --verbose)
+    set_tests_properties(stress_${scenario} PROPERTIES TIMEOUT 120)
+endforeach()
+
 # Link-time I/O faults stay confined to this executable and out of the library.
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_executable(header_publication_tests src/test_header_publication.cpp)
