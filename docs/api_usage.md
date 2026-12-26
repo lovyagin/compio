@@ -177,6 +177,7 @@ The library is thread-safe for multi-threaded use on the same archive, with the 
 - **Concurrent reads**: Multiple threads can read from different files (or the same file) concurrently using separate file handles.
 - **Concurrent writes**: Multiple threads can write to **different** files simultaneously, each using its own file handle.
 - **Per-file exclusivity**: A single file handle must not be used by multiple threads concurrently — each thread needs its own handle (via `compio_open_file`).
+- **One writer or many readers per archive**: while an archive is open for writing, every other `compio_open_archive` of it fails with `EBUSY`, in this process and in others; while it is open for reading, only opening it for writing fails.
 - **Defragmentation is exclusive**: `compio_defragment` cannot run concurrently with reads or writes on that archive.
 
 Note: `compio_config` setup is not thread-safe; initialize it before opening an archive.

@@ -39,6 +39,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio_ext.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -744,6 +745,7 @@ private:
             // nothing became durable either: the power may still go during or after the recovery.
             // Before its first flush an archive may be left without a header, so not earlier.
             rec.forget_streams();
+            flock(fileno(archive->file), LOCK_UN); // as the end of the process does
             reopen();
         }
     }

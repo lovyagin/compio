@@ -454,6 +454,10 @@ int compio_repair(const char *path, const char *output_dir) {
             WARNING_PRINT("error: failed to open file: %s (errno=%d)\n", path, errno);
             return COMPIO_ERROR;
         }
+        if (!compio::lock_file(file.get(), false)) {
+            WARNING_PRINT("error: the archive is open for writing: %s\n", path);
+            return COMPIO_ERROR;
+        }
         return compio::salvage(file.get()).run(out_dir);
     } catch (const std::bad_alloc &) {
         errno = ENOMEM;

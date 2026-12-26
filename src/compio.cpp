@@ -512,32 +512,32 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
     // Mapping to fopen modes:
     //   'r'      -> "rb"   (read-only)
     //   'r+'     -> "rb+"  (read/write, file must exist)
-    //   'w'/'w+' -> "wb+"  (truncate or create, read/write)
-    //   'a'/'a+' -> "rb+"  (read/write, no truncate); create-if-missing
-    //              fallback to "wb+". Append semantics are enforced at the
-    //              logical level by compio_open_file (cursor = file->size).
-    const char *archive_open_mode;
-    if (mode_b & mode_bit::w) {
-        archive_open_mode = "wb+";
-    } else if (mode_b & mode_bit::a) {
-        archive_open_mode = "rb+";
-    } else if (mode_b & mode_bit::plus) {
-        archive_open_mode = "rb+";
-    } else {
-        archive_open_mode = "rb";
-    }
-
-    FILE *file = fopen(fp, archive_open_mode);
-    bool may_have_created = (mode_b & mode_bit::w) != 0;
-    if (file == nullptr && (mode_b & mode_bit::a)) {
-        // 'a'/'a+' must create the file if it does not exist.
-        file = fopen(fp, "wb+");
-        may_have_created = true;
-    }
+    //   'w'/'w+' -> "rb+"  (read/write), emptied once the lock is held
+    //   'a'/'a+' -> "rb+"  (read/write, no truncate). Append semantics are
+    //              enforced at the logical level by compio_open_file
+    //              (cursor = file->size).
+    // 'w' and 'a' create a missing file with "wb+".
+    const bool can_write_file = (mode_b & (mode_bit::w | mode_bit::a | mode_bit::plus)) != 0;
+    const bool can_create = (mode_b & (mode_bit::w | mode_bit::a)) != 0;
+    FILE *file = fopen(fp, can_write_file ? "rb+" : "rb");
+    if (file == nullptr && can_create && errno == ENOENT) file = fopen(fp, "wb+");
     if (file == nullptr) {
         return NULL;
     }
     cleanup.file = file;
+    // A second writer would publish over the first one, and a reader would lose the blocks it reads.
+    if (!compio::lock_file(file, can_write_file)) {
+        WARNING_PRINT("warning: the archive is open elsewhere\n");
+        fclose(file);
+        errno = EBUSY;
+        return NULL;
+    }
+    if ((mode_b & mode_bit::w) && !compio::resize_file(file, 0)) {
+        const int error = errno;
+        fclose(file);
+        errno = error;
+        return NULL;
+    }
     // Almost every access seeks first; a buffered stream refills its buffer after
     // each seek to an unaligned address, reading more than the access needs.
     setvbuf(file, nullptr, _IONBF, 0);
@@ -545,8 +545,7 @@ compio_archive *compio_open_archive(const char *fp, const char *mode, const comp
     // whole archive with it. An empty file may come from a process that died before that.
     // A header it had written but not synced looks published, yet a power cut would bring
     // back the previous one: sync it before anything reuses the space it released.
-    const bool can_write_file = (mode_b & (mode_bit::w | mode_bit::a | mode_bit::plus)) != 0;
-    if (can_write_file && !(may_have_created || is_file_empty(file) ? compio::sync_parent_directory(fp) : compio::sync_file(file))) {
+    if (can_write_file && !(is_file_empty(file) ? compio::sync_parent_directory(fp) : compio::sync_file(file))) {
         fclose(file);
         errno = EIO;
         return NULL;
