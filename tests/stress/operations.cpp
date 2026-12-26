@@ -30,9 +30,48 @@ void drop_empty(compio_archive *archive, files &expected) {
     }
 }
 
-void verify_copy(const std::string &path, const compio_config &config, files expected, bool flushed) {
+// Another session need not use the settings the archive was written with.
+compio_config other_config(generator &r, const compio_config &config) {
+    compio_config other = random_config(r);
+    other.block_size = one_in(r, 2) ? 0 : config.block_size;
+    other.b_tree_degree = one_in(r, 2) ? 0 : config.b_tree_degree;
+    return other;
+}
+
+// A new archive in the place of one that was killed has nothing of it, whatever became of the journal.
+void replace_killed(generator &r, const std::string &path, const compio_config &config) {
+    const compio_config first = random_config(r);
+    compio_archive *archive = compio_open_archive(path.c_str(), "w", &first);
+    REQUIRE(archive);
+    files expected;
+    for (uint64_t i = below(r, 6); i-- > 0;) {
+        const std::string name(1, static_cast<char>('a' + below(r, 6)));
+        compio_file *file = compio_open_file(name.c_str(), archive);
+        REQUIRE(file);
+        const bytes data = random_bytes(r, 1 + below(r, 2000));
+        REQUIRE(compio_write(data.data(), data.size(), file) == data.size());
+        REQUIRE(compio_close_file(file) == 0);
+        model_write(expected[name], 0, data);
+        if (one_in(r, 2)) REQUIRE(compio_flush(archive) == 0);
+    }
+    REQUIRE(compio_close_archive(archive) == 0);
+    compio_config second = other_config(r, first);
+    second.enable_wal = config.enable_wal;
+    archive = compio_open_archive(path.c_str(), "r+", &second);
+    REQUIRE(archive);
+    verify(archive, expected);
+    REQUIRE(compio_close_archive(archive) == 0);
+}
+
+void verify_copy(generator &r, const std::string &path, const compio_config &written_with, files expected, bool flushed) {
     const std::string copy = path + "_killed";
     copy_archive(path, copy);
+    if (one_in(r, 4)) {
+        replace_killed(r, copy, written_with);
+        remove_archive(copy);
+        return;
+    }
+    const compio_config config = other_config(r, written_with);
     compio_archive *archive = compio_open_archive(copy.c_str(), "r+", &config);
     REQUIRE(archive);
     if (!flushed) drop_empty(archive, expected);
@@ -122,7 +161,7 @@ void operations(const std::string &path, uint64_t seed) {
         } else if (action < 86) {
             REQUIRE(compio_flush(archive) == 0);
             // Without a journal a flush inside a batch publishes; with one the batch holds it back.
-            if (!batch) verify_copy(path, config, transaction ? saved : model, true);
+            if (!batch) verify_copy(r, path, config, transaction ? saved : model, true);
         } else if (action < 88) {
             REQUIRE((compio_defragment(archive) == 0) == !(transaction || batch));
         } else if (action < 90) {
@@ -155,17 +194,22 @@ void operations(const std::string &path, uint64_t seed) {
             // Every finished operation is in the journal, once nothing groups them any more.
             if (batch || !config.enable_wal || config.wal_sync_mode == COMPIO_WAL_SYNC_OFF) continue;
             close_files();
-            verify_copy(path, config, transaction ? saved : model, false);
+            verify_copy(r, path, config, transaction ? saved : model, false);
         } else {
             if (batch) REQUIRE(compio_end_batch(archive) == 0);
             if (transaction) REQUIRE(compio_commit_transaction(archive) == 0);
             batch = transaction = false;
             close_files();
             REQUIRE(compio_close_archive(archive) == 0);
-            archive = compio_open_archive(path.c_str(), "r", &config);
+            compio_config next = other_config(r, config);
+            archive = compio_open_archive(path.c_str(), "r", &next);
             REQUIRE(archive);
             verify(archive, model);
             REQUIRE(compio_close_archive(archive) == 0);
+            // Kept as they are in the archive for the copies made later.
+            next.block_size = config.block_size;
+            next.b_tree_degree = config.b_tree_degree;
+            config = next;
             archive = compio_open_archive(path.c_str(), one_in(r, 2) ? "r+" : "a", &config);
             REQUIRE(archive);
         }

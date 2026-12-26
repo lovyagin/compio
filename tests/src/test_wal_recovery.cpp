@@ -768,3 +768,93 @@ TEST_F(WalRecoveryTest, SmallWriteJournalsOnlyItsBytes) {
     compio_close_file(f);
     ASSERT_EQ(compio_close_archive(ar), COMPIO_SUCCESS);
 }
+
+namespace {
+
+// What a kill leaves: an archive with "one" published and "two" only in its journal.
+void leave_journal(const std::string &path, const compio_config &config) {
+    const std::string source = tmp_name();
+    compio_archive *archive = compio_open_archive(source.c_str(), "w", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("data", archive);
+    ASSERT_NE(file, nullptr);
+    ASSERT_EQ(compio_write("one", 3, file), 3u);
+    ASSERT_EQ(compio_flush(archive), COMPIO_SUCCESS);
+    ASSERT_EQ(compio_write("two", 3, file), 3u);
+    ASSERT_EQ(compio_close_file(file), COMPIO_SUCCESS);
+    const auto overwrite = std::filesystem::copy_options::overwrite_existing;
+    std::filesystem::copy_file(source, path, overwrite);
+    std::filesystem::copy_file(source + ".wal", path + ".wal", overwrite);
+    ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+}
+
+std::string stored(compio_archive *archive, const char *name) {
+    compio_file *file = compio_open_file(name, archive);
+    EXPECT_NE(file, nullptr);
+    if (!file) return {};
+    std::string data(compio_get_size(file), '\0');
+    EXPECT_EQ(compio_read(data.data(), data.size(), file), data.size());
+    compio_close_file(file);
+    return data;
+}
+
+} // namespace
+
+// Turning the journal off concerns what is written from now on, not what the last session committed.
+TEST(LeftoverJournalTest, IsRecoveredBySessionsWithoutJournal) {
+    const std::string path = tmp_name();
+    compio_config config;
+    compio_build_default_config(&config);
+    config.auto_batch_size = 0;
+    ASSERT_NO_FATAL_FAILURE(leave_journal(path, config));
+    config.enable_wal = false;
+    errno = 0;
+    EXPECT_EQ(compio_open_archive(path.c_str(), "r", &config), nullptr);
+    EXPECT_EQ(errno, EROFS);
+
+    compio_archive *archive = compio_open_archive(path.c_str(), "r+", &config);
+    ASSERT_NE(archive, nullptr);
+    EXPECT_EQ(std::filesystem::file_size(path + ".wal"), 0u);
+    EXPECT_EQ(stored(archive, "data"), "onetwo");
+    compio_file *file = compio_open_file("more", archive);
+    ASSERT_NE(file, nullptr);
+    ASSERT_EQ(compio_write("more", 4, file), 4u);
+    compio_close_file(file);
+    EXPECT_EQ(std::filesystem::file_size(path + ".wal"), 0u);
+    ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+
+    archive = compio_open_archive(path.c_str(), "r", &config);
+    ASSERT_NE(archive, nullptr);
+    EXPECT_EQ(stored(archive, "data"), "onetwo");
+    EXPECT_EQ(stored(archive, "more"), "more");
+    ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+}
+
+TEST(LeftoverJournalTest, DoesNotReachTheArchiveThatReplacesItsOwn) {
+    const std::string path = tmp_name();
+    compio_config config;
+    compio_build_default_config(&config);
+    config.auto_batch_size = 0;
+    for (int flushes = 0; flushes < 5; ++flushes) {
+        SCOPED_TRACE(flushes);
+        ASSERT_NO_FATAL_FAILURE(leave_journal(path, config));
+        config.enable_wal = false;
+        compio_archive *archive = compio_open_archive(path.c_str(), "w", &config);
+        ASSERT_NE(archive, nullptr);
+        compio_file *file = compio_open_file("new", archive);
+        ASSERT_NE(file, nullptr);
+        for (int i = 0; i < flushes; ++i) {
+            ASSERT_EQ(compio_write("x", 1, file), 1u);
+            ASSERT_EQ(compio_flush(archive), COMPIO_SUCCESS);
+        }
+        compio_close_file(file);
+        ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+
+        config.enable_wal = true;
+        archive = compio_open_archive(path.c_str(), "r+", &config);
+        ASSERT_NE(archive, nullptr);
+        EXPECT_EQ(stored(archive, "new"), std::string(flushes, 'x'));
+        EXPECT_NE(compio_remove_file(archive, "data"), COMPIO_SUCCESS);
+        ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+    }
+}

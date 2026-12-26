@@ -260,6 +260,11 @@ public:
     explicit block_allocator(compio_archive *archive, WalManager *wal = nullptr);
 
     /**
+     * @brief Goes on without the journal, which is about to be destroyed
+     */
+    void detach_wal() { wal_ = nullptr; }
+
+    /**
      * @brief Allocate storage block
      * @param size Required block size
      * @return Offset of allocated block
