@@ -315,9 +315,19 @@ typedef struct {
                                         percentage of the container (default: 30; 100 disables
                                         automatic compaction). Checked when the archive is closed
                                         and at every header publication (compio_flush,
-                                        compio_end_batch, a checkpoint at wal_max_size_bytes); a
+                                        compio_end_batch, a checkpoint at wal_max_size_bytes or
+                                        reserved_space_threshold); a
                                         publication counts only space that stayed free since the
                                         previous one. compio_defragment() compacts regardless of it. */
+    uint8_t reserved_space_threshold; /**< Publish the header when old copies of rewritten blocks take
+                                        more than this percentage of the container (default: 0 = no
+                                        such limit). The copies the published header refers to cannot
+                                        be reused before the next publication, so between two of them
+                                        the container can grow to about twice its size (50%). Checked
+                                        after each write, insert and erase, with or without the WAL,
+                                        once the copies take at least 1 MB; inside
+                                        compio_begin_batch() it waits for compio_end_batch(). Not
+                                        stored in the archive. */
     uint64_t defrag_step_bytes; /**< Most bytes of blocks that one automatic compaction moves
                                      (default: 0 = no limit). A compaction that stops at the
                                      budget continues at the next publication until it is done;

@@ -95,6 +95,7 @@ void free_blocks_manager::clear_regions() {
     total_free_ = 0;
     fragmentation_dirty_ = true;
     deferred_.clear();
+    deferred_bytes_ = 0;
     saved_deferred_.clear();
     saved_state_offset_ = saved_state_size_ = 0;
 }
@@ -618,6 +619,12 @@ uint8_t block_allocator::get_fragmentation() const {
     return blocks_manager_.get_cached_fragmentation();
 }
 
+uint64_t block_allocator::reserved_bytes() const {
+    if (!archive_) return 0;
+    std::shared_lock<std::shared_mutex> lock(archive_->allocator_mutex);
+    return blocks_manager_.deferred_bytes_;
+}
+
 bool block_allocator::settled() const {
     if (!archive_) return true;
     std::shared_lock<std::shared_mutex> lock(archive_->allocator_mutex);
@@ -719,6 +726,7 @@ void block_allocator::deallocate(uint64_t offset, uint64_t size, bool perform_ma
         // Everything below it stays reserved until a full checkpoint is published.
         if (offset < archive_->published_file_size) {
             blocks_manager_.deferred_.emplace(offset, size);
+            blocks_manager_.deferred_bytes_ += size;
             return;
         }
 
@@ -951,7 +959,7 @@ void block_allocator::commit_state() {
             WARNING_PRINT("warning: failed to release a checkpoint's deferred region\n");
             continue;
         }
-        blocks_manager_.deferred_.erase(offset);
+        if (blocks_manager_.deferred_.erase(offset) != 0) blocks_manager_.deferred_bytes_ -= size;
         if (archive_->config.fill_holes_with_zeros) {
             release_to_filesystem(offset, size, merged_offset, merged_size);
         }

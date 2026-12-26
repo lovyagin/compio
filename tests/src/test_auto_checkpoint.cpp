@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <filesystem>
 #include <vector>
 #include <cstring>
@@ -166,6 +167,114 @@ TEST_F(AutoCheckpointTest, FlushTruncatesWal) {
     ASSERT_EQ(compio_read(read_buf.data(), 2000, file), 2000);
     EXPECT_EQ(std::memcmp(read_buf.data(), data.data(), 2000), 0);
     
+    compio_close_file(file);
+    compio_close_archive(archive);
+}
+
+// Rewrites a published file block by block without a flush.
+struct RewriteResult {
+    uint64_t published = 0; // container size before the rewrite
+    uint64_t peak = 0;
+    uint64_t publications = 0;
+};
+
+class ReservedSpaceTest : public AutoCheckpointTest {
+protected:
+    static constexpr size_t block = 4096;
+    static constexpr size_t blocks = 2048;
+
+    static compio_config make_config(uint8_t threshold, bool wal) {
+        compio_config config;
+        compio_build_default_config(&config);
+        compio_build_dummy_compressor(&config.compressor);
+        config.block_size = block;
+        config.cache_size__blocks = 8;
+        config.fragmentation_threshold = 100;
+        config.wal_max_size_bytes = 0;
+        config.enable_wal = wal;
+        config.reserved_space_threshold = threshold;
+        return config;
+    }
+
+    void rewrite(const compio_config &config, bool in_batch, RewriteResult &result) {
+        compio_archive *archive = compio_open_archive(archive_path, "w+", &config);
+        ASSERT_NE(archive, nullptr);
+        compio_file *file = compio_open_file("data", archive);
+        ASSERT_NE(file, nullptr);
+        std::vector<uint8_t> data = random_bytes(block * blocks);
+        ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
+        compio_flush(archive);
+        result.published = result.peak = fs::file_size(archive_path);
+
+        const uint64_t sequence = published_sequence(archive);
+        if (in_batch) {
+            ASSERT_EQ(compio_begin_batch(archive), COMPIO_SUCCESS);
+        }
+        // A stride coprime to the block count visits every block once, out of order.
+        for (size_t i = 0; i < blocks; ++i) {
+            const size_t pos = i * 1021 % blocks * block;
+            for (size_t k = 0; k < block; ++k) data[pos + k] = static_cast<uint8_t>(data[pos + k] + 1);
+            ASSERT_EQ(compio_seek(file, static_cast<int64_t>(pos), COMPIO_SEEK_SET), 0);
+            ASSERT_EQ(compio_write(&data[pos], block, file), block);
+            result.peak = std::max<uint64_t>(result.peak, fs::file_size(archive_path));
+        }
+        result.publications = published_sequence(archive) - sequence;
+        if (in_batch) {
+            ASSERT_EQ(compio_end_batch(archive), COMPIO_SUCCESS);
+        }
+
+        ASSERT_EQ(compio_close_file(file), COMPIO_SUCCESS);
+        ASSERT_EQ(compio_close_archive(archive), COMPIO_SUCCESS);
+        archive = compio_open_archive(archive_path, "r", &config);
+        ASSERT_NE(archive, nullptr);
+        file = compio_open_file("data", archive);
+        ASSERT_NE(file, nullptr);
+        std::vector<uint8_t> read_back(data.size());
+        ASSERT_EQ(compio_read(read_back.data(), read_back.size(), file), read_back.size());
+        EXPECT_TRUE(read_back == data);
+        compio_close_file(file);
+        compio_close_archive(archive);
+    }
+};
+
+TEST_F(ReservedSpaceTest, LimitsGrowthBetweenPublications) {
+    for (const bool wal : {true, false}) {
+        SCOPED_TRACE(wal);
+        RewriteResult unlimited;
+        rewrite(make_config(0, wal), false, unlimited);
+        if (HasFatalFailure()) return;
+        EXPECT_EQ(unlimited.publications, 0u);
+        EXPECT_GT(unlimited.peak, unlimited.published * 19 / 10);
+
+        RewriteResult limited;
+        rewrite(make_config(20, wal), false, limited);
+        if (HasFatalFailure()) return;
+        EXPECT_GE(limited.publications, 2u);
+        // 1.25 for copies that take a fifth of the container, and what one publication adds.
+        EXPECT_LT(limited.peak, limited.published * 14 / 10);
+    }
+}
+
+TEST_F(ReservedSpaceTest, WaitsForTheEndOfABatch) {
+    RewriteResult batched;
+    rewrite(make_config(20, true), true, batched);
+    if (HasFatalFailure()) return;
+    EXPECT_EQ(batched.publications, 0u);
+}
+
+TEST_F(ReservedSpaceTest, SmallArchiveDoesNotPublishForAFewBlocks) {
+    compio_config config = make_config(1, true);
+    compio_archive *archive = compio_open_archive(archive_path, "w+", &config);
+    ASSERT_NE(archive, nullptr);
+    compio_file *file = compio_open_file("data", archive);
+    ASSERT_NE(file, nullptr);
+    const std::vector<uint8_t> data = random_bytes(64 * block);
+    ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
+    compio_flush(archive);
+    const uint64_t sequence = published_sequence(archive);
+    ASSERT_EQ(compio_seek(file, 0, COMPIO_SEEK_SET), 0);
+    ASSERT_EQ(compio_write(data.data(), data.size(), file), data.size());
+    EXPECT_EQ(published_sequence(archive), sequence);
     compio_close_file(file);
     compio_close_archive(archive);
 }

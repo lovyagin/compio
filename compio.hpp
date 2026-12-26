@@ -75,6 +75,11 @@ public:
         return *this;
     }
 
+    Config& set_reserved_space_threshold(uint8_t threshold) {
+        config_.reserved_space_threshold = threshold;
+        return *this;
+    }
+
     Config& set_fragmentation_threshold(uint8_t threshold) {
         config_.fragmentation_threshold = threshold;
         return *this;

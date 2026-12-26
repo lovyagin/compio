@@ -47,6 +47,7 @@ void compio_build_default_config(compio_config *result) {
     result->compression_threads = 0;
     result->allocation_strategy = COMPIO_ALLOC_BEST_FIT;
     result->fragmentation_threshold = 30;
+    result->reserved_space_threshold = 0;
     result->defrag_step_bytes = 0;
     result->max_files = COMPIO_MAX_FILES;
     result->wal_max_size_bytes = 64 * 1024 * 1024; // 64 MB
@@ -1192,13 +1193,27 @@ static bool unchanged_since_publication(compio_archive *archive) {
            (!archive->block_reader || (!archive->block_reader->has_dirty_blocks() && !archive->block_reader->has_write_error()));
 }
 
-// The journal can only be truncated by a checkpoint over a published header, so
-// a full journal triggers a flush. Inside a batch the flush waits for its end.
+// Below this much, old copies are not worth a publication.
+constexpr uint64_t min_reserved_checkpoint = 1 << 20;
+
+static bool reserved_space_over_threshold(compio_archive *archive) {
+    const uint64_t threshold = archive->config.reserved_space_threshold;
+    if (threshold == 0 || !archive->allocator) return false;
+    const uint64_t reserved = archive->allocator->reserved_bytes();
+    if (reserved < min_reserved_checkpoint) return false;
+    std::lock_guard<std::mutex> lock(archive->header_mutex);
+    return reserved > readonly(archive->header, compio::header)->file_size / 100 * threshold;
+}
+
+// The journal can only be truncated by a checkpoint over a published header, and
+// the space of replaced blocks is only released by one, so a full journal or too
+// much reserved space triggers a flush. Inside a batch the flush waits for its end.
 // A pending write error is left for the caller's next flush to report.
-static void checkpoint_if_wal_full(compio_archive *archive) {
+static void checkpoint_if_due(compio_archive *archive) {
     compio::WalManager *wal = archive->wal.get();
-    const uint64_t limit = archive->config.wal_max_size_bytes;
-    if (!wal || limit == 0 || publication_deferred(archive) || wal->get_size() < limit) return;
+    const uint64_t wal_limit = archive->config.wal_max_size_bytes;
+    if (publication_deferred(archive)) return;
+    if (!(wal && wal_limit != 0 && wal->get_size() >= wal_limit) && !reserved_space_over_threshold(archive)) return;
     if (archive->block_reader->has_write_error() || archive->index->has_write_error()) return;
     publish(archive);
 }
@@ -2246,7 +2261,7 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
     // Auto-batching logic - end batch if threshold reached
     end_auto_batch_if_needed(file);
     file->archive->block_reader->write_back_if_crowded();
-    checkpoint_if_wal_full(file->archive);
+    checkpoint_if_due(file->archive);
 
     // Invalidate range cache after successful write operations
     invalidate_range_cache(file);
@@ -2813,7 +2828,7 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) {
     // Auto-batching logic - end batch if threshold reached
     end_auto_batch_if_needed(file);
     file->archive->block_reader->write_back_if_crowded();
-    checkpoint_if_wal_full(file->archive);
+    checkpoint_if_due(file->archive);
 
     return size;
 }
@@ -3081,7 +3096,7 @@ after_merge:
     // Auto-batching logic - end batch if threshold reached
     end_auto_batch_if_needed(file);
     file->archive->block_reader->write_back_if_crowded();
-    checkpoint_if_wal_full(file->archive);
+    checkpoint_if_due(file->archive);
 
     return size;
 }
