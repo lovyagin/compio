@@ -1107,6 +1107,12 @@ int compio_remove_file(compio_archive *archive, const char *name) try {
         }
     }
     
+    for (compio_file *file : archive->open_files) {
+        if (file->hash != hash) continue;
+        file->size = 0;
+        file->cached_leaf = {};
+    }
+
     // Remove file from file table
     archive->table_dirty.insert(name);
     const int removed = archive->header->ftable.remove(name);
@@ -1415,6 +1421,9 @@ int compio_end_batch(compio_archive *archive) try {
 
 // Rebuild the in-memory state from the published header, as an open does, and
 // forget every change made since. Caller must hold archive->mutex.
+// Id of no file: a handle that has it stays without one.
+static constexpr uint64_t no_file = UINT64_MAX;
+
 static bool reload_published_state(compio_archive *archive) {
     if (!remove_failed_header(archive)) return false;
     int slot = 0;
@@ -1478,8 +1487,10 @@ static bool reload_published_state(compio_archive *archive) {
     const auto &table = readonly(archive->header, header)->ftable;
     for (compio_file *file : archive->open_files) {
         const auto *entry = table.find(file->name.c_str());
-        file->size = entry ? entry->size : 0;
-        if (entry) file->hash = entry->file_id;
+        const bool exists = entry && entry->file_id == file->hash;
+        file->size = exists ? entry->size : 0;
+        // The transaction created this file, and the next one created may get its id again.
+        if (!exists) file->hash = no_file;
         file->cursor = std::min(file->cursor, file->size.load());
         file->last_operation_end = 0;
     }
@@ -2016,6 +2027,12 @@ struct SharedSizeGuard {
     }
 };
 
+// The file may have been removed, and another one created under its name.
+bool has_entry(const compio_file *file) {
+    const auto *entry = readonly(file->archive->header, compio::header)->ftable.find(file->name.c_str());
+    return entry && entry->file_id == file->hash;
+}
+
 } // namespace
 
 static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *file) {
@@ -2049,16 +2066,15 @@ static uint64_t compio_write_impl(const void *ptr, uint64_t size, compio_file *f
         return 0;
     }
 
+    if (!has_entry(file)) {
+        errno = ENOENT;
+        return 0;
+    }
+
     // Auto-batching logic - start batching if sequential
     start_auto_batch_if_needed(file, file->cursor, size);
 
     auto file_table_item = archive->header->ftable.find(file->name.c_str());
-    if (!file_table_item) {
-        // should not happen, because compio_open_file creates ftable record
-        WARNING_PRINT("warning: no such file in header.ftable\n");
-        errno = ENOENT;
-        return 0;
-    }
     archive->table_dirty.insert(file->name);
 
     // Start transaction
@@ -2434,8 +2450,7 @@ uint64_t compio_read(void *ptr, uint64_t size, compio_file *file) try {
         return 0;
     }
 
-    auto file_table_item = readonly(archive->header, header)->ftable.find(file->name.c_str());
-    if (!file_table_item) {
+    if (!has_entry(file)) {
         WARNING_PRINT("warning: no such file in header.ftable\n");
         errno = ENOENT;
         return 0;
@@ -2762,16 +2777,15 @@ uint64_t compio_insert(const void *ptr, uint64_t size, compio_file *file) try {
         return 0;
     }
 
+    if (!has_entry(file)) {
+        errno = ENOENT;
+        return 0;
+    }
+
     // Auto-batching logic - start batching if sequential
     start_auto_batch_if_needed(file, file->cursor, size);
 
     auto file_table_item = archive->header->ftable.find(file->name.c_str());
-    if (!file_table_item) {
-        // should not happen, because compio_open_file creates ftable record
-        WARNING_PRINT("warning: no such file in header.ftable\n");
-        errno = ENOENT;
-        return 0;
-    }
     archive->table_dirty.insert(file->name);
 
     // Start transaction
@@ -2985,6 +2999,11 @@ uint64_t compio_erase(uint64_t size, compio_file *file) try {
         return 0;
     }
 
+    if (!has_entry(file)) {
+        errno = ENOENT;
+        return 0;
+    }
+
     // Auto-batching logic - start batching if sequential
     start_auto_batch_if_needed(file, file->cursor, size);
 
@@ -3006,12 +3025,6 @@ uint64_t compio_erase(uint64_t size, compio_file *file) try {
     }
 
     auto file_table_item = archive->header->ftable.find(file->name.c_str());
-    if (!file_table_item) {
-        // should not happen, because compio_open_file creates ftable record
-        WARNING_PRINT("warning: no such file in header.ftable\n");
-        errno = ENOENT;
-        return 0;
-    }
     archive->table_dirty.insert(file->name);
 
     const uint64_t erase_start = file->cursor;

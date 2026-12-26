@@ -696,7 +696,8 @@ int compio_flush(compio_archive *archive);
  * @brief Removes a file from the archive
  *
  * Permanently removes the file with the given name and reclaims its storage space.
- * File must not be open (close with compio_close_file first).
+ * Handles that are still open stay without a file: their size is 0 and other calls fail with ENOENT,
+ * also after another file was created under the name. They still have to be closed.
  *
  * @param[in] archive Opened archive handle
  * @param[in] name Internal filename to remove
