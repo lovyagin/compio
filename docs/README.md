@@ -59,7 +59,7 @@ This script automatically:
 
 ## Requirements
 
-- Doxygen 1.12.0 or higher
+- Doxygen 1.9.8 or higher
 
 ## Notes
 

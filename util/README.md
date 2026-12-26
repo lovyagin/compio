@@ -36,8 +36,9 @@ not depend on file size.
 
 - `-h`, `--help` — show help and exit.
 
-**Safety**: archived names containing `..` or absolute paths are rejected
-(path-traversal guard).
+**Safety**: a file is skipped, with a message, when its name is absolute or has `..` as a
+component, when it would overwrite the archive itself, or when an earlier file already has its path
+(`a/b` and `a//b`). The other files are still extracted, and the exit code is `1`.
 
 **Examples**
 
